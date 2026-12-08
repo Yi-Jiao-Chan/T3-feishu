@@ -11,6 +11,18 @@ export interface CardClick {
   token: string; form?: Json;
 }
 export interface PlatformMessage { type: 'interactive' | 'text' | 'image' | 'file'; content: string }
+export interface CotMessage { messageId: string; cotId: string }
+export interface CotEvent { event_type: string; content: string; timestamp: number }
+export class CotRejectedError extends Error {}
+export interface CotItem {
+  id: string; kind: 'reasoning' | 'tool'; text?: string; title?: string;
+  status?: 'inProgress' | 'completed' | 'failed' | 'declined' | 'unknown';
+  complete?: boolean; timestamp: number;
+}
+export interface CotDocument {
+  threadId: string; runId: string; userMessageId?: string; createdAt: string;
+  status: 'inProgress' | 'completed' | 'failed' | 'interrupted'; items: CotItem[];
+}
 export interface FeishuPort {
   start(onMessage: (message: Incoming) => Promise<void>, onClick: (click: CardClick) => Promise<void>): Promise<void>;
   close(): Promise<void>;
@@ -22,6 +34,9 @@ export interface FeishuPort {
   download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array>;
   upload(kind: 'image' | 'file', bytes: Uint8Array, name: string): Promise<string>;
   isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean>;
+  createCot(target: Target, origin?: string): Promise<CotMessage>;
+  appendCot(message: CotMessage, events: CotEvent[]): Promise<void>;
+  completeCot(message: CotMessage, reason: 'done' | 'error'): Promise<void>;
 }
 export interface Attachment {
   id: string; name: string; mimeType: string; sizeBytes: number;
@@ -49,6 +64,7 @@ export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
   activeRunId?: string; sequence: number; progress: string[];
   reasoning?: Reasoning[];
+  cotRuns?: CotDocument[];
 }
 export interface Submission {
   commandId: string; messageId: string; text: string; attachments: Attachment[];

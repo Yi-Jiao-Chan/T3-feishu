@@ -1,0 +1,203 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { closeCotSegment, nextCotSegment, planCot, type CotState } from '../src/cot.js';
+import type { CotDocument, CotEvent, CotItem } from '../src/types.js';
+
+const timestamp = 1_800_000_000_000;
+const reason = (id: string, text: string, complete = false): CotItem => ({
+  id, kind: 'reasoning', text, complete, timestamp,
+});
+const tool = (id: string, status: CotItem['status'], title = id): CotItem => ({
+  id, kind: 'tool', title, status, timestamp,
+});
+const document = (items: CotItem[], status: CotDocument['status'] = 'inProgress'): CotDocument => ({
+  threadId: 'remote-thread', runId: 'native-run', status, items, createdAt: new Date(timestamp).toISOString(),
+});
+
+const types = (events: CotEvent[]): string[] => events.map(e => e.event_type);
+interface WirePayload {
+  messageId?: string;
+  toolCallId?: string;
+  runId?: string;
+  threadId?: string;
+  delta?: string;
+  content?: string;
+  status?: string;
+  code?: string;
+  isError?: boolean;
+}
+
+const payload = (event: CotEvent): WirePayload => JSON.parse(event.content);
+const bodies = (events: CotEvent[], type: string): WirePayload[] =>
+  events.filter(e => e.event_type === type).map(payload);
+const text = (events: CotEvent[]): string =>
+  bodies(events, 'REASONING_MESSAGE_CONTENT').map(x => x.delta).join('');
+
+function drain(doc: CotDocument, confirmed?: CotState) {
+  const events: CotEvent[] = [];
+  const batches: number[] = [];
+  for (let i = 0; i < 100; i++) {
+    const batch = planCot(doc, confirmed, timestamp);
+    assert.ok(batch.events.length <= 50);
+    events.push(...batch.events);
+    batches.push(batch.events.length);
+    if (batch.caughtUp || batch.rollover) return { ...batch, events, batches };
+    assert.ok(batch.events.length > 0, 'an incomplete batch must make progress');
+    // The application persists this JSON between acknowledged batches.
+    confirmed = JSON.parse(JSON.stringify(batch.state)) as CotState;
+  }
+  assert.fail('planner did not catch up or roll over');
+}
+
+function seal(doc: CotDocument, state: CotState) {
+  const events: CotEvent[] = [];
+  const batches: number[] = [];
+  while (!state.segmentFinished) {
+    const batch = closeCotSegment(doc, state, timestamp);
+    assert.ok(batch.events.length > 0 && batch.events.length <= 50);
+    events.push(...batch.events);
+    batches.push(batch.events.length);
+    state = batch.state;
+  }
+  return { state, events, batches };
+}
+
+function assertClock(events: CotEvent[]): void {
+  let previous = 0;
+  for (const event of events) {
+    assert.ok(event.timestamp > previous);
+    assert.ok(Buffer.byteLength(JSON.stringify(event)) <= 4096);
+    previous = event.timestamp;
+  }
+}
+
+test('confirmed progress stays immutable and re-reading it emits no events', () => {
+  const doc = document([reason('item', '进展')]);
+  const first = planCot(doc, undefined, timestamp);
+  assert.deepEqual(types(first.events), [
+    'RUN_STARTED', 'REASONING_START', 'REASONING_MESSAGE_START', 'REASONING_MESSAGE_CONTENT',
+  ]);
+  const saved = structuredClone(first.state);
+  assert.deepEqual(planCot(doc, first.state, timestamp).events, []);
+
+  const advanced = document([reason('item', '进展一', true)]);
+  const a = planCot(advanced, first.state, timestamp);
+  assert.deepEqual(a, planCot(advanced, first.state, timestamp));
+  assert.deepEqual(first.state, saved);
+  assert.equal(text(a.events), '一');
+  assert.deepEqual(types(a.events), ['REASONING_MESSAGE_CONTENT', 'REASONING_MESSAGE_END', 'REASONING_END']);
+  assert.equal(payload(a.events[0]!).messageId, payload(first.events[1]!).messageId);
+});
+
+test('a correction ends the previous reasoning entity and starts a new generation', () => {
+  const first = planCot(document([reason('id', '甲')]), undefined, timestamp);
+  const changed = planCot(document([reason('id', '乙', true)]), first.state, timestamp);
+  const oldId = payload(first.events[1]!).messageId;
+  const revisedId = bodies(changed.events, 'REASONING_START')[0]!.messageId;
+  assert.notEqual(revisedId, oldId);
+  assert.equal(payload(changed.events[0]!).messageId, oldId);
+  assert.equal(text(changed.events), '公开进度已更正：\n乙');
+
+  const extended = planCot(document([reason('id', '乙🧪', true)]), changed.state, timestamp);
+  assert.equal(text(extended.events), '🧪');
+  assert.notEqual(bodies(extended.events, 'REASONING_START')[0]!.messageId, revisedId);
+});
+
+test('tool completion records the observed outcome and leaves declined calls uncounted', () => {
+  const running = planCot(document([tool('build', 'inProgress', '构建'), tool('skip', 'declined', '部署')]), undefined, timestamp);
+  assert.equal(bodies(running.events, 'TOOL_CALL_START').length, 1);
+  assert.deepEqual(bodies(running.events, 'TOOL_CALL_ARGS').map(x => x.delta), ['{}']);
+  assert.equal(bodies(running.events, 'TOOL_CALL_RESULT').length, 0);
+  assert.match(text(running.events), /部署 · 已拒绝/);
+  const error = planCot(document([tool('build', 'failed', '构建'), tool('skip', 'declined', '部署')]), running.state, timestamp);
+  const result = bodies(error.events, 'TOOL_CALL_RESULT')[0]!;
+  assert.equal(result.toolCallId, bodies(running.events, 'TOOL_CALL_START')[0]!.toolCallId);
+  assert.equal(result.status, 'error');
+  assert.equal(result.isError, true);
+  assert.match(result.content!, /执行失败/);
+});
+
+test('finished, failed and interrupted documents close the current lifecycle once', () => {
+  for (const [status, type, terminal] of [
+    ['completed', 'RUN_FINISHED', { status: 'done' }],
+    ['interrupted', 'RUN_FINISHED', { status: 'interrupted' }],
+    ['failed', 'RUN_ERROR', { code: 'NATIVE_TURN_FAILED' }],
+  ] as const) {
+    const active = planCot(document([reason('thought', 'x'), tool('task', 'inProgress')]), undefined, timestamp);
+    const done = drain(document([tool('task', 'inProgress')], status), active.state);
+    assert.equal(done.state.finished, true);
+    assert.equal(done.events.at(-1)!.event_type, type);
+    const actual = payload(done.events.at(-1)!);
+    assert.deepEqual('code' in terminal ? { code: actual.code } : { status: actual.status }, terminal);
+    assert.equal(bodies(done.events, 'REASONING_END').length, 1);
+    assert.deepEqual(bodies(done.events, 'TOOL_CALL_RESULT').map(x => x.content), ['结束状态未确认']);
+    assert.ok(bodies(done.events, 'TOOL_CALL_RESULT').every(x => x.status !== 'completed'));
+
+    const snapshot = planCot(document([reason('late', 'late')]), done.state, timestamp);
+    assert.equal(snapshot.caughtUp, true);
+    assert.deepEqual(snapshot.events, []);
+    assert.throws(() => nextCotSegment(document([]), done.state), /rollover/);
+    assertClock([...active.events, ...done.events]);
+  }
+});
+
+test('large nested-JSON UTF-8 content splits by code point and obeys both wire limits', () => {
+  const message = '界🧪"\\\n\u0000'.repeat(14000);
+  const result = drain(document([reason('__proto__', message, true)], 'completed'));
+  assert.equal(result.batches[0], 50);
+  assert.ok(result.batches.length > 1);
+  assert.equal(result.caughtUp, true);
+  assert.equal(text(result.events), message);
+  assertClock(result.events);
+  for (const part of bodies(result.events, 'REASONING_MESSAGE_CONTENT')) {
+    assert.equal(part.delta, part.delta!.toWellFormed());
+  }
+});
+
+test('rollover keeps acknowledged text, reports a later tool result once, and carries the clock', () => {
+  const items = Array.from({ length: 223 }, (_, i) => tool(String(i), 'completed'));
+  const initial = document([...items, tool('pending', 'inProgress'), reason('stream', '已发送：')]);
+  const first = drain(initial);
+  assert.equal(first.state.eventCount, 899);
+  const growingText = '新增🧪'.repeat(2400);
+  const growing = document([...items, tool('pending', 'inProgress'), reason('stream', '已发送：' + growingText)]);
+  const boundary = drain(growing, first.state);
+  assert.equal(boundary.state.eventCount, 900);
+  assert.equal(boundary.rollover, true);
+
+  const sealed = seal(growing, boundary.state);
+  assert.equal(sealed.state.eventCount, 908);
+  assert.equal(sealed.state.finished, false);
+  assert.equal(bodies(sealed.events, 'TOOL_CALL_RESULT').length, 0);
+  assert.match(text(sealed.events), /下一条/);
+
+  const next = nextCotSegment(growing, sealed.state);
+  const latest = document([...items, tool('pending', 'completed'), reason('stream', '已发送：' + growingText, true)]);
+  const after = drain(latest, next);
+  assert.equal(after.caughtUp, true);
+  assert.equal(text(boundary.events) + text(after.events), growingText);
+  assert.deepEqual(bodies(after.events, 'TOOL_CALL_RESULT').map(x => x.content), ['已完成']);
+  assert.notEqual(bodies(first.events, 'RUN_STARTED')[0]!.runId, bodies(after.events, 'RUN_STARTED')[0]!.runId);
+  assert.equal(bodies(first.events, 'RUN_STARTED')[0]!.threadId, bodies(after.events, 'RUN_STARTED')[0]!.threadId);
+  assert.notEqual(bodies(first.events, 'REASONING_START')[0]!.messageId,
+    bodies(after.events, 'REASONING_START')[0]!.messageId);
+  assert.deepEqual(planCot(latest, after.state, timestamp).events, []);
+  assertClock([...first.events, ...boundary.events, ...sealed.events, ...after.events]);
+});
+
+test('rollover reserves enough hard-budget slots for every simultaneously open entity', () => {
+  const doc = document(Array.from({ length: 380 }, (_, i) => reason(String(i), '进度' + i)));
+  const boundary = drain(doc);
+  assert.equal(boundary.rollover, true);
+  assert.ok(boundary.state.eventCount < 900);
+  const finished = seal(doc, boundary.state);
+  assert.ok(finished.state.eventCount <= 1000);
+  assert.ok(finished.batches.length > 1);
+
+  const all = [...boundary.events, ...finished.events];
+  const reasoningIds = (type: string) => bodies(all, type).map(x => x.messageId).sort();
+  assert.deepEqual(reasoningIds('REASONING_START'), reasoningIds('REASONING_END'));
+  assert.deepEqual(reasoningIds('REASONING_MESSAGE_START'), reasoningIds('REASONING_MESSAGE_END'));
+  assert.equal(all.at(-1)!.event_type, 'RUN_FINISHED');
+  assertClock(all);
+});

@@ -143,6 +143,9 @@ class FeishuStub implements FeishuPort {
     return `oc_group_${this.createdGroups.length}`;
   }
   async renameGroup() {}
+  async createCot() { return {messageId:'om_native',cotId:'cot_native'}; }
+  async appendCot() {}
+  async completeCot() {}
   async send(target: Target, value: PlatformMessage, uuid: string) {
     this.attempts.push({ target, message: value, uuid });
     const existing = this.sent.get(uuid);
@@ -242,6 +245,21 @@ test('syncs visible reasoning and provider labels, retaining the same card after
   const answer=findSent(f.feishu,'finished answer');assert(answer?.message.content.includes('Claude Code · T3'));assert(!answer.message.content.includes('Agy'));
   const count=f.feishu.sent.size;
   await f.restart();await f.bridge.tick();assert.equal(f.feishu.sent.size,count);
+});
+
+test('publishes a native CoT lifecycle between its Mac input and final answer without duplicate thinking cards',async t=>{
+  const f=fixture(t),s=f.t3.active.get('main')!,now=new Date().toISOString(),order:string[]=[];
+  s.reasoning=[{id:'native-thought',runId:'native-run',text:'visible thought',createdAt:now,complete:true}];
+  s.messages=[message('mac-input','user','input'),message('native-answer','assistant','native final',{runId:'native-run',providerLabel:'Agy'})];
+  s.cotRuns=[{threadId:'main',runId:'native-run',userMessageId:'mac-input',createdAt:now,status:'completed',items:[{id:'native-thought',kind:'reasoning',text:'visible thought',complete:true,timestamp:Date.now()}]}];
+  const originalSend=f.feishu.send.bind(f.feishu);
+  f.feishu.send=async(target,value,uuid)=>{order.push(value.content.includes('native final')?'answer':'input');return originalSend(target,value,uuid)};
+  f.feishu.createCot=async(target,origin)=>{assert.equal(origin,f.store.deliveredId('message:main:mac-input:0'));assert.equal(target.chatId,chat);order.push('create');return{messageId:'om_cot',cotId:'cot_1'}};
+  f.feishu.appendCot=async(_message,events)=>{assert(events.some(e=>e.event_type==='REASONING_MESSAGE_CONTENT'));order.push('append')};
+  f.feishu.completeCot=async()=>{order.push('complete')};
+  await f.bridge.tick();assert.deepEqual(order,['input','create','append','complete','answer']);
+  assert(!findSent(f.feishu,'visible thought'));assert.equal(f.store.db.prepare("SELECT state FROM cot_streams").get()?.state,'closed');
+  await f.restart();await f.bridge.tick();assert.equal(order.length,5);
 });
 
 test('reconciles a committed T3 message after ACK loss and a SQLite reopen', async t => {

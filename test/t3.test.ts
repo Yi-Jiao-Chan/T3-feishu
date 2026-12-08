@@ -87,7 +87,7 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15') {
               { id: 'q2', question: 'Pick several', multiSelect: true, options: [] },
             ] },
             { type: 'approval_request', requestId: 'stale', prompt: 'Do not echo' },
-            { type: 'command_execution', status: 'running', runId: 'r', input: token },
+            { id:'command-1', threadId:'thread', type: 'command_execution', status: 'running', runId: 'r', input: token },
             { id: 'thought', threadId: 'thread', type: 'reasoning', status: 'completed', runId: 'r', text: 'visible preview', textOmitted: true, streaming: false, startedAt: time, updatedAt: time },
             { id: 'foreign-thought', threadId: 'child', type: 'reasoning', text: 'not local', streaming: true },
           ],
@@ -216,6 +216,8 @@ test('connects with a scoped ticket, normalizes history, and invalidates per-thr
   assert.equal(snapshot.messages[2]?.complete, false);
   assert.equal(snapshot.messages[2]?.providerLabel,'Claude Code');
   assert.deepEqual(snapshot.reasoning?.map(r=>[r.id,r.text,r.complete]),[['old-thought','older visible thinking',true],['thought','full visible thinking',true]]);
+  assert.deepEqual(snapshot.cotRuns?.[0]?.items.map(i=>[i.kind,i.text??i.title]),[['reasoning','full visible thinking'],['tool','命令执行']]);
+  assert(!JSON.stringify(snapshot.cotRuns).includes(token));
   assert.deepEqual(snapshot.requests.map(request => request.id), ['approval', 'question']);
   assert.deepEqual(snapshot.progress, ['命令进行中']);
   await waitFor(() => changes.includes('thread'));

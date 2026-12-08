@@ -4,16 +4,19 @@ import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
 import { card, errorCode, splitText } from './cards.js';
+import { CotDelivery } from './cot-delivery.js';
 import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Submission, type Attachment, type Target } from './types.js';
 
 const HELP = 'Mac 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
 export class Bridge {
+  private readonly cot: CotDelivery;
   private running = false;
   private timer?: ReturnType<typeof setInterval>;
   private unsubscribe?: () => void;
   private stopped = false;
   constructor(readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,private log:Log=()=>{}) {
+    this.cot=new CotDelivery(store,feishu,event=>this.log(event));
     const app=this.store.meta('appId');if(app&&app!==config.feishu.appId)throw new Error('State belongs to another Feishu application');
     this.store.setMeta('appId',config.feishu.appId);
     const owner=this.store.meta('ownerId');
@@ -286,19 +289,25 @@ export class Bridge {
   private async sync(binding:Binding):Promise<void>{
     const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowed(snapshot.thread))return;
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
+    const cotKeys=new Map<string,string>();
+    for(const run of snapshot.cotRuns??[]){
+      if(run.createdAt<binding.cutoff)continue;
+      const key=this.cot.stage(run,target);if(key)cotKeys.set(run.runId,key);
+    }
     if(!binding.root_id&&snapshot.thread.title&&snapshot.thread.title!==binding.title){
       const group=this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
       if(group?.chat_id===binding.chat_id){try{await this.feishu.renameGroup(binding.chat_id,snapshot.thread.title);this.store.title(binding.thread_id,snapshot.thread.title)}catch(e){this.log('rename.deferred',{kind:errorCode(e)})}}
     }
     for(const thought of snapshot.reasoning??[]){
       if(thought.createdAt<binding.cutoff)continue;
+      if(thought.runId&&cotKeys.has(thought.runId))continue;
       const parts=splitText(thought.text);
       for(let i=0;i<parts.length;i++)this.store.stage(`reasoning:${binding.thread_id}:${thought.id}:${i}`,target,card('思考过程',parts[i]!,[],undefined,{complete:thought.complete}));
     }
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
       const parts=splitText(message.text);
-      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'Mac · T3':message.providerLabel?`${message.providerLabel} · T3`:'T3'}));
+      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'Mac · T3':message.providerLabel?`${message.providerLabel} · T3`:'T3'}),message.role==='assistant'&&message.runId?cotKeys.get(message.runId):undefined);
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
         if(Number(this.store.meta(`attachmentRetry:${key}`)??0)>Date.now())continue;
@@ -321,7 +330,7 @@ export class Bridge {
     }
     const priorRun=this.store.meta(`activeRun:${binding.thread_id}`);
     if(priorRun&&priorRun!==snapshot.activeRunId&&this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(`progress:${binding.thread_id}:${priorRun}`))this.store.stage(`progress:${binding.thread_id}:${priorRun}`,target,card('执行进度',this.store.meta(`progressBody:${binding.thread_id}:${priorRun}`)||'本轮已结束。',[],undefined,{complete:true}));
-    if(snapshot.activeRunId&&snapshot.progress.length){
+    if(snapshot.activeRunId&&snapshot.progress.length&&!cotKeys.has(snapshot.activeRunId)){
       const progress=snapshot.progress.slice(-12).join('\n').slice(-6000);
       this.store.setMeta(`progressBody:${binding.thread_id}:${snapshot.activeRunId}`,progress);
       this.store.stage(`progress:${binding.thread_id}:${snapshot.activeRunId}`,target,card('执行进度',progress,[],undefined,{complete:false}));
@@ -338,6 +347,11 @@ export class Bridge {
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
   }
   async flush():Promise<void>{
+    await this.flushCards();
+    await this.cot.flush();
+    await this.flushCards();
+  }
+  private async flushCards():Promise<void>{
     for(const row of this.store.deliveries()){
       if(row.hash===row.sent_hash){this.store.delivered(row.key,row.message_id!,row.hash);continue;}
       const wirePayload=row.message_id?row.payload:(row.attempt_payload??row.payload),wireHash=row.message_id?row.hash:(row.attempt_hash??row.hash);

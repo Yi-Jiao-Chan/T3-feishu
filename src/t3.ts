@@ -4,6 +4,8 @@ import {
   UncertainWriteError,
   type Attachment,
   type ChatMessage,
+  type CotDocument,
+  type CotItem,
   type Json,
   type PendingRequest,
   type Submission,
@@ -568,11 +570,26 @@ export class T3Client implements T3Port {
     const turnItems = rows(projection.turnItems);
     const localItems=rows(projection.visibleTurnItems).filter(row=>row.sourceThreadId===threadId&&row.visibility==='local').map(row=>record(row.item));
     const reasoning=await this.#visibleReasoning(threadId,[...history.reasoning,...localItems,...turnItems],thread.createdAt);
+    const toolsById=new Map([...localItems,...turnItems].filter(item=>item.threadId===undefined||item.threadId===threadId).map(item=>[string(item.id),item]));
+    const toolLabels:Record<string,string>={command_execution:'命令执行',file_change:'文件修改',file_search:'文件搜索',web_search:'网页搜索',dynamic_tool:'工具调用',subagent:'子任务'};
+    const cotRuns:CotDocument[]=rows(projection.runs).filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').map(run=>{
+      const runId=string(run.id),createdAt=string(run.requestedAt)||string(run.startedAt)||thread.createdAt;
+      const timestamp=(value:unknown)=>Date.parse(string(value))||Date.parse(createdAt)||Date.now();
+      const items:CotItem[]=reasoning.filter(item=>item.runId===runId).map(item=>({id:item.id,kind:'reasoning',text:item.text,complete:item.complete,timestamp:timestamp(item.createdAt)}));
+      for(const item of toolsById.values()){
+        const title=toolLabels[string(item.type)];if(!title||item.runId!==runId||!string(item.id))continue;
+        const status:CotItem['status']=item.status==='completed'?'completed':item.status==='failed'?'failed':item.status==='declined'?'declined':item.status==='running'||item.status==='pending'?'inProgress':'unknown';
+        items.push({id:string(item.id),kind:'tool',title,status,timestamp:timestamp(item.startedAt??item.updatedAt)});
+      }
+      items.sort((a,b)=>a.timestamp-b.timestamp);
+      const status:CotDocument['status']=run.status==='completed'?'completed':run.status==='failed'?'failed':run.status==='interrupted'||run.status==='cancelled'?'interrupted':'inProgress';
+      return {threadId,runId,userMessageId:optional(run.userMessageId),createdAt,status,items};
+    });
     const requestItems = new Map(turnItems.map(item => [item.requestId, item]));
     const requests = rows(projection.runtimeRequests).flatMap(request =>
       toRequest(request, requestItems.get(request.id) ?? {}) ?? []);
     return {
-      thread, sequence, activeRunId, requests, reasoning,
+      thread, sequence, activeRunId, requests, reasoning, cotRuns,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
     };

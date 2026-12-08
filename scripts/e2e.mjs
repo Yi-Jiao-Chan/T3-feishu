@@ -91,7 +91,8 @@ async function setup(){
   await rpc('orchestration.dispatchCommand',{type:'thread.model-selection.set',commandId:randomUUID(),threadId:state.threadId,modelSelection:selection()});
   await modelGuard();record('model-selection','PASS',{...selection(),threadId:state.threadId});
   const marker='SEED'+state.id;
-  await t3.send(state.threadId,{commandId:randomUUID(),messageId:randomUUID(),text:`端到端验收，只回复 ${marker}。不调用工具、不读取或修改文件。`,attachments:[]});
+  const seed=process.argv.includes('--probe-reasoning')?`不调用工具，求最小正整数 n：除以 5、7、9 的余数依次为 4、6、8，且能被 11 整除。只输出 ${marker} 和 n。`:`端到端验收，只回复 ${marker}。不调用工具、不读取或修改文件。`;
+  await t3.send(state.threadId,{commandId:randomUUID(),messageId:randomUUID(),text:seed,attachments:[]});
   const binding=await until('automatic group discovery',()=>db.prepare('SELECT * FROM bindings WHERE thread_id=?').get(state.threadId));state.chatId=binding.chat_id;save();
   await until('seed complete',async()=>{const s=await snapshot();return !s.activeRunId&&s.messages.some(m=>m.role==='assistant'&&m.text.includes(marker));},60000);
   await enableBot();
@@ -130,6 +131,28 @@ async function reasoning(){
   const marker='THINK'+state.id;
   const m=await send(`不调用工具，求最小正整数 n：除以 5、7、9 的余数依次为 4、6、8，且能被 11 整除。回答只输出 ${marker} 和 n。`);
   await verifyReasoning(await waitReply(m.message_id,marker));
+}
+async function native(){
+  const marker='NATIVE'+state.id+Date.now().toString().slice(-5);
+  const task=process.argv.includes('--with-tool')?'先只执行一次 pwd，不读取或修改任何文件，然后':'不调用工具，';
+  const m=await send(`${task}求最小正整数 n：除以 5、7、9 的余数依次为 4、6、8，且能被 11 整除。只输出 ${marker} 和 n。`);
+  const evidence=await waitReply(m.message_id,marker);
+  await nativeReadback(evidence.runId,evidence);
+}
+async function nativeReadback(runId,evidence={}){
+  if(typeof runId!=='string'){
+    const p=await projection();runId=p.runs.filter(r=>r.status==='completed').at(-1)?.id;assert(runId);
+  }
+  const row=await until('native CoT lifecycle closed',()=>db.prepare("SELECT * FROM cot_streams WHERE thread_id=? AND run_id=? AND state='closed'").get(state.threadId,runId));
+  const doc=JSON.parse(row.document),confirmed=JSON.parse(row.confirmed);
+  assert(confirmed.finished);assert(row.cot_id&&row.message_id);assert(doc.items.some(i=>i.kind==='reasoning'));
+  const published=await f.api.request({method:'GET',url:'/open-apis/im/v1/messages/'+row.message_id});assert.equal(published.code,0);
+  const item=published.data.items[0];assert.equal(item.chat_id,state.chatId);
+  // Native message readback must identify CoT, never the ordinary interactive card type.
+  assert.equal(item.msg_type,'cot');
+  for(const thought of doc.items.filter(i=>i.kind==='reasoning'))assert(!db.prepare('SELECT 1 FROM outbox WHERE key LIKE ?').get(`reasoning:${state.threadId}:${thought.id}:%`));
+  if(process.argv.includes('--with-tool'))assert(doc.items.some(i=>i.kind==='tool'&&i.status==='completed'));
+  record('native-cot-lifecycle','PASS',{...evidence,runId,messageId:row.message_id,cotId:row.cot_id,msgType:item.msg_type,reasoningItems:doc.items.filter(i=>i.kind==='reasoning').length,tools:doc.items.filter(i=>i.kind==='tool').map(i=>({title:i.title,status:i.status}))});
 }
 async function verifyReasoning(evidence){
   const s=await snapshot();
@@ -228,7 +251,7 @@ async function cleanup(){
   const owner=db.prepare("SELECT value FROM meta WHERE key='ownerId'").get()?.value;assert(await f.isOwnerOnlyGroup(state.chatId,owner));record('temporary-access-removed','PASS');
 }
 try{
-  const phases={setup,resumeSetup,messages,smoke,reasoning,attachments,verifyOutbound,guards,restart,catchup,rename,question,cleanup};assert(phases[phase],'Unknown phase');await phases[phase]();
+  const phases={setup,resumeSetup,enableBot,messages,smoke,reasoning,native,nativeReadback,attachments,verifyOutbound,guards,restart,catchup,rename,question,cleanup};assert(phases[phase],'Unknown phase');await phases[phase]();
 }catch(e){record(phase,'FAIL',{reason:e instanceof Error?e.message:'Unknown failure'});process.exitCode=1;
   if(state.threadId&&phase!=='cleanup')try{const s=await snapshot();if(s.activeRunId){await t3.stop(state.threadId,s.activeRunId,randomUUID());record('failed-phase-run-stopped','PASS',{runId:s.activeRunId});}}catch{record('failed-phase-run-stop','FAIL',{reason:'Could not stop the test run; inspect it before continuing'});}
 }

@@ -2,16 +2,20 @@ import { createHash } from 'node:crypto';
 import { addAbortSignal, Readable } from 'node:stream';
 import * as lark from '@larksuiteoapi/node-sdk';
 import {
-  type CardClick, type FeishuPort, type Incoming, type Json, type PlatformMessage,
+  CotRejectedError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
+  type Incoming, type Json, type PlatformMessage,
   type Resource, type Target, UncertainWriteError,
 } from './types.js';
 
 const IM = '/open-apis/im/v1';
+const COT_PATH = `${IM}/message_cot`;
 const BOT_INFO = '/open-apis/bot/v3/info';
 const API_TIMEOUT_MS = 15_000;
 const STARTUP_TIMEOUT_MS = 30_000;
 const MAX_EVENT_CONTENT = 1024 * 1024;
 const MAX_ERROR_BODY = 64 * 1024;
+const MAX_COT_EVENTS = 50;
+const MAX_COT_EVENT_BYTES = 4096;
 
 // The SDK's error and trace arguments can contain credentials and message bodies.
 const discard = () => {};
@@ -232,7 +236,7 @@ function integer(value: unknown): number | undefined {
 }
 
 class FeishuApiError extends Error {
-  constructor(operation: string, status?: number, code?: number) {
+  constructor(operation: string, readonly status?: number, readonly code?: number) {
     const details = [
       status === undefined ? '' : `HTTP ${status}`,
       code === undefined ? '' : `platform code ${code}`,
@@ -409,6 +413,72 @@ export class FeishuGateway implements FeishuPort {
     });
   }
 
+  async createCot(target: Target, origin?: string): Promise<CotMessage> {
+    const operation = 'create native CoT';
+    const receiveId = pathSegment(target.chatId);
+    const source = target.rootId || origin;
+    if (source) {
+      const result = await this.json('verify native CoT origin', {
+        method: 'GET', url: `${IM}/messages/${pathSegment(source)}`,
+      });
+      const items = object(result.data)?.items;
+      const matched = Array.isArray(items) && items.some(raw => {
+        const item = object(raw);
+        return item?.message_id === source && item.chat_id === receiveId &&
+          (item.deleted === false || item.deleted === undefined);
+      });
+      if (!matched) throw new Error('Feishu native CoT origin is unavailable in the bound chat');
+    }
+
+    const result = await this.cotJson(operation, {
+      method: 'POST', url: COT_PATH,
+      params: { receive_id_type: 'chat_id' },
+      data: {
+        receive_id: receiveId,
+        ...(source ? { origin_message_id: source } : {}),
+        ...(target.rootId ? { reply_in_thread: true } : {}),
+      },
+    });
+    return {
+      messageId: this.outputId(operation, result, 'message_id'),
+      cotId: this.outputId(operation, result, 'cot_id'),
+    };
+  }
+
+  async appendCot(message: CotMessage, events: CotEvent[]): Promise<void> {
+    const messageId = pathSegment(message.messageId);
+    const cotId = pathSegment(message.cotId);
+    if (!events.length || events.length > MAX_COT_EVENTS) throw new Error('Invalid Feishu native CoT batch size');
+    const wireEvents: CotEvent[] = [];
+    let previous = 0;
+    for (const event of events) {
+      if (!event || !identifier(event.event_type) || !Number.isSafeInteger(event.timestamp) || event.timestamp <= previous ||
+          typeof event.content !== 'string') throw new Error('Invalid Feishu native CoT event');
+      const wire = { event_type: event.event_type, content: event.content, timestamp: event.timestamp };
+      if (Buffer.byteLength(JSON.stringify(wire)) > MAX_COT_EVENT_BYTES || !parseObject(wire.content)) {
+        throw new Error('Invalid Feishu native CoT event');
+      }
+      wireEvents.push(wire);
+      previous = wire.timestamp;
+    }
+    await this.cotJson('append native CoT', {
+      method: 'PUT', url: COT_PATH,
+      data: { message_id: messageId, cot_id: cotId, events: wireEvents },
+    });
+  }
+
+  async completeCot(message: CotMessage, reason: 'done' | 'error'): Promise<void> {
+    const messageId = pathSegment(message.messageId);
+    const cotId = pathSegment(message.cotId);
+    if (reason !== 'done' && reason !== 'error') throw new Error('Invalid Feishu native CoT completion reason');
+    await this.cotJson('complete native CoT', {
+      method: 'POST', url: `${COT_PATH}/complete/${cotId}`,
+      params: { message_id: messageId, reason },
+      // The SDK supplies an empty object for POST requests with no data.
+      transformRequest: [() => undefined],
+    });
+  }
+
   async download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array> {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error('Feishu resource size limit is invalid');
     const operation = 'download resource';
@@ -519,6 +589,19 @@ export class FeishuGateway implements FeishuPort {
     if (result && code === 0) return result;
     if (code === undefined && request.method !== 'GET') throw new UncertainWriteError(`Feishu ${operation}`);
     throw new FeishuApiError(operation, undefined, code);
+  }
+
+  private async cotJson(operation: string, request: ApiRequest): Promise<Json> {
+    try {
+      return await this.json(operation, request);
+    } catch (error) {
+      if (error instanceof FeishuApiError && error.code &&
+          error.code !== 230049 && error.code !== 99991400 &&
+          error.status !== 408 && error.status !== 429 && (error.status === undefined || error.status < 500)) {
+        throw new CotRejectedError(error.message);
+      }
+      throw error;
+    }
   }
 
   private outputId(operation: string, result: Json, key: string): string {
