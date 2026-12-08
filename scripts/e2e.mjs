@@ -148,13 +148,15 @@ async function nativeReadback(runId,evidence={}){
   assert(confirmed.finished);assert(row.cot_id&&row.message_id);assert(doc.items.some(i=>i.kind==='reasoning'));
   const published=await f.api.request({method:'GET',url:'/open-apis/im/v1/messages/'+row.message_id});assert.equal(published.code,0);
   const item=published.data.items[0];assert.equal(item.chat_id,state.chatId);
-  // Native message readback must identify CoT, never the ordinary interactive card type.
-  assert.equal(item.msg_type,'cot');
+  // Feishu exposes native CoT's compatibility summary as post. Its native
+  // identity/lifecycle is confirmed by the message_cot API and durable cursor.
+  assert.equal(item.msg_type,'post');assert.equal(row.phase,'complete');
   for(const thought of doc.items.filter(i=>i.kind==='reasoning'))assert(!db.prepare('SELECT 1 FROM outbox WHERE key LIKE ?').get(`reasoning:${state.threadId}:${thought.id}:%`));
   if(process.argv.includes('--with-tool'))assert(doc.items.some(i=>i.kind==='tool'&&i.status==='completed'));
-  record('native-cot-lifecycle','PASS',{...evidence,runId,messageId:row.message_id,cotId:row.cot_id,msgType:item.msg_type,reasoningItems:doc.items.filter(i=>i.kind==='reasoning').length,tools:doc.items.filter(i=>i.kind==='tool').map(i=>({title:i.title,status:i.status}))});
+  record('native-cot-lifecycle','PASS',{...evidence,runId,messageId:row.message_id,cotId:row.cot_id,readbackType:item.msg_type,api:'message_cot',reasoningItems:doc.items.filter(i=>i.kind==='reasoning').length,tools:doc.items.filter(i=>i.kind==='tool').map(i=>({title:i.title,status:i.status}))});
 }
 async function verifyReasoning(evidence){
+  if(db.prepare('SELECT 1 FROM cot_streams WHERE thread_id=? AND run_id=?').get(state.threadId,evidence.runId))return nativeReadback(evidence.runId,evidence);
   const s=await snapshot();
   const thoughts=(s.reasoning??[]).filter(r=>r.runId===evidence.runId);
   if(!thoughts.length){record('visible-reasoning-roundtrip','NOT_PRODUCED',{...evidence,reason:'This provider run did not expose a reasoning item'});return;}
