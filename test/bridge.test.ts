@@ -828,10 +828,16 @@ test('mentions the original Feishu sender once and keeps earlier reply context w
   assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
   assert(!findSent(f.feishu,'Historic reply')?.message.content.includes('<at'));
   assert(!findSent(f.feishu,'Another item')?.message.content.includes('<at'));
-  delete snap.messages.find(m=>m.id==='new-reply')!.contextWindow;
+  // Bounded history can lose both the run and its per-run metadata.
+  snap.queueRuns=[];
+  const historical=snap.messages.find(m=>m.id==='new-reply')!;
+  delete historical.contextWindow;
+  delete historical.model;
+  delete historical.effort;
   await f.restart();
   await f.bridge.tick();
-  assert.match(sent.message.content,/上下文 250 \/ 1,000 tokens/);
+  assert.match(sent.message.content,/test-model.*思考强度 low.*上下文 250 \/ 1,000 tokens/);
+  assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
   assert.equal(f.feishu.updates.length,0);
 });
 

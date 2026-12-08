@@ -6,7 +6,7 @@ import { Store, stableId, type Binding, type Inbox } from './store.js';
 import { answeredCard, card, errorCode, splitText } from './cards.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type Submission, type Attachment, type Target, type ChatMessage } from './types.js';
+import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage } from './types.js';
 
 const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
 
@@ -23,6 +23,11 @@ function contextWindowText(window:ChatMessage['contextWindow']):string|undefined
   if(maxTokens!==undefined)return `上下文窗口 ${format(maxTokens)} tokens`;
   if(usedTokens!==undefined)return `上下文已用 ${format(usedTokens)} tokens`;
 }
+
+type ReplyMetadata = {
+  providerLabel?:string; model?:string; effort?:string; context?:string;
+  mention?:string; mentionMessageId?:string;
+};
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
@@ -406,38 +411,18 @@ export class Bridge {
       for(let i=0;i<parts.length;i++)this.store.stage(`reasoning:${binding.thread_id}:${thought.id}:${i}`,target,card('思考过程',parts[i]!,[],undefined,{complete:thought.complete}));
     }
     const replyRuns=new Map(snapshot.queueRuns?.map(run=>[run.id,run]));
-    const mentionedRuns=new Set<string>();
-    const replyMentionsSince=this.store.meta('replyMentionsSince')!;
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
       const parts=commentary.has(message.id)?[]:splitText(message.text);
       const input=message.role==='user';
       const run=message.runId?replyRuns.get(message.runId):undefined;
-      let mention:string|undefined;
-      if(!input&&parts.length&&message.complete&&run?.status==='completed'&&!mentionedRuns.has(run.id)){
-        mentionedRuns.add(run.id);
-        if(message.createdAt>=replyMentionsSince){
-          const origin=this.queue.origin(binding,run.userMessageId);
-          mention=origin?.senderId;
-          if(!this.store.isOrigin(run.userMessageId)&&managedGroup)mention=this.config.feishu.ownerId;
-        }
-      }
-      let context=contextWindowText(message.contextWindow);
-      if(!input&&message.runId){
-        const key=`replyContext:${binding.thread_id}:${message.runId}`;
-        const saved=this.store.meta(key);
-        // A provider-thread context snapshot disappears from older runs once
-        // a newer turn starts. Keep the observation with its original run.
-        if(context&&message.complete&&context!==saved)this.store.setMeta(key,context);
-        context??=saved;
-      }
-      const source=input?'用户消息 · T3':[message.providerLabel,message.model,
-        message.effort?`思考强度 ${message.effort}`:undefined,context,'T3'].filter(Boolean).join(' · ');
+      const footer=input?{source:'用户消息 · T3',mention:undefined}:
+        parts.length?this.replyFooter(binding,message,run,managedGroup):undefined;
       const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
       const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
       for(let i=0;i<parts.length;i++){
         this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,
-          card(label,parts[i]!,[],undefined,{source,mention:i===0?mention:undefined}),cotKey);
+          card(label,parts[i]!,[],undefined,{source:footer?.source,mention:i===0?footer?.mention:undefined}),cotKey);
       }
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
@@ -490,6 +475,32 @@ export class Bridge {
     }
     for(const id of old.filter(id=>!pendingIds.includes(id)&&!answeredIds.has(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
+  }
+  private replyFooter(binding:Binding,message:ChatMessage,run:QueueRun|undefined,managedGroup:boolean){
+    const key=message.runId?`replyMetadata:${binding.thread_id}:${message.runId}`:undefined;
+    const stored=key?this.store.meta(key):undefined;
+    const saved=(stored?JSON.parse(stored):{}) as ReplyMetadata;
+    const metadata:ReplyMetadata={
+      ...saved,
+      providerLabel:message.providerLabel??saved.providerLabel,
+      model:message.model??saved.model,
+      effort:message.effort??saved.effort,
+      context:contextWindowText(message.contextWindow)??saved.context,
+    };
+    if(!metadata.mentionMessageId&&message.complete&&run?.status==='completed'){
+      metadata.mentionMessageId=message.id;
+      if(message.createdAt>=this.store.meta('replyMentionsSince')!){
+        const origin=this.queue.origin(binding,run.userMessageId);
+        metadata.mention=origin?.senderId;
+        if(!this.store.isOrigin(run.userMessageId)&&managedGroup)metadata.mention=this.config.feishu.ownerId;
+      }
+    }
+    // Keep the original footer when T3 pages this run out of its live window.
+    const encoded=JSON.stringify(metadata);
+    if(key&&message.complete&&encoded!==stored)this.store.setMeta(key,encoded);
+    return {source:[metadata.providerLabel,metadata.model,metadata.effort?`思考强度 ${metadata.effort}`:undefined,
+      metadata.context,'T3'].filter(Boolean).join(' · '),
+      mention:metadata.mentionMessageId===message.id?metadata.mention:undefined};
   }
   async flush():Promise<void>{
     await this.flushCards();
