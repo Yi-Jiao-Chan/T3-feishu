@@ -13,6 +13,25 @@ const panel = (title: string, content: string, expanded = false): Json => ({
   elements:[markdown(content,'notation')],
 });
 
+export function normalizeCardContent(content: string): string {
+  if (!content.includes('t3-context://')) return content;
+  let changed = false;
+  const document = JSON.parse(content, (_key, value: unknown) => {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const element = value as Json;
+      if (element.tag === 'markdown' && typeof element.content === 'string') {
+        // Mac's composer embeds local attachment references in its Markdown.
+        // Feishu treats image URLs as image keys; the actual files are sent separately.
+        const text = element.content.replace(/!?\[((?:\\.|[^\]\\\r\n])*)\]\(t3-context:\/\/[^\s)]+\)/g, '$1');
+        changed ||= text !== element.content;
+        element.content = text;
+      }
+    }
+    return value;
+  });
+  return changed ? JSON.stringify(document) : content;
+}
+
 export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
   const reply = title === 'T3 回复' || title === 'Agy / T3 回复' || title === 'T3 正在回复';
   const input = title === 'Mac / T3 输入';
@@ -65,7 +84,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   } else if (buttons.length) {
     elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});
   }
-  return {type:'interactive',content:JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'8px',elements}})};
+  return {type:'interactive',content:normalizeCardContent(JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'8px',elements}}))};
 }
 export function answeredCard(request: AnsweredRequest): PlatformMessage {
   return card('已回答',request.questions.map(question=>{

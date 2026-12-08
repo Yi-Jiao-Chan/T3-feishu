@@ -221,6 +221,30 @@ function uploadForm(request: ApiRequest | undefined): FormData {
   return form;
 }
 
+test('normalizes frozen Mac attachment cards on send, retry, reply and update without changing UUIDs', async () => {
+  const requests: ApiRequest[]=[];
+  const frozen=JSON.stringify({schema:'2.0',body:{elements:[{tag:'markdown',content:'![shot.png](t3-context://v1/image/image_old) [note.txt](t3-context://v1/file/file_old)'},{tag:'button',behaviors:[{type:'callback',value:{token:'keep-token'}}]}]}});
+  let loseAck=true;
+  const gateway=new FeishuGateway(config,{api:{request:async request=>{
+    requests.push(request);
+    const doc=JSON.parse(String(request.data?.content));
+    assert.equal(doc.body.elements[0].content,'shot.png note.txt');
+    assert.equal(doc.body.elements[1].behaviors[0].value.token,'keep-token');
+    if(loseAck){loseAck=false;throw new Error('lost ACK');}
+    return {code:0,data:{message_id:'om_recovered'}};
+  }}});
+  const message={type:'interactive' as const,content:frozen};
+  await assert.rejects(gateway.send({chatId:'oc_group'},message,'original_uuid'),UncertainWriteError);
+  assert.equal(await gateway.send({chatId:'oc_group'},message,'original_uuid'),'om_recovered');
+  await gateway.send({chatId:'oc_group',rootId:'om_root'},message,'reply_uuid');
+  await gateway.update('om_recovered',message);
+  assert.equal(requests[0]?.data?.uuid,'original_uuid');
+  assert.deepEqual(requests[0]?.data,requests[1]?.data);
+  assert.equal(requests[2]?.data?.uuid,'reply_uuid');
+  assert.equal(requests[3]?.method,'PATCH');
+  assert.equal(message.content,frozen,'do not mutate the stored attempt');
+});
+
 test('passes idempotency UUIDs for sends and creation, and writes multipart files and images', async () => {
   const requests: ApiRequest[] = [];
   const gateway = new FeishuGateway(config, { api: { request: async request => {

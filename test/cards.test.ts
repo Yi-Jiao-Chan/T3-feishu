@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answeredCard, card } from '../src/cards.js';
+import { answeredCard, card, normalizeCardContent } from '../src/cards.js';
 
 function render(...args: Parameters<typeof card>): any {
   return JSON.parse(card(...args).content);
@@ -11,6 +11,16 @@ test('escapes native tags in markdown while retaining generated footer markup', 
   assert.equal(doc.body.elements[0].content, '**hello** &lt;at id="all"&gt;x&lt;/at&gt;');
   assert.equal(doc.body.elements[2].content, "<font color='grey'>Codex · T3 &lt;at&gt;</font>");
   assert.equal(render('Agy / T3 回复', 'legacy').body.elements[2].content, "<font color='grey'>T3</font>");
+});
+
+test('Mac attachment references keep their labels without becoming invalid Feishu image keys', () => {
+  const text='只回复 MAC_ATTACH_OK [说明 (1).txt](t3-context://v1/file/file_id) ![截图.png](t3-context://v1/image/image_id) [website](https://example.com) ![native](img_valid)';
+  const doc=render('Mac / T3 输入',text);
+  assert.equal(doc.body.elements[0].content,'只回复 MAC_ATTACH_OK 说明 (1).txt 截图.png [website](https://example.com) ![native](img_valid)');
+  const nested=render('需要回答','Question',[],undefined,{details:'![带\\]括号.png](t3-context://v1/image/image_id)'});
+  assert.equal(nested.body.elements[2].elements[0].content,'带\\]括号.png');
+  const normalized=JSON.stringify(doc);
+  assert.equal(normalizeCardContent(normalized),normalized);
 });
 
 test('thinking is folded, escapes its content, and reflects completion', () => {

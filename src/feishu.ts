@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { addAbortSignal, Readable } from 'node:stream';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { enableCardFrames, type Diagnostic } from './feishu-ws.js';
+import { normalizeCardContent } from './cards.js';
 import {
   CotRejectedError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
   type Incoming, type Json, type PlatformMessage,
@@ -416,7 +417,9 @@ export class FeishuGateway implements FeishuPort {
 
   async send(target: Target, message: PlatformMessage, uuid: string): Promise<string> {
     const operation = target.rootId ? 'reply to message' : 'send message';
-    const data = { msg_type: message.type, content: message.content, uuid };
+    // Also normalize frozen attempts persisted by older bridge versions, keeping
+    // their original UUID so recovery cannot create a duplicate message.
+    const data = { msg_type: message.type, content: message.type === 'interactive' ? normalizeCardContent(message.content) : message.content, uuid };
     const result = await this.json(operation, target.rootId ? {
       method: 'POST', url: `${IM}/messages/${pathSegment(target.rootId)}/reply`,
       data: { ...data, reply_in_thread: true },
@@ -430,7 +433,7 @@ export class FeishuGateway implements FeishuPort {
   async update(messageId: string, message: PlatformMessage): Promise<void> {
     if (message.type !== 'interactive') throw new Error('Feishu card update requires an interactive message');
     await this.json('update card', {
-      method: 'PATCH', url: `${IM}/messages/${pathSegment(messageId)}`, data: { content: message.content },
+      method: 'PATCH', url: `${IM}/messages/${pathSegment(messageId)}`, data: { content: normalizeCardContent(message.content) },
     });
   }
 
