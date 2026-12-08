@@ -298,7 +298,7 @@ export class Bridge {
     if(!binding||binding.chat_id!==click.chatId||!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
     if(action.queue){
       const run=snap.queueRuns?.find(value=>value.id===a.request_id);
-      const origin=run&&this.queue.origin(binding,run);
+      const origin=run&&this.queue.origin(binding,run.userMessageId);
       if(!run||!origin||this.queue.deliveredCardId(a.thread_id,run)!==click.messageId||
         (click.senderId!==origin.senderId&&click.senderId!==this.config.feishu.ownerId)){
         this.store.state(row.id,'ignored');return;

@@ -75,12 +75,16 @@ export interface QueueRun {
   id: string; userMessageId: string; status: string; position: number;
   held: boolean; steerPending: boolean; freshContext: boolean;
 }
+export interface PromotedSteer {
+  userMessageId: string; runId: string; status: string;
+}
 export type QueueAction = {kind: 'steer'; targetRunId: string} | {kind: 'start' | 'cancel'};
 export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
   activeRunId?: string; sequence: number; progress: string[];
   heldQueueCount?: number;
   queueRuns?: QueueRun[];
+  promotedSteers?: PromotedSteer[];
   steerTargetRunId?: string;
   reasoning?: Reasoning[];
   cotRuns?: CotDocument[];

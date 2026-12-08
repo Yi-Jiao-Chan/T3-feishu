@@ -420,6 +420,25 @@ test('uses T3 native queued-message promotion without sending the input anew', a
     targetRunId:'r',threadId:'thread',commandId:'steer-once'});
 });
 
+test('projects promoted user items after T3 removes their consumed queue runs',async t=>{
+  const steer={id:'steer-item',threadId:'thread',type:'user_message',messageId:'steer-message',runId:'r',
+    inputIntent:'promoted_queued_to_steer'};
+  const {client}=await mock(t,3000,'0.1.15',{
+    runs:[{id:'r',status:'running',userMessageId:'original'}],
+    turnItems:[{...steer,status:'completed'},
+      {...steer,id:'unrelated',messageId:'not-local',threadId:'other',status:'completed'}],
+  },{},[
+    {sourceThreadId:'thread',visibility:'local',item:{...steer,status:'pending'}},
+    {sourceThreadId:'thread',visibility:'local',item:{...steer,id:'older-item',messageId:'older-steer',runId:'older',status:'completed'}},
+  ]);
+  const snapshot=await client.snapshot('thread');
+  assert.deepEqual(snapshot.queueRuns?.map(run=>run.userMessageId),['original']);
+  assert.deepEqual(snapshot.promotedSteers,[
+    {userMessageId:'steer-message',runId:'r',status:'completed'},
+    {userMessageId:'older-steer',runId:'older',status:'completed'},
+  ]);
+});
+
 test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {
   const { client, requests, uploads } = await mock(t);
   const snapshot = await client.snapshot('thread');

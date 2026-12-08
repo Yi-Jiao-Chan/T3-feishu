@@ -121,6 +121,10 @@ function isCotItem(item: Json): boolean {
     (item.type === 'assistant_message' && item.phase === 'commentary' && item.delivery !== 'async');
 }
 
+function isPromotedSteer(item: Json): boolean {
+  return item.type === 'user_message' && item.inputIntent === 'promoted_queued_to_steer';
+}
+
 function bodyOmitted(item: Json): boolean {
   return item.textOmitted === true || item.outputOmitted === true ||
     item.promptOmitted === true || item.resultOmitted === true;
@@ -562,7 +566,7 @@ export class T3Client implements T3Port {
       }
       for (const item of localTurnItems(rows(page.items), threadId)) {
         const id = string(item.id);
-        if (id && isCotItem(item)) items.set(id, item);
+        if (id && (isCotItem(item) || isPromotedSteer(item))) items.set(id, item);
       }
       cursor = page.hasMoreHistory === true ? optional(page.nextCursor) : undefined;
       if (page.hasMoreHistory === true && !cursor) throw new T3Error('history', 'missing next history cursor');
@@ -671,15 +675,19 @@ export class T3Client implements T3Port {
       position:number(run.queuePosition),held:run.queueHeld===true,
       steerPending:!!run.steerWhenReadyRunId,freshContext:run.freshContext===true,
     })).filter(run=>run.id&&run.userMessageId);
-    const cotItems = new Map<string, Json>();
+    const projectedItems = new Map<string, Json>();
     for (const item of [...history.items, ...localRequestItems]) {
       const id = string(item.id);
-      if (id && (item.threadId === undefined || item.threadId === threadId)) cotItems.set(id, item);
+      if (id && (item.threadId === undefined || item.threadId === threadId)) projectedItems.set(id, item);
     }
+    const promotedSteers = [...projectedItems.values()].filter(isPromotedSteer).flatMap(item => {
+      const userMessageId=optional(item.messageId), runId=optional(item.runId);
+      return userMessageId&&runId?[{userMessageId,runId,status:string(item.status)}]:[];
+    });
     const reasoning: Reasoning[] = [];
     const itemsByRun = new Map<string, CotItem[]>();
     const credentials = [this.#token()];
-    for (const projected of [...cotItems.values()].filter(isCotItem).sort((a,b) => number(a.ordinal) - number(b.ordinal))) {
+    for (const projected of [...projectedItems.values()].filter(isCotItem).sort((a,b) => number(a.ordinal) - number(b.ordinal))) {
       const runId = optional(projected.runId);
       const label = toolLabels.get(string(projected.type));
       if (projected.type !== 'reasoning' && (!runId || !runProviders.has(runId))) continue;
@@ -734,7 +742,7 @@ export class T3Client implements T3Port {
       return [{id: string(request.id), title: approvalTitle(item, requestTools), decision}];
     });
     return {
-      thread, sequence, activeRunId, heldQueueCount, queueRuns, steerTargetRunId, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
+      thread, sequence, activeRunId, heldQueueCount, queueRuns, promotedSteers, steerTargetRunId, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
     };

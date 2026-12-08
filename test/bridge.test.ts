@@ -297,24 +297,37 @@ test('renders and updates one Feishu queue card and sends native steer for its a
     assert.equal(threadId,'main');
     assert.equal(runId,'queued');
     operations.push(action);
-    snap.queueRuns![0]!.status='cancelled';
+    // T3 removes the consumed queue row before exposing the next snapshot.
+    snap.queueRuns=[];
+    snap.promotedSteers=[{userMessageId:messageId,runId:'active-second',status:'pending'}];
     snap.messages.find(item=>item.id===messageId)!.runId='active-second';
   };
   const input=click('valid-steer',current,cardId);
   await f.bridge.acceptClick(input);
   await f.bridge.tick();
+  const delivered=[...f.feishu.sent.values()].find(sent=>sent.id===cardId);
+  assert.match(delivered?.message.content??'',/正在追加引导/);
+  assert(!delivered?.message.content.includes('callback'));
   await f.restart();
   await f.bridge.acceptClick(input);
+  snap.promotedSteers[0]!.status='completed';
   await f.bridge.tick();
   assert.deepEqual(operations,[{kind:'steer',targetRunId:'active-second'}]);
   assert.equal(f.t3.submissions.length,1);
-  const delivered=[...f.feishu.sent.values()].find(sent=>sent.id===cardId);
   assert.match(delivered?.message.content??'',/已追加引导/);
   assert(!delivered?.message.content.includes('callback'));
   assert.deepEqual(f.feishu.reactions,[
     {messageId:'om_queued_origin',emoji:'OneSecond'},{messageId:'om_queued_origin',removed:'reaction_1'},
     {messageId:'om_queued_origin',emoji:'OnIt'},
   ]);
+  snap.queueRuns=[{id:'active-second',userMessageId:'original',status:'completed',position:0,
+    held:false,steerPending:false,freshContext:false}];
+  snap.messages.push(message('final-steer-reply','assistant','Final answer',{runId:'active-second'}));
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.match(delivered?.message.content??'',/已追加引导 · 已完成/);
+  assert.deepEqual(f.feishu.reactions.at(-1),{messageId:'om_queued_origin',emoji:'CheckMark'});
+  assert.equal(f.store.deliveredId(key),cardId);
 });
 
 test('a held Feishu queue item has continue and removal controls, but cannot steer',async t=>{
@@ -367,6 +380,7 @@ test('requeue after an unread steer updates the original card across run IDs and
   snap.activeRunId=undefined;
   snap.steerTargetRunId=undefined;
   snap.queueRuns=[{...first,id:'requeued',held:true},{...first,status:'cancelled'}];
+  snap.promotedSteers=[{userMessageId:messageId,runId:'failed-original',status:'pending'}];
   await f.bridge.tick();
   // T3 can drop the original cancelled run from subsequent snapshots.
   snap.queueRuns=snap.queueRuns.slice(0,1);

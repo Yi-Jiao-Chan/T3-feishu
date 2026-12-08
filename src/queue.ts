@@ -28,9 +28,9 @@ export class QueueFeedback {
 
   constructor(private store: Store, private feishu: FeishuPort, private log: (event: string, detail: Record<string,unknown>) => void) {}
 
-  origin(binding: Binding, run: QueueRun): Incoming | undefined {
+  origin(binding: Binding, messageId: string): Incoming | undefined {
     const row = this.store.db.prepare(`SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id
-      WHERE o.message_id=? AND i.thread_id=? AND i.state='done'`).get(run.userMessageId,binding.thread_id);
+      WHERE o.message_id=? AND i.thread_id=? AND i.state='done'`).get(messageId,binding.thread_id);
     if(!row)return;
     const incoming = JSON.parse(String(row.payload)) as Incoming;
     if (incoming.chatId === binding.chat_id && incoming.senderType !== 'bot' && /^om_[\w-]+$/.test(incoming.id)) return incoming;
@@ -40,9 +40,14 @@ export class QueueFeedback {
     return 'queueCard:'+queueCardKey(threadId,messageId);
   }
 
+  private savedReceipt(threadId: string, messageId: string): QueueCardReceipt | undefined {
+    const saved=this.store.meta(this.receiptKey(threadId,messageId));
+    return saved?JSON.parse(saved) as QueueCardReceipt:undefined;
+  }
+
   private cardReceipt(threadId: string, run: QueueRun): QueueCardReceipt {
-    const saved=this.store.meta(this.receiptKey(threadId,run.userMessageId));
-    if(saved)return JSON.parse(saved) as QueueCardReceipt;
+    const saved=this.savedReceipt(threadId,run.userMessageId);
+    if(saved)return saved;
     // Retain the existing card of a queued run created by versions keyed by run ID.
     const legacy=queueCardKey(threadId,run.id);
     const legacyExists=this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(legacy);
@@ -65,36 +70,53 @@ export class QueueFeedback {
       const previous=current.get(run.userMessageId);
       if(!previous||priority(run)>=priority(previous))current.set(run.userMessageId,run);
     }
-    for(const run of current.values()){
-      const receipt=this.cardReceipt(binding.thread_id,run);
+    const steers=new Map((snapshot.promotedSteers??[]).map(steer=>[steer.userMessageId,steer]));
+    for(const userMessageId of new Set([...current.keys(),...steers.keys()])){
+      const run=current.get(userMessageId);
+      const steer=(!run||run.status==='cancelled')?steers.get(userMessageId):undefined;
+      const receipt=run?this.cardReceipt(binding.thread_id,run):this.savedReceipt(binding.thread_id,userMessageId);
+      if(!receipt)continue;
       const key=receipt.key;
-      if(run.status!=='queued'&&!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
-      const origin=this.origin(binding,run);
+      if(run?.status!=='queued'&&!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
+      const origin=this.origin(binding,userMessageId);
       if(!origin)continue;
       const target={chatId:binding.chat_id,rootId:binding.root_id||origin.rootId};
-      const message=messages.get(run.userMessageId);
+      const message=messages.get(userMessageId);
       let title:string,detail:string,emoji:string;
-      if(run.status==='queued'){
+      if(steer){
+        // T3 can consume the queued run before the next snapshot. The promoted
+        // user item still points at the turn that actually received the message.
+        const outcome=snapshot.queueRuns?.find(value=>value.id===steer.runId)?.status;
+        if(steer.status==='completed'){
+          title='已追加引导';
+          detail=({completed:'已完成',failed:'当前轮执行失败',interrupted:'当前轮已中断'} as Record<string,string>)[outcome??'']??'消息已加入执行轮次';
+          emoji=this.executionReaction(snapshot,binding.thread_id,steer.runId);
+        }else if(steer.status==='cancelled'||steer.status==='failed'){
+          title='追加引导未送达';detail='';emoji='';
+        }else{
+          title='正在追加引导';detail='消息已提交给 T3';emoji='OneSecond';
+        }
+      }else if(run?.status==='queued'){
         title=run.steerPending?'正在追加引导':run.held?'队列已暂停':'已排队';
         detail=run.steerPending?'消息已提交给 T3。':run.position>0?`队列第 ${run.position} 条`:'';
         if(run.id!==receipt.firstRunId&&!run.steerPending)detail=['原消息已重新排队',detail].filter(Boolean).join(' · ');
         emoji='OneSecond';
-      }else if(run.status==='cancelled'&&message?.runId&&message.runId!==run.id){
+      }else if(run?.status==='cancelled'&&message?.runId&&message.runId!==run.id){
         title='已追加引导';detail='消息已加入执行轮次';
         emoji=this.executionReaction(snapshot,binding.thread_id,message.runId);
-      }else{
+      }else if(run){
         title=({completed:'已完成',failed:'执行失败',interrupted:'任务中断',cancelled:'已移除',rolled_back:'已移除'} as Record<string,string>)[run.status]??'已进入会话';
         detail='';
         emoji=this.executionReaction(snapshot,binding.thread_id,run.id);
-      }
-      const buttons=queueActions(snapshot,run,origin).map(({label,action})=>({
+      }else continue;
+      const buttons=run&&!steer?queueActions(snapshot,run,origin).map(({label,action})=>({
         label,token:this.store.action(binding.thread_id,binding.chat_id,run.id,{queue:action}),
-      }));
+      })):[];
       this.store.stage(key,target,card(title,detail,buttons,undefined,{statusOnly:true}));
-      const receiptKey=this.receiptKey(binding.thread_id,run.userMessageId);
+      const receiptKey=this.receiptKey(binding.thread_id,userMessageId);
       if(!this.store.meta(receiptKey))this.store.setMeta(receiptKey,JSON.stringify(receipt));
-      const reactionKey=`queueReaction:${origin.id}`, current=this.reaction(reactionKey);
-      if(current?.changing ? (current.retryReadAt??0)<=Date.now() : (current?.emoji??'')!==emoji){
+      const reactionKey=`queueReaction:${origin.id}`, priorReaction=this.reaction(reactionKey);
+      if(priorReaction?.changing ? (priorReaction.retryReadAt??0)<=Date.now() : (priorReaction?.emoji??'')!==emoji){
         this.reactions.set(reactionKey,{messageId:origin.id,emoji});
       }
       else this.reactions.delete(reactionKey);
