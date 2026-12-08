@@ -339,6 +339,13 @@ export class Bridge {
     const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowed(snapshot.thread))return;
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
     this.queue.sync(binding,snapshot);
+    const missingQueueRuns=this.queue.missingRunIds(binding,snapshot);
+    if(missingQueueRuns.length){
+      try{
+        const removed=await this.t3.removedQueueRuns(binding.thread_id,missingQueueRuns);
+        if(removed.length)this.queue.sync(binding,{...snapshot,queueRuns:[...(snapshot.queueRuns??[]),...removed]});
+      }catch(e){this.log('queue.reconciliation.deferred',{kind:errorCode(e)});}
+    }
     const cotKeys=new Map<string,string>();
     const commentary=new Set<string>();
     const existingMirror=this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?');

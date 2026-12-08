@@ -58,6 +58,20 @@ export class QueueFeedback {
     return this.store.deliveredId(this.cardReceipt(threadId,run).key);
   }
 
+  missingRunIds(binding: Binding, snapshot: ThreadSnapshot): string[] {
+    // The desired card payload identifies the current action even after a requeue
+    // changes its run ID. Closed cards no longer carry a cancel token.
+    const prefix = `queue:${binding.thread_id}:`;
+    const pending = this.store.db.prepare(`SELECT DISTINCT a.request_id AS run_id
+      FROM outbox o JOIN json_tree(json_extract(o.payload,'$.content')) token
+      JOIN actions a ON a.token=token.value
+      WHERE o.chat_id=? AND substr(o.key,1,length(?))=? AND token.key='token'
+        AND a.thread_id=? AND a.chat_id=o.chat_id AND json_extract(a.payload,'$.queue.kind')='cancel'`)
+      .all(binding.chat_id,prefix,prefix,binding.thread_id);
+    const visible = new Set(snapshot.queueRuns?.map(run => run.id));
+    return pending.map(row => String(row.run_id)).filter(id => !visible.has(id));
+  }
+
   sync(binding: Binding, snapshot: ThreadSnapshot): void {
     const messages=new Map(snapshot.messages.map(message=>[message.id,message]));
     const current=new Map<string,QueueRun>();

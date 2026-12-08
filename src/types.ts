@@ -105,6 +105,7 @@ export interface T3Port {
   download(threadId: string, attachment: Attachment, maxBytes: number): Promise<Uint8Array>;
   stop(threadId: string, runId: string, commandId: string): Promise<void>;
   queueAction(threadId: string, runId: string, action: QueueAction, commandId: string): Promise<void>;
+  removedQueueRuns(threadId: string, runIds: string[]): Promise<QueueRun[]>;
   respond(threadId: string, request: PendingRequest, response: {decision?: string; answers?: Record<string, string[]>}, commandId: string): Promise<void>;
   fork(threadId: string, newThreadId: string, commandId: string): Promise<void>;
   create(projectId: string, threadId: string, title: string, provider: string, commandId: string): Promise<void>;

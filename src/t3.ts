@@ -11,6 +11,7 @@ import {
   type Json,
   type PendingRequest,
   type QueueAction,
+  type QueueRun,
   type Reasoning,
   type Submission,
   type T3Port,
@@ -81,6 +82,14 @@ function toThread(value: Json, project: Json): ThreadInfo {
     sideChat: lineage.sideChat === true,
     archived: typeof value.archivedAt === 'string',
   };
+}
+
+function toQueueRuns(runs: Json[]): QueueRun[] {
+  return runs.map(run => ({
+    id: string(run.id), userMessageId: string(run.userMessageId), status: string(run.status),
+    position: number(run.queuePosition), held: run.queueHeld === true,
+    steerPending: !!run.steerWhenReadyRunId, freshContext: run.freshContext === true,
+  })).filter(run => run.id && run.userMessageId);
 }
 
 function toMessage(value: Json, threadId: string): ChatMessage | undefined {
@@ -670,11 +679,7 @@ export class T3Client implements T3Port {
     const supportsSteer = turns.supportsActiveSteering === true ||
       (turns.supportsInterrupt === true && turns.supportsSteeringByInterruptRestart === true);
     const steerTargetRunId = hasProviderTurn && !isStopping && supportsSteer ? activeRunId : undefined;
-    const queueRuns = projectedRuns.map(run=>({
-      id:string(run.id),userMessageId:string(run.userMessageId),status:string(run.status),
-      position:number(run.queuePosition),held:run.queueHeld===true,
-      steerPending:!!run.steerWhenReadyRunId,freshContext:run.freshContext===true,
-    })).filter(run=>run.id&&run.userMessageId);
+    const queueRuns = toQueueRuns(projectedRuns);
     const projectedItems = new Map<string, Json>();
     for (const item of [...history.items, ...localRequestItems]) {
       const id = string(item.id);
@@ -829,6 +834,16 @@ export class T3Client implements T3Port {
       ? {type:'queued-message.promote-to-steer',queuedRunId:runId,targetRunId:action.targetRunId}
       : {type:action.kind==='start'?'queued-run.start':'queued-run.cancel',runId};
     await this.#dispatch({...command,threadId,commandId});
+  }
+
+  async removedQueueRuns(threadId: string, runIds: string[]): Promise<QueueRun[]> {
+    // Bounded snapshots omit runs cancelled before they ever executed.
+    const data = await this.#json(`/api/orchestration/threads/${encodeURIComponent(threadId)}`, 'queue reconciliation');
+    const projection = record(data.projection);
+    if (record(projection.thread).id !== threadId) throw new T3Error('queue reconciliation', 'missing thread');
+    const requested = new Set(runIds);
+    return toQueueRuns(rows(projection.runs).filter(run => requested.has(string(run.id)) &&
+      (run.status === 'cancelled' || run.status === 'rolled_back')));
   }
 
   async respond(threadId: string, request: PendingRequest, response: {

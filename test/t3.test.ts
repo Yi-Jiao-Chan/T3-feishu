@@ -65,6 +65,12 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
         threads: [mainThread, { ...mainThread, id: 'sub', lineage: { relationshipToParent: 'subagent' } }],
         archivedThreads: [{ ...mainThread, id: 'archived', archivedAt: time }],
       });
+    } else if (path === '/api/orchestration/threads/thread') {
+      send({ snapshotSequence: 14, projection: { thread: mainThread, runs: [
+        {id:'removed',userMessageId:'queued-message',status:'cancelled'},
+        {id:'unrelated',userMessageId:'other-message',status:'cancelled'},
+        {id:'still-queued',userMessageId:'live-message',status:'queued'},
+      ] } });
     } else if (path === '/api/orchestration/threads/thread/bounded') {
       send({
         snapshotSequence: 13, historyCursor: 'first+/', hasMoreHistory: true,
@@ -401,6 +407,17 @@ test('counts only T3 queued runs explicitly held after stopping', async t=>{
     {id:'old',status:'cancelled',queueHeld:true},
   ]});
   assert.equal((await client.snapshot('thread')).heldQueueCount,1);
+});
+
+test('looks up only requested removed queue runs from the full projection',async t=>{
+  const {client,paths}=await mock(t);
+  assert(!(await client.snapshot('thread')).queueRuns?.some(run=>run.id==='removed'));
+  assert(!paths.includes('/api/orchestration/threads/thread'));
+  const runs=await client.removedQueueRuns('thread',['removed','still-queued','missing']);
+  assert.deepEqual(runs.map(({id,userMessageId,status})=>({id,userMessageId,status})),[
+    {id:'removed',userMessageId:'queued-message',status:'cancelled'},
+  ]);
+  assert.equal(paths.filter(path=>path==='/api/orchestration/threads/thread').length,1);
 });
 
 test('uses T3 native queued-message promotion without sending the input anew', async t=>{

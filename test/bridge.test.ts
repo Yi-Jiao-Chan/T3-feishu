@@ -18,6 +18,7 @@ import {
   type PendingRequest,
   type PlatformMessage,
   type QueueAction,
+  type QueueRun,
   type Submission,
   type T3Port,
   type Target,
@@ -116,6 +117,7 @@ class T3Stub implements T3Port {
   async queueAction(_threadId: string, _runId: string, _action: QueueAction, _commandId: string) {
     throw new Error('Unexpected T3 queue action');
   }
+  async removedQueueRuns(_threadId: string, _runIds: string[]): Promise<QueueRun[]> { return []; }
   async respond(threadId: string, request: PendingRequest, response: { decision?: string; answers?: Record<string,string[]> }) {
     this.responses.push({ threadId, requestId: request.id, ...structuredClone(response) });
     const snapshot = this.active.get(threadId);
@@ -356,6 +358,54 @@ test('a held Feishu queue item has continue and removal controls, but cannot ste
   assert.deepEqual(operations,[{kind:'start'}]);
   assert.equal(f.store.deliveredId(key),cardId);
   assert.match(sent?.message.content??'',/已进入会话/);
+});
+
+test('closes the original Feishu card after T3 omits an accepted queue cancellation',async t=>{
+  const f=fixture(t);
+  const origin='om_remove_origin';
+  await f.bridge.accept(incoming(origin,'Remove this queued message'));
+  await f.bridge.tick();
+  const {messageId}=f.t3.submissions[0]!.submission;
+  const snap=f.t3.active.get('main')!;
+  const run:QueueRun={id:'queued-remove',userMessageId:messageId,status:'queued',position:1,
+    held:false,steerPending:false,freshContext:false};
+  snap.queueRuns=[run];
+  await f.bridge.tick();
+  const cardId=f.store.deliveredId(`queue:main:${messageId}`)!;
+  const token=f.store.db.prepare("SELECT token FROM actions WHERE request_id=? AND json_extract(payload,'$.queue.kind')='cancel'")
+    .get(run.id)?.token;
+  assert.equal(typeof token,'string');
+  const sent=f.feishu.sent.size;
+  let cancelled=0;
+  f.t3.queueAction=async (threadId,runId,action)=>{
+    assert.deepEqual([threadId,runId,action],['main',run.id,{kind:'cancel'}]);
+    cancelled++;
+    snap.queueRuns=[];
+    snap.messages=snap.messages.filter(item=>item.id!==messageId);
+  };
+  let lookups=0;
+  f.t3.removedQueueRuns=async (threadId,runIds)=>{
+    assert.deepEqual([threadId,runIds],['main',[run.id]]);
+    if(++lookups===1)throw new Error('Full detail temporarily unavailable');
+    return [{...run,status:'cancelled'}];
+  };
+  const click={id:'remove-click',token:String(token),messageId:cardId,senderId:owner,appId,chatId:chat};
+  await f.bridge.acceptClick(click);
+  await f.bridge.tick();
+  assert.equal(cancelled,1);
+  assert.equal(f.feishu.updates.length,0);
+  await f.restart();
+  await f.bridge.acceptClick(click);
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.equal(cancelled,1);
+  assert.equal(lookups,2);
+  assert.equal(f.feishu.sent.size,sent);
+  assert.equal(f.feishu.updates.length,1);
+  assert.equal(f.feishu.updates[0]?.id,cardId);
+  assert.match(f.feishu.updates[0]?.message.content??'',/已移除/);
+  assert(!f.feishu.updates[0]?.message.content.includes('callback'));
+  assert.deepEqual(f.feishu.reactions,[{messageId:origin,emoji:'OneSecond'},{messageId:origin,removed:'reaction_1'}]);
 });
 
 test('requeue after an unread steer updates the original card across run IDs and restart',async t=>{
