@@ -43,7 +43,7 @@ journalctl --user -u t3-feishu.service -f
 | 能力 | 权限 |
 | --- | --- |
 | 接收发给机器人的私聊消息 | `im:message.p2p_msg:readonly` |
-| 接收群里的普通用户消息（含免 @ 和独立附件） | `im:message.group_msg`，属于敏感权限。仅需接收用户 @ 机器人时可改用 `im:message.group_at_msg:readonly` |
+| 接收群里的普通用户消息（含免 @ 和独立附件） | `im:message.group_msg`（仅用户消息），或 `im:message.group_msg.include_bot:read`（用户和其他机器人的消息）；接收后仍按桥的允许名单过滤。仅需接收用户 @ 机器人时可用 `im:message.group_at_msg:readonly` |
 | 发送、回复和更新机器人发出的卡片 | `im:message:send_as_bot` |
 | 建群，查询群信息、成员及机器人是否在群 | `im:chat:create`、`im:chat:read`、`im:chat.members:read` |
 | 同步自动创建群的群名 | `im:chat:update`。若群内编辑限制要求应用以创建者身份操作，需同时开通 `im:chat:operate_as_owner` |
@@ -51,6 +51,8 @@ journalctl --user -u t3-feishu.service -f
 | 上传要发到飞书的图片和文件 | `im:resource:upload`（已有 `im:resource` 时也可使用）。[上传文件](https://open.feishu.cn/document/server-docs/im-v1/file/create.md) |
 
 开通机器人能力后，在「事件与回调」分别将事件和回调的订阅方式设为**使用长连接接收**。事件添加「接收消息」`im.message.receive_v1`，回调添加新版「卡片回传交互」`card.action.trigger`。新版回调和本项目使用的机器人身份查询接口均无独立权限项。若后台要求先检测长连接，保持远端服务运行，再保存订阅并发布应用版本。为要手工绑定的群添加机器人，并确保它可发言。[长连接配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-) · [卡片回传交互](https://open.feishu.cn/document/feishu-cards/card-callback-communication) · [获取机器人信息](https://open.feishu.cn/document/client-docs/bot-v3/obtain-bot-info)
+
+实时群消息事件与群历史批量读取应分别核验。本次部署已用 `im:message.group_msg.include_bot:read` 验证免 @ 文字及图文接收，而群历史列表接口仍返回 `230027 / need scope: im:message.group_msg`；该列表接口的拒绝不能作为实时接收失败的判据。
 
 ### 配对所有者
 
