@@ -4,6 +4,8 @@
 
 当前支持 T3 Code **0.1.15**、orchestration 协议 **2**、Node.js **22.16.0 或更高版本**。远端 T3 服务需要已经启动。使用 `service install` 时，Linux 需要可用的 systemd 用户服务。Mac 实机端到端验收尚未完成。
 
+真实联调结果和未覆盖的交互见 [验证记录](VALIDATION.md)。
+
 ## 安装与配置
 
 在远端 Linux 的仓库根目录运行：
