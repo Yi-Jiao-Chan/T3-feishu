@@ -63,12 +63,16 @@ export interface PendingRequest {
 export interface AnsweredRequest {
   id: string; questions: Question[]; answers: Record<string, string[]>;
 }
+export interface ResolvedApproval {
+  id: string; title: string; decision: string;
+}
 export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
   activeRunId?: string; sequence: number; progress: string[];
   reasoning?: Reasoning[];
   cotRuns?: CotDocument[];
   answeredRequests?: AnsweredRequest[];
+  resolvedApprovals?: ResolvedApproval[];
 }
 export interface Submission {
   commandId: string; messageId: string; text: string; attachments: Attachment[];

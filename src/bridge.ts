@@ -362,6 +362,12 @@ export class Bridge {
       if(!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
       this.store.stage(key,target,answeredCard(request));answeredIds.add(request.id);
     }
+    for(const request of snapshot.resolvedApprovals??[]){
+      if(pendingIds.includes(request.id))continue;
+      const key=`request:${binding.thread_id}:${request.id}`;
+      if(!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
+      this.store.stage(key,target,card('审批已处理',`${request.title}\n\n你的选择：${decisionLabel(request.decision)}`));answeredIds.add(request.id);
+    }
     for(const id of old.filter(id=>!pendingIds.includes(id)&&!answeredIds.has(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
   }

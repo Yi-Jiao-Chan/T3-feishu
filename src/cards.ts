@@ -18,7 +18,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   const input = title === 'Mac / T3 输入';
   const progress = title === '执行进度';
   const thinking = title === '思考过程';
-  const interaction = title === '需要审批' || title === '需要回答' || title === '已回答';
+  const interaction = title === '需要审批' || title === '需要回答' || title === '已回答' || title === '审批已处理';
   const elements: Json[] = [];
   const body = text || '（无文字内容）';
   if (thinking) {

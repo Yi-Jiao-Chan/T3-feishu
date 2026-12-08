@@ -119,6 +119,9 @@ class T3Stub implements T3Port {
     if(request.kind==='question'&&response.answers){
       (snapshot.answeredRequests??=[]).push({id:request.id,questions:structuredClone(request.questions),answers:structuredClone(response.answers)});
     }
+    if(request.kind==='approval'&&response.decision){
+      (snapshot.resolvedApprovals??=[]).push({id:request.id,title:request.title,decision:response.decision});
+    }
   }
   async fork(parent: string, child: string, commandId: string) {
     this.forks.push({ parent, child, commandId });
@@ -292,6 +295,49 @@ test('restores answered questions from T3 history after restart without posting 
   assert(sent.message.content.includes('From Mac'));
   assert(!sent.message.content.includes('form_action_type'));
   assert.equal(app.t3.responses.length,0,'history synchronization never submits an answer');
+});
+
+test('approval callbacks retain every supported decision in the original readonly card',async t=>{
+  const app=fixture(t),snapshot=app.t3.active.get('main')!;
+  for(const [decision,label] of [['accept','允许一次'],['acceptForSession','本会话允许'],['acceptAlways','永久允许'],['decline','拒绝'],['cancel','取消']]){
+    const request={...approval,id:`approval-${decision}`,title:'Ran command\n\n命令：pwd',decisions:[decision!]};
+    snapshot.requests=[request];await app.bridge.tick();
+    const sent=[...app.feishu.sent.values()].find(s=>s.message.content.includes('behaviors')&&s.message.content.includes('pwd'))!;assert(sent);
+    const click={id:`click-${decision}`,appId,senderId:owner,chatId:chat,messageId:sent.id,token:cardToken(sent)};
+    const before=app.feishu.sent.size;
+    await app.bridge.acceptClick(click);await app.bridge.tick();
+    assert.equal(app.t3.responses.at(-1)?.decision,decision);
+    assert.equal(app.feishu.sent.size,before);
+    const doc=JSON.parse(sent.message.content);
+    assert.equal(doc.config.width_mode,'default');
+    assert.equal(doc.body.elements[0].content,'审批已处理');
+    assert.equal(doc.body.elements[1].content,`Ran command\n\n命令：pwd\n\n你的选择：${label}`);
+    assert(doc.body.elements.every((e:{tag:string})=>e.tag==='markdown'));
+    const count=app.t3.responses.length;
+    await app.bridge.acceptClick({...click,id:`stale-${decision}`});await app.bridge.tick();
+    assert.equal(app.t3.responses.length,count);
+  }
+});
+
+test('restores approvals resolved in T3 after restart without publishing unrelated history',async t=>{
+  const app=fixture(t),snapshot=app.t3.active.get('main')!;
+  snapshot.requests=[structuredClone(approval)];await app.bridge.tick();
+  const sent=findSent(app.feishu,approval.title)!;assert(sent);
+  snapshot.requests=[];await app.bridge.tick();
+  assert(sent.message.content.includes('请求已结束'));
+  snapshot.resolvedApprovals=[
+    {id:approval.id,title:'Ran command\n\n命令：pwd',decision:'decline'},
+    {id:'unrelated-old-approval',title:'Never broadcast',decision:'accept'},
+  ];
+  const before=app.feishu.sent.size;
+  await app.restart();await app.bridge.tick();
+  assert.equal(app.feishu.sent.size,before);
+  assert(sent.message.content.includes('你的选择：拒绝'));
+  assert(sent.message.content.includes('命令：pwd'));
+  assert(!sent.message.content.includes('behaviors'));
+  assert.equal(app.t3.responses.length,0,'historical decisions must never be resubmitted');
+  const updates=app.feishu.updates.length;
+  await app.bridge.tick();assert.equal(app.feishu.updates.length,updates);
 });
 
 test('rejects missing, unknown or wrongly shaped select values without consuming the request', async t => {

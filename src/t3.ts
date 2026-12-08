@@ -132,7 +132,20 @@ function answeredRequest(item: Json): AnsweredRequest | undefined {
   return questions.length ? {id, questions, answers} : undefined;
 }
 
-function toRequest(request: Json, item: Json): PendingRequest | undefined {
+function approvalTitle(item: Json, items: Json[]): string {
+  const title = string(item.prompt) || string(item.title) || 'T3 需要你的审批';
+  const ref = record(item.nativeItemRef);
+  if (!string(ref.nativeId) || !string(ref.driver) || !string(item.runId)) return title;
+  const commands = items.filter(candidate => {
+    const other = record(candidate.nativeItemRef);
+    return candidate.type === 'command_execution' && candidate.runId === item.runId &&
+      other.driver === ref.driver && other.nativeId === ref.nativeId;
+  });
+  const input = commands.length === 1 ? string(commands[0]?.input) : '';
+  return input ? `${title}\n\n命令：${input}` : title;
+}
+
+function toRequest(request: Json, item: Json, items: Json[]): PendingRequest | undefined {
   const id = string(request.id);
   if (!id || request.status !== 'pending' || record(request.responseCapability).type === 'not_resumable') return;
   const runId = optional(item.runId);
@@ -148,7 +161,7 @@ function toRequest(request: Json, item: Json): PendingRequest | undefined {
     const decisions = rows(item.options).map(option => string(option.decision))
       .filter(decision => approvedDecisions.has(decision));
     return {
-      id, runId, kind: 'approval', title: string(item.prompt) || string(item.title) || 'T3 需要你的审批',
+      id, runId, kind: 'approval', title: approvalTitle(item, items),
       questions: [], decisions: decisions.length ? [...new Set(decisions)] : ['accept', 'decline'],
       raw: item,
     };
@@ -607,12 +620,19 @@ export class T3Client implements T3Port {
       const status:CotDocument['status']=run.status==='completed'?'completed':run.status==='failed'?'failed':run.status==='interrupted'||run.status==='cancelled'?'interrupted':'inProgress';
       return {threadId,runId,userMessageId:optional(run.userMessageId),createdAt,status,items};
     });
-    const requestItems = new Map(turnItems.map(item => [item.requestId, item]));
+    const localRequestItems = [...localItems, ...turnItems].filter(item => item.threadId === undefined || item.threadId === threadId);
+    const requestItems = new Map(localRequestItems.filter(item => string(item.requestId)).map(item => [item.requestId, item]));
     const requests = rows(projection.runtimeRequests).flatMap(request =>
-      toRequest(request, requestItems.get(request.id) ?? {}) ?? []);
+      toRequest(request, requestItems.get(request.id) ?? {}, [...toolsById.values()]) ?? []);
     const answeredRequests = [...toolsById.values()].flatMap(item => answeredRequest(item) ?? []);
+    const resolvedApprovals = rows(projection.runtimeRequests).flatMap(request => {
+      const item = requestItems.get(request.id), decision = string(request.decision);
+      // A completed tool or a received click does not prove an approval decision.
+      if (request.status !== 'resolved' || !approvedDecisions.has(decision) || item?.type !== 'approval_request') return [];
+      return [{id: string(request.id), title: approvalTitle(item, [...toolsById.values()]), decision}];
+    });
     return {
-      thread, sequence, activeRunId, requests, reasoning, cotRuns, answeredRequests,
+      thread, sequence, activeRunId, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
     };
