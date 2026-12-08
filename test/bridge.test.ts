@@ -1,0 +1,348 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test, { type TestContext } from 'node:test';
+import { Bridge } from '../src/bridge.js';
+import type { Config } from '../src/config.js';
+import { Store } from '../src/store.js';
+import {
+  UncertainWriteError,
+  type Attachment,
+  type CardClick,
+  type ChatMessage,
+  type FeishuPort,
+  type Incoming,
+  type PendingRequest,
+  type PlatformMessage,
+  type Submission,
+  type T3Port,
+  type Target,
+  type ThreadInfo,
+  type ThreadSnapshot,
+} from '../src/types.js';
+
+const appId = 'cli_example';
+const owner = 'ou_owner';
+const chat = 'oc_bound';
+const oldTimestamp = '2000-01-01T00:00:00.000Z';
+
+function incoming(id: string, text: string, senderId = owner): Incoming {
+  return { id, appId, senderId, chatId: chat, isPrivate: true, mentioned: false, text, resources: [] };
+}
+
+function message(id: string, role: ChatMessage['role'], text: string, extra: Partial<ChatMessage> = {}): ChatMessage {
+  return { id, role, text, createdAt: new Date().toISOString(), complete: true, attachments: [], ...extra };
+}
+
+function thread(id: string, extra: Partial<ThreadInfo> = {}): ThreadSnapshot {
+  return {
+    thread: {
+      id, projectId: 'project', provider: 'antigravity', title: id,
+      cwd: '/workspace', createdAt: oldTimestamp, sideChat: false, archived: false, ...extra,
+    },
+    messages: [], requests: [], sequence: 0, progress: [],
+  };
+}
+
+const approval: PendingRequest = {
+  id: 'permission-1', runId: 'run-1', kind: 'approval',
+  title: '允许运行验证命令吗？', questions: [], decisions: ['accept', 'decline'], raw: {},
+};
+
+class T3Stub implements T3Port {
+  readonly active = new Map<string, ThreadSnapshot>([['main', thread('main')]]);
+  readonly submissions: { threadId: string; submission: Submission }[] = [];
+  readonly forks: { parent: string; child: string; commandId: string }[] = [];
+  readonly responses: { threadId: string; requestId: string; decision?: string }[] = [];
+  readonly downloaded: string[] = [];
+  loseNextSendAck = false;
+
+  async connect() {}
+  async close() {}
+  async info() { return { version: '0.1.15', environmentId: 'one-environment' }; }
+  async threads() {
+    // T3's ordinary shell omits hidden side chats.
+    return [...this.active.values()].map(snapshot => snapshot.thread).filter(value => !value.sideChat);
+  }
+  async snapshot(threadId: string) {
+    const snapshot = this.active.get(threadId);
+    assert(snapshot, `unknown test thread ${threadId}`);
+    return structuredClone(snapshot);
+  }
+  async send(threadId: string, submission: Submission) {
+    this.submissions.push({ threadId, submission: structuredClone(submission) });
+    const snapshot = this.active.get(threadId);
+    assert(snapshot);
+    if (!snapshot.messages.some(value => value.id === submission.messageId)) {
+      snapshot.messages.push(message(submission.messageId, 'user', submission.text, {
+        attachments: submission.attachments,
+      }));
+    }
+    if (this.loseNextSendAck) {
+      this.loseNextSendAck = false;
+      throw new UncertainWriteError('T3 accepted the input before disconnecting');
+    }
+  }
+  async upload(): Promise<Attachment> { throw new Error('Unexpected T3 upload'); }
+  async download(_threadId: string, attachment: Attachment, maxBytes: number) {
+    this.downloaded.push(attachment.id);
+    if (attachment.sizeBytes > maxBytes) throw new Error('Attachment exceeds size limit');
+    return Uint8Array.of(1, 2);
+  }
+  async stop() { throw new Error('Unexpected T3 stop'); }
+  async respond(threadId: string, request: PendingRequest, response: { decision?: string }) {
+    this.responses.push({ threadId, requestId: request.id, decision: response.decision });
+    const snapshot = this.active.get(threadId);
+    assert(snapshot);
+    snapshot.requests = snapshot.requests.filter(value => value.id !== request.id);
+  }
+  async fork(parent: string, child: string, commandId: string) {
+    this.forks.push({ parent, child, commandId });
+    if (!this.active.has(child)) this.active.set(child, thread(child, { parentId: parent, sideChat: true }));
+  }
+  async create() { throw new Error('Unexpected T3 creation'); }
+  onChange() { return () => {}; }
+}
+
+type Sent = { id: string; target: Target; message: PlatformMessage };
+class FeishuStub implements FeishuPort {
+  readonly sent = new Map<string, Sent>();
+  readonly attempts: { target: Target; message: PlatformMessage; uuid: string }[] = [];
+  readonly updates: { id: string; message: PlatformMessage }[] = [];
+  readonly createdGroups: string[] = [];
+  failGroupName?: string;
+  loseNextSendAck = false;
+  onMessage?: (value: Incoming) => Promise<void>;
+
+  async start(onMessage: (value: Incoming) => Promise<void>) { this.onMessage = onMessage; }
+  async close() { this.onMessage = undefined; }
+  async botId() { return 'ou_bot'; }
+  async createGroup(_ownerId: string, title: string) {
+    this.createdGroups.push(title);
+    if (title === this.failGroupName) throw new Error('This group cannot be created');
+    return `oc_group_${this.createdGroups.length}`;
+  }
+  async renameGroup() {}
+  async send(target: Target, value: PlatformMessage, uuid: string) {
+    this.attempts.push({ target, message: value, uuid });
+    const existing = this.sent.get(uuid);
+    if (existing) return existing.id;
+    const id = `om_${this.sent.size + 1}`;
+    this.sent.set(uuid, { id, target, message: value });
+    if (this.loseNextSendAck) {
+      this.loseNextSendAck = false;
+      throw new UncertainWriteError('Feishu delivered the card before disconnecting');
+    }
+    return id;
+  }
+  async update(id: string, value: PlatformMessage) {
+    this.updates.push({ id, message: value });
+    const stored = [...this.sent.values()].find(record => record.id === id);
+    assert(stored, `cannot PATCH undelivered message ${id}`);
+    stored.message = value;
+  }
+  async download(): Promise<Uint8Array> { throw new Error('Unexpected Feishu download'); }
+  async upload() { return 'mock-resource'; }
+  async isOwnerOnlyGroup() { return true; }
+}
+
+function fixture(testContext: TestContext, overrides: Partial<Config> = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 't3-feishu-bridge-'));
+  const config: Config = {
+    t3: { origin: 'http://localhost', tokenFile: '/mock/t3.token', expectedVersion: '0.1.15' },
+    feishu: { appId, secretFile: '/mock/feishu.secret', ownerId: owner, allowedUsers: [owner], domain: 'feishu' },
+    discovery: { enabled: false, projectIds: [], roots: [], providers: [] },
+    defaults: { provider: 'antigravity' }, pollMs: 60_000, maxAttachmentBytes: 64,
+    stateDirectory: directory,
+    ...overrides,
+  };
+  const t3 = new T3Stub();
+  const feishu = new FeishuStub();
+  let store = new Store(directory);
+  store.bind('main', { chatId: chat }, 'main', oldTimestamp);
+  let bridge = new Bridge(structuredClone(config), store, t3, feishu);
+  testContext.after(async () => {
+    await bridge.stop();
+    store.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  return {
+    t3, feishu,
+    get store() { return store; },
+    get bridge() { return bridge; },
+    async restart(nextConfig = config) {
+      await bridge.stop();
+      store.close();
+      store = new Store(directory);
+      bridge = new Bridge(structuredClone(nextConfig), store, t3, feishu);
+    },
+  };
+}
+
+function findSent(feishu: FeishuStub, text: string): Sent | undefined {
+  return [...feishu.sent.values()].find(record => record.message.content.includes(text));
+}
+
+function cardToken(sent: Sent): string {
+  type Button = { behaviors: { value: { token: string } }[] };
+  const value = JSON.parse(sent.message.content) as {
+    body: { elements: { columns?: { elements: Button[] }[] }[] };
+  };
+  const token = value.body.elements.find(element => element.columns)?.columns?.[0]?.elements[0]?.behaviors[0]?.value.token;
+  assert(token);
+  return token;
+}
+
+test('deduplicates redeliveries by event ID and accepts independent equal text', async t => {
+  const app = fixture(t);
+  await app.bridge.start();
+  assert(app.feishu.onMessage);
+  await app.feishu.onMessage(incoming('om_1', 'Run the same task'));
+  await app.feishu.onMessage(incoming('om_1', 'Run the same task'));
+  await app.feishu.onMessage(incoming('om_2', 'Run the same task'));
+  await app.bridge.tick();
+  await app.feishu.onMessage(incoming('om_1', 'Run the same task'));
+  await app.bridge.tick();
+
+  assert.deepEqual(app.t3.submissions.map(call => call.submission.text), ['Run the same task', 'Run the same task']);
+  assert.equal(new Set(app.t3.submissions.map(call => call.submission.messageId)).size, 2);
+});
+
+test('reconciles a committed T3 message after ACK loss and a SQLite reopen', async t => {
+  const app = fixture(t);
+  const input = incoming('om_lost', 'Do this once');
+  app.t3.loseNextSendAck = true;
+  await app.bridge.accept(input);
+  await app.bridge.tick();
+  assert.equal(app.t3.submissions.length, 1);
+  assert.equal(app.store.pending().length, 1);
+  const committed = app.t3.submissions[0]!.submission.messageId;
+
+  await app.restart();
+  await app.bridge.accept(input);
+  await app.bridge.tick();
+  await app.bridge.tick();
+
+  assert.equal(app.store.pending().length, 0);
+  assert.equal(app.t3.submissions.length, 1, 'the committed message is recovered from the authoritative snapshot');
+  assert.deepEqual(app.t3.active.get('main')!.messages.map(value => value.id), [committed]);
+});
+
+test('rechecks queued messages and card callbacks after a sender is revoked', async t => {
+  const revoked = 'ou_previous_member';
+  const withMember: Config['feishu'] = {
+    appId, secretFile: '/mock/secret', ownerId: owner, allowedUsers: [owner, revoked], domain: 'feishu',
+  };
+  const app = fixture(t, { feishu: withMember });
+  app.t3.active.get('main')!.requests.push(approval);
+  await app.bridge.tick();
+  const sent = findSent(app.feishu, approval.title);
+  assert(sent);
+  const token = cardToken(sent);
+  await app.bridge.accept(incoming('om_before_revocation', 'Do not execute', revoked));
+  const click: CardClick = { id: 'cb_before_revocation', appId, senderId: revoked, chatId: chat, messageId: sent.id, token };
+  await app.bridge.acceptClick(click);
+  assert.equal(app.store.pending().length, 2);
+
+  await app.restart({ ...app.bridge.config, feishu: { ...withMember, allowedUsers: [owner] } });
+  await app.bridge.tick();
+  assert.equal(app.t3.submissions.length, 0);
+  assert.equal(app.t3.responses.length, 0);
+
+  await app.bridge.acceptClick({ ...click, id: 'cb_owner', senderId: owner });
+  await app.bridge.accept(incoming('om_owner', 'Owner may continue'));
+  await app.bridge.tick();
+  assert.deepEqual(app.t3.responses, [{ threadId: 'main', requestId: approval.id, decision: 'accept' }]);
+  assert.deepEqual(app.t3.submissions.map(call => call.submission.text), ['Owner may continue']);
+  assert.equal(app.store.pending().length, 0);
+});
+
+test('isolates a new thread that fails to create a Feishu group', async t => {
+  const app = fixture(t, { discovery: { enabled: true, projectIds: [], roots: [], providers: [] } });
+  const newThread = thread('unavailable new group', { createdAt: new Date(Date.now() + 1000).toISOString() });
+  newThread.messages.push(message('new-thread-input', 'user', 'Start remote thread'));
+  app.t3.active.set(newThread.thread.id, newThread);
+  app.feishu.failGroupName = newThread.thread.title;
+  app.t3.active.get('main')!.messages.push(message('existing-reply', 'assistant', 'Existing reply continues'));
+  await app.bridge.accept(incoming('om_existing_input', 'Existing group input'));
+
+  await app.bridge.tick();
+
+  assert.deepEqual(app.feishu.createdGroups, [newThread.thread.title]);
+  assert.deepEqual(app.t3.submissions.map(call => [call.threadId, call.submission.text]), [['main', 'Existing group input']]);
+  assert(findSent(app.feishu, 'Existing reply continues'));
+});
+
+test('an oversized attachment leaves later text and approvals deliverable', async t => {
+  const app = fixture(t);
+  const oversized: Attachment = { id: 'large', name: 'large.png', mimeType: 'image/png', sizeBytes: 128, reference: {} };
+  const snapshot = app.t3.active.get('main')!;
+  snapshot.messages.push(
+    message('message-large', 'user', 'Mac pasted large image', { attachments: [oversized] }),
+    message('message-later', 'assistant', 'Later output still arrives'),
+  );
+  snapshot.requests.push(approval);
+
+  await app.bridge.tick();
+
+  assert(findSent(app.feishu, 'Later output still arrives'));
+  const sent = findSent(app.feishu, approval.title);
+  assert(sent, 'a stale or oversized file must not stall the pending approval card');
+  await app.bridge.acceptClick({ id: 'cb_after_large', appId, senderId: owner, chatId: chat, messageId: sent.id, token: cardToken(sent) });
+  await app.bridge.tick();
+  assert.deepEqual(app.t3.responses, [{ threadId: 'main', requestId: approval.id, decision: 'accept' }]);
+});
+
+test('after a Feishu send ACK loss, replays the first body then patches the latest streamed text', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const app = fixture(t);
+  const streamed = message('stream-1', 'assistant', 'Part one', { complete: false });
+  const snapshot = app.t3.active.get('main')!;
+  snapshot.messages.push(streamed);
+  app.feishu.loseNextSendAck = true;
+  await app.bridge.tick();
+  assert.equal(app.feishu.attempts.length, 1);
+  const first = app.feishu.attempts[0]!;
+  const firstCard = app.feishu.sent.get(first.uuid);
+  assert(firstCard);
+
+  snapshot.messages[0] = { ...streamed, text: 'Part one and part two', complete: true };
+  await app.restart();
+  t.mock.timers.tick(60_000);
+  await app.bridge.tick();
+  await app.bridge.tick();
+
+  assert.equal(app.feishu.attempts.length, 2);
+  assert.deepEqual(app.feishu.attempts[1], first, 'a duplicate nonce must carry the original POST body');
+  assert.equal(app.feishu.sent.size, 1);
+  assert.deepEqual(app.feishu.updates.map(update => update.id), [firstCard.id]);
+  assert(firstCard.message.content.includes('Part one and part two'));
+});
+
+test('recovers a /btw child message with a lost T3 ACK without reforking or reposting', async t => {
+  const app = fixture(t);
+  app.t3.loseNextSendAck = true;
+  const input = incoming('om_side', '/btw What changed in the side task?');
+  await app.bridge.accept(input);
+  await app.bridge.tick();
+
+  assert.equal(app.t3.forks.length, 1);
+  const fork = app.t3.forks[0]!;
+  assert.equal(fork.parent, 'main');
+  assert.deepEqual(app.t3.submissions.map(call => [call.threadId, call.submission.text]), [[fork.child, 'What changed in the side task?']]);
+  const topic = [...app.feishu.sent.values()].find(value => value.message.content.includes('T3 侧聊'));
+  assert(topic);
+  app.t3.active.get(fork.child)!.messages.push(message('side-reply', 'assistant', 'Side answer only in its topic'));
+
+  await app.restart();
+  await app.bridge.accept(input);
+  await app.bridge.tick();
+  await app.bridge.tick();
+
+  assert.equal(app.store.pending().length, 0);
+  assert.equal(app.t3.forks.length, 1);
+  assert.equal(app.t3.submissions.length, 1);
+  assert.equal([...app.feishu.sent.values()].filter(value => value.message.content.includes('T3 侧聊')).length, 1);
+  assert.deepEqual(findSent(app.feishu, 'Side answer only in its topic')?.target, { chatId: chat, rootId: topic.id });
+});

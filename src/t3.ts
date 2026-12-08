@@ -1,0 +1,668 @@
+import WebSocket, { type RawData } from 'ws';
+import { readSecret } from './config.js';
+import {
+  UncertainWriteError,
+  type Attachment,
+  type ChatMessage,
+  type Json,
+  type PendingRequest,
+  type Submission,
+  type T3Port,
+  type ThreadInfo,
+  type ThreadSnapshot,
+} from './types.js';
+
+const version = '0.1.15';
+const protocol = '2';
+const approvedDecisions = new Set(['accept', 'acceptForSession', 'acceptAlways', 'decline', 'cancel']);
+const activeRunStatuses = new Set(['preparing', 'starting', 'running', 'waiting']);
+const nativeImageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MiB = 1024 * 1024;
+
+interface Options {
+  origin: string;
+  tokenFile?: string;
+  token?: string;
+  timeoutMs?: number;
+}
+
+type SessionInfo = { version: string; environmentId: string };
+type PendingRpc = {
+  tag: string;
+  write: boolean;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+};
+type Subscription = { threadId?: string };
+
+class T3Error extends Error {
+  constructor(operation: string, detail: string) {
+    super(`T3 ${operation}: ${detail}`);
+  }
+}
+
+const record = (value: unknown): Json =>
+  typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Json : {};
+const rows = (value: unknown): Json[] => Array.isArray(value) ? value.map(record) : [];
+const string = (value: unknown): string => typeof value === 'string' ? value : '';
+const number = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) ? value : 0;
+const optional = (value: unknown): string | undefined => string(value) || undefined;
+const source = { createdBy: 'user', creationSource: 'web' };
+
+function toAttachment(value: Json): Attachment | undefined {
+  const id = string(value.id);
+  const name = string(value.name);
+  const mimeType = string(value.mimeType);
+  if (!id || !name || !mimeType || typeof value.sizeBytes !== 'number') return;
+  return { id, name, mimeType, sizeBytes: value.sizeBytes, reference: value };
+}
+
+function toThread(value: Json, project: Json): ThreadInfo {
+  const lineage = record(value.lineage);
+  return {
+    id: string(value.id),
+    projectId: string(value.projectId),
+    title: string(value.title),
+    createdAt: string(value.createdAt),
+    cwd: string(value.worktreePath) || string(project.workspaceRoot),
+    provider: string(value.providerInstanceId),
+    parentId: optional(lineage.parentThreadId),
+    sideChat: lineage.sideChat === true,
+    archived: typeof value.archivedAt === 'string',
+  };
+}
+
+function toMessage(value: Json, threadId: string): ChatMessage | undefined {
+  if (value.threadId !== undefined && value.threadId !== threadId) return;
+  if (value.workflowScript === true || value.notification !== undefined) return;
+  const id = string(value.id);
+  if (!id || (value.role !== 'user' && value.role !== 'assistant')) return;
+  if (value.role === 'user' && value.createdBy !== undefined && value.createdBy !== 'user') return;
+  return {
+    id,
+    role: value.role,
+    text: string(value.text),
+    createdAt: string(value.createdAt),
+    runId: optional(value.runId),
+    complete: value.streaming !== true,
+    attachments: rows(value.attachments).flatMap(attachment => toAttachment(attachment) ?? []),
+  };
+}
+
+function localMessageRows(items: Json[], threadId: string): Json[] {
+  return items.flatMap(row => {
+    if (row.sourceThreadId !== threadId || row.visibility !== 'local') return [];
+    const item = record(row.item);
+    const role = item.type === 'user_message' ? 'user' : item.type === 'assistant_message' ? 'assistant' : undefined;
+    if (!role || !item.messageId) return [];
+    return [{ ...item, id: item.messageId, role, createdAt: item.startedAt ?? item.updatedAt, threadId }];
+  });
+}
+
+function toRequest(request: Json, item: Json): PendingRequest | undefined {
+  const id = string(request.id);
+  if (!id || request.status !== 'pending' || record(request.responseCapability).type === 'not_resumable') return;
+  const runId = optional(item.runId);
+  if (item.type === 'user_input_request') {
+    return {
+      id, runId, kind: 'question', title: 'T3 需要你回答',
+      decisions: [],
+      questions: rows(item.questions).flatMap(question => {
+        const questionId = string(question.id);
+        return questionId ? [{
+          id: questionId,
+          text: string(question.question),
+          multiple: question.multiSelect === true,
+          options: rows(question.options).map(option => string(option.label)).filter(Boolean),
+        }] : [];
+      }),
+      raw: item,
+    };
+  }
+  if (item.type === 'approval_request') {
+    const decisions = rows(item.options).map(option => string(option.decision))
+      .filter(decision => approvedDecisions.has(decision));
+    return {
+      id, runId, kind: 'approval', title: string(item.prompt) || string(item.title) || 'T3 需要你的审批',
+      questions: [], decisions: decisions.length ? [...new Set(decisions)] : ['accept', 'decline'],
+      raw: item,
+    };
+  }
+}
+
+function progressFor(items: Json[], runId: string | undefined): string[] {
+  if (!runId) return [];
+  const latest = items.filter(item => item.runId === runId &&
+    (item.type === 'command_execution' || item.type === 'file_change' || item.type === 'file_search'))
+    .slice(-6);
+  return latest.map(item => {
+    const label = item.type === 'command_execution' ? '命令' : item.type === 'file_change' ? '文件修改' : '文件搜索';
+    switch (item.status) {
+      case 'completed': return `${label}已完成`;
+      case 'failed': return `${label}失败`;
+      case 'interrupted':
+      case 'cancelled': return `${label}已停止`;
+      default: return `${label}进行中`;
+    }
+  });
+}
+
+export class T3Client implements T3Port {
+  readonly #origin: string;
+  readonly #timeout: number;
+  readonly #options: Options;
+  #closed = false;
+  #socket?: WebSocket;
+  #opening?: Promise<void>;
+  #identity?: SessionInfo;
+  #nextId = 0;
+  #retryTimer?: ReturnType<typeof setTimeout>;
+  #heartbeat?: ReturnType<typeof setInterval>;
+  #lastFrame = 0;
+  #retryDelay = 500;
+  #pending = new Map<string, PendingRpc>();
+  #subscriptions = new Map<string, Subscription>();
+  #listeners = new Set<(threadId?: string) => void>();
+  #shellSequence?: number;
+  #watchedThreads = new Map<string, number>();
+  #projects = new Map<string, Json>();
+  #history = new Map<string, { cursor: string; messages: Json[] }>();
+
+  constructor(options: Options) {
+    this.#options = options;
+    let url: URL;
+    try { url = new URL(options.origin); }
+    catch { throw new T3Error('configuration', 'invalid server origin'); }
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password ||
+      url.pathname !== '/' || url.search || url.hash) {
+      throw new T3Error('configuration', 'origin must be an HTTP(S) origin without credentials');
+    }
+    this.#origin = url.origin;
+    this.#timeout = options.timeoutMs ?? 10_000;
+  }
+
+  #token(): string {
+    try {
+      const value = this.#options.tokenFile ? readSecret(this.#options.tokenFile) : this.#options.token?.trim();
+      if (!value || !/^[!-~]+$/.test(value)) throw new Error();
+      return value;
+    } catch {
+      throw new T3Error('authentication', 'cannot read the configured bearer credential');
+    }
+  }
+
+  async #fetch(path: string, label: string, options: RequestInit = {}, authenticated = true): Promise<Response> {
+    const headers = new Headers(options.headers);
+    if (authenticated) {
+      headers.set('Authorization', `Bearer ${this.#token()}`);
+      headers.set('x-t3-orchestration-protocol', protocol);
+    }
+    let response: Response;
+    try {
+      response = await fetch(new URL(path, this.#origin), {
+        ...options,
+        headers,
+        redirect: 'error',
+        signal: AbortSignal.timeout(this.#timeout),
+      });
+    } catch {
+      throw new T3Error(label, 'HTTP request failed');
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      throw new T3Error(label, `HTTP ${response.status}`);
+    }
+    return response;
+  }
+
+  async #json(path: string, label: string, options?: RequestInit, authenticated?: boolean): Promise<Json> {
+    const response = await this.#fetch(path, label, options, authenticated);
+    try {
+      return record(await response.json());
+    } catch {
+      throw new T3Error(label, 'invalid JSON response');
+    }
+  }
+
+  async info(): Promise<SessionInfo> {
+    const data = await this.#json('/.well-known/t3/environment', 'environment', undefined, false);
+    const environmentId = string(data.environmentId);
+    if (data.serverVersion !== version || String(data.orchestrationProtocolVersion) !== protocol || !environmentId) {
+      throw new T3Error('environment', `expected server ${version} with orchestration protocol ${protocol}`);
+    }
+    if (this.#identity && this.#identity.environmentId !== environmentId) {
+      throw new T3Error('environment', 'server identity changed');
+    }
+    this.#identity = { version, environmentId };
+    return this.#identity;
+  }
+
+  connect(): Promise<void> {
+    if (this.#closed) return Promise.reject(new T3Error('connection', 'client closed'));
+    if (this.#socket?.readyState === WebSocket.OPEN) return Promise.resolve();
+    if (!this.#opening) {
+      this.#opening = this.#open().finally(() => { this.#opening = undefined; });
+    }
+    return this.#opening;
+  }
+
+  async #open(): Promise<void> {
+    await this.info();
+    const data = await this.#json('/api/auth/websocket-ticket/rpc', 'authentication', { method: 'POST' });
+    const ticket = string(data.ticket);
+    if (!ticket) throw new T3Error('authentication', 'missing RPC ticket');
+    if (this.#closed) throw new T3Error('connection', 'client closed');
+    const url = new URL('/ws', this.#origin);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+    url.searchParams.set('orchestrationProtocol', protocol);
+    url.searchParams.set('wsTicket', ticket);
+    const socket = new WebSocket(url, { handshakeTimeout: this.#timeout, perMessageDeflate: false });
+    this.#socket = socket;
+    await new Promise<void>((resolve, reject) => {
+      socket.once('open', resolve);
+      socket.on('error', () => reject(new T3Error('connection', 'WebSocket disconnected')));
+      socket.once('close', () => reject(new T3Error('connection', 'WebSocket closed')));
+      socket.on('message', data => this.#receive(socket, data));
+      socket.once('close', () => this.#disconnected(socket));
+    });
+    if (socket !== this.#socket || this.#closed) throw new T3Error('connection', 'WebSocket closed');
+    if (this.#retryTimer) clearTimeout(this.#retryTimer);
+    this.#retryTimer = undefined;
+    this.#retryDelay = 500;
+    this.#lastFrame = Date.now();
+    this.#heartbeat = setInterval(() => {
+      if (Date.now() - this.#lastFrame > 45_000) {
+        socket.terminate();
+      } else {
+        this.#sendFrame(socket, { _tag: 'Ping' });
+      }
+    }, 15_000);
+    this.#heartbeat.unref();
+    this.#subscribe();
+    for (const threadId of this.#watchedThreads.keys()) this.#subscribe(threadId);
+    this.#notify();
+  }
+
+  #sendFrame(socket: WebSocket, value: Json) {
+    if (socket.readyState !== WebSocket.OPEN) return;
+    try {
+      socket.send(JSON.stringify(value), error => {
+        if (error) socket.terminate();
+      });
+    } catch {
+      socket.terminate();
+    }
+  }
+
+  #disconnected(socket: WebSocket) {
+    if (this.#socket !== socket) return;
+    this.#socket = undefined;
+    if (this.#heartbeat) clearInterval(this.#heartbeat);
+    this.#heartbeat = undefined;
+    this.#subscriptions.clear();
+    this.#rejectPending();
+    if (!this.#closed) this.#scheduleReconnect();
+  }
+
+  #rejectPending() {
+    for (const pending of this.#pending.values()) {
+      clearTimeout(pending.timer);
+      pending.reject(pending.write
+        ? new UncertainWriteError(pending.tag)
+        : new T3Error(pending.tag, 'WebSocket disconnected'));
+    }
+    this.#pending.clear();
+  }
+
+  #scheduleReconnect() {
+    if (this.#retryTimer || this.#closed) return;
+    this.#retryTimer = setTimeout(() => {
+      this.#retryTimer = undefined;
+      this.#retryDelay = Math.min(this.#retryDelay * 2, 15_000);
+      void this.connect().catch(() => this.#scheduleReconnect());
+    }, this.#retryDelay);
+    this.#retryTimer.unref();
+  }
+
+  #notify(threadId?: string) {
+    for (const listener of this.#listeners) listener(threadId);
+  }
+
+  #subscribe(threadId?: string) {
+    const socket = this.#socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) return;
+    if ([...this.#subscriptions.values()].some(subscription => subscription.threadId === threadId)) return;
+    const id = String(++this.#nextId);
+    const cursor = threadId === undefined ? this.#shellSequence : this.#watchedThreads.get(threadId);
+    const payload = {
+      ...(threadId === undefined ? {} : { threadId, acceptBoundedSnapshot: true }),
+      ...(cursor === undefined ? {} : { afterSequence: cursor }),
+      requestCompletionMarker: true,
+    };
+    this.#subscriptions.set(id, { threadId });
+    this.#sendFrame(socket, {
+      _tag: 'Request', id,
+      tag: threadId === undefined ? 'orchestration.subscribeShell' : 'orchestration.subscribeThread',
+      payload, headers: [],
+    });
+  }
+
+  #receive(socket: WebSocket, data: RawData) {
+    if (socket !== this.#socket) return;
+    this.#lastFrame = Date.now();
+    let frame: Json;
+    try {
+      const body = Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data as ArrayBuffer);
+      frame = record(JSON.parse(body.toString('utf8')));
+    } catch {
+      socket.terminate();
+      return;
+    }
+    const requestId = String(frame.requestId ?? '');
+    if (frame._tag === 'Chunk') {
+      const subscription = this.#subscriptions.get(requestId);
+      if (subscription) {
+        let invalidated = false;
+        for (const value of rows(frame.values)) {
+          const sequence = value.kind === 'snapshot'
+            ? (subscription.threadId === undefined ? record(value.snapshot).snapshotSequence : value.snapshotSequence)
+            : value.sequence ?? value.throughSequence;
+          if (typeof sequence === 'number') {
+            const prior = subscription.threadId === undefined
+              ? this.#shellSequence : this.#watchedThreads.get(subscription.threadId);
+            const cursor = value.kind === 'snapshot' ? sequence : Math.max(prior ?? 0, sequence);
+            if (subscription.threadId === undefined) this.#shellSequence = cursor;
+            else this.#watchedThreads.set(subscription.threadId, cursor);
+          }
+          if (subscription.threadId !== undefined &&
+            (value.kind === 'snapshot' || record(value.event).type === 'checkpoint.rollback-requested')) {
+            this.#history.delete(subscription.threadId);
+          }
+          if (value.kind !== 'synchronized' && value.kind !== 'cursor') invalidated = true;
+        }
+        if (invalidated) this.#notify(subscription.threadId);
+      }
+      this.#sendFrame(socket, { _tag: 'Ack', requestId });
+    } else if (frame._tag === 'Exit') {
+      const subscription = this.#subscriptions.get(requestId);
+      if (subscription) {
+        this.#subscriptions.delete(requestId);
+        this.#notify(subscription.threadId);
+        if (subscription.threadId === undefined) socket.terminate();
+      }
+      const pending = this.#pending.get(requestId);
+      if (!pending) return;
+      this.#pending.delete(requestId);
+      clearTimeout(pending.timer);
+      const exit = record(frame.exit);
+      if (exit._tag === 'Success') pending.resolve(exit.value);
+      else if (exit._tag === 'Failure' && rows(exit.cause).some(reason => reason._tag === 'Fail')) {
+        pending.reject(new T3Error(pending.tag, 'command rejected by server'));
+      } else {
+        pending.reject(pending.write
+          ? new UncertainWriteError(pending.tag)
+          : new T3Error(pending.tag, 'RPC failed'));
+      }
+    } else if (frame._tag === 'Defect' || frame._tag === 'ClientProtocolError') {
+      socket.terminate();
+    }
+  }
+
+  async #rpc(tag: string, payload: Json, write = false): Promise<Json> {
+    try {
+      await this.connect();
+    } catch (error) {
+      // Preserve the durable write for retry when the connection failed before dispatch.
+      if (write) throw new UncertainWriteError(tag);
+      throw error;
+    }
+    const socket = this.#socket;
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      throw write ? new UncertainWriteError(tag) : new T3Error(tag, 'WebSocket unavailable');
+    }
+    const id = String(++this.#nextId);
+    return await new Promise<Json>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.#pending.delete(id);
+        if (!write) this.#sendFrame(socket, { _tag: 'Interrupt', requestId: id, interruptors: [] });
+        reject(write ? new UncertainWriteError(tag) : new T3Error(tag, 'RPC timed out'));
+      }, this.#timeout);
+      this.#pending.set(id, {
+        tag, write, timer, resolve: value => resolve(record(value)), reject,
+      });
+      this.#sendFrame(socket, { _tag: 'Request', id, tag, payload, headers: [] });
+    });
+  }
+
+  async close(): Promise<void> {
+    this.#closed = true;
+    this.#listeners.clear();
+    if (this.#retryTimer) clearTimeout(this.#retryTimer);
+    if (this.#heartbeat) clearInterval(this.#heartbeat);
+    this.#rejectPending();
+    this.#socket?.terminate();
+  }
+
+  onChange(listener: (threadId?: string) => void): () => void {
+    this.#listeners.add(listener);
+    return () => { this.#listeners.delete(listener); };
+  }
+
+  async #shell(): Promise<Json> {
+    const data = await this.#json('/api/orchestration/shell', 'threads');
+    this.#projects = new Map(rows(data.projects).map(project => [string(project.id), project]));
+    if (this.#shellSequence === undefined) this.#shellSequence = number(data.snapshotSequence);
+    return data;
+  }
+
+  async threads(): Promise<ThreadInfo[]> {
+    const data = await this.#shell();
+    return [...rows(data.threads), ...rows(data.archivedThreads)].flatMap(value => {
+      const lineage = record(value.lineage);
+      if (lineage.relationshipToParent === 'subagent' || lineage.workflowStep === true || value.deletedAt) return [];
+      const thread = toThread(value, this.#projects.get(string(value.projectId)) ?? {});
+      return thread.id ? [thread] : [];
+    });
+  }
+
+  async #historyMessages(path: string, threadId: string, snapshot: Json): Promise<Json[]> {
+    const first = optional(snapshot.historyCursor);
+    if (snapshot.hasMoreHistory !== true || !first) {
+      this.#history.delete(threadId);
+      return [];
+    }
+    const cached = this.#history.get(threadId);
+    if (cached?.cursor === first) return cached.messages;
+    const messages = new Map<string, Json>();
+    const seen = new Set<string>();
+    let cursor: string | undefined = first;
+    while (cursor) {
+      if (seen.has(cursor)) throw new T3Error('history', 'server repeated a history cursor');
+      seen.add(cursor);
+      const page = await this.#json(`${path}/history?view=conversation&cursor=${encodeURIComponent(cursor)}`, 'history');
+      for (const message of [...localMessageRows(rows(page.items), threadId), ...rows(page.messages)]) {
+        if (string(message.id)) messages.set(string(message.id), message);
+      }
+      cursor = page.hasMoreHistory === true ? optional(page.nextCursor) : undefined;
+      if (page.hasMoreHistory === true && !cursor) throw new T3Error('history', 'missing next history cursor');
+    }
+    const result = [...messages.values()];
+    this.#history.set(threadId, { cursor: first, messages: result });
+    return result;
+  }
+
+  async snapshot(threadId: string): Promise<ThreadSnapshot> {
+    const path = `/api/orchestration/threads/${encodeURIComponent(threadId)}`;
+    const data = await this.#json(`${path}/bounded`, 'thread snapshot');
+    const sequence = number(data.snapshotSequence);
+    const projection = record(data.projection);
+    const rawThread = record(projection.thread);
+    if (rawThread.id !== threadId) throw new T3Error('thread snapshot', 'missing thread');
+    if (!this.#watchedThreads.has(threadId)) this.#watchedThreads.set(threadId, sequence);
+    this.#subscribe(threadId);
+
+    const projectId = string(rawThread.projectId);
+    if (!this.#projects.has(projectId)) await this.#shell();
+    const thread = toThread(rawThread, this.#projects.get(projectId) ?? {});
+    const history = await this.#historyMessages(path, threadId, data);
+    const messages = new Map<string, ChatMessage>();
+    for (const row of [
+      ...history,
+      ...localMessageRows(rows(projection.visibleTurnItems), threadId),
+      ...rows(projection.messages),
+    ]) {
+      const message = toMessage(row, threadId);
+      if (message) messages.set(message.id, message);
+    }
+    const runs = rows(projection.runs)
+      .filter(run => activeRunStatuses.has(string(run.status)))
+      .sort((left, right) => number(right.ordinal) - number(left.ordinal));
+    const activeRunId = optional(runs[0]?.id);
+    const turnItems = rows(projection.turnItems);
+    const requestItems = new Map(turnItems.map(item => [item.requestId, item]));
+    const requests = rows(projection.runtimeRequests).flatMap(request =>
+      toRequest(request, requestItems.get(request.id) ?? {}) ?? []);
+    return {
+      thread, sequence, activeRunId, requests,
+      messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
+      progress: progressFor(turnItems, activeRunId),
+    };
+  }
+
+  async #dispatch(payload: Json): Promise<void> {
+    await this.#rpc('orchestration.dispatchCommand', payload, true);
+  }
+
+  async send(threadId: string, submission: Submission): Promise<void> {
+    await this.#dispatch({
+      ...source, type: 'message.dispatch',
+      threadId, commandId: submission.commandId, messageId: submission.messageId,
+      text: submission.text,
+      attachments: submission.attachments.map(attachment => attachment.reference),
+      dispatchMode: { type: 'queue_after_active' },
+      explicitQueue: true,
+    });
+  }
+
+  #assetPath(path: unknown, prefix: string): string {
+    if (typeof path !== 'string' || !path.startsWith(prefix)) {
+      throw new T3Error('attachment', 'invalid signed asset path');
+    }
+    const url = new URL(path, this.#origin);
+    if (url.origin !== this.#origin || !url.pathname.startsWith(prefix) || url.search || url.hash) {
+      throw new T3Error('attachment', 'invalid signed asset path');
+    }
+    return url.pathname;
+  }
+
+  async upload(_threadId: string, bytes: Uint8Array, name: string, mimeType: string): Promise<Attachment> {
+    const normalizedMime = mimeType.toLowerCase().split(';')[0]?.trim() || 'application/octet-stream';
+    const type = nativeImageTypes.has(normalizedMime) ? 'image' : 'file';
+    if (!bytes.byteLength || bytes.byteLength > (type === 'image' ? 10 : 50) * MiB) {
+      throw new T3Error('attachment', 'file exceeds the supported size or is empty');
+    }
+    const metadata = { type, name, mimeType: normalizedMime, sizeBytes: bytes.byteLength };
+    const slot = await this.#rpc('attachments.createUploadUrl', metadata);
+    const id = string(slot.attachmentId);
+    const path = this.#assetPath(slot.relativeUrl, '/api/attachments/upload/');
+    if (!id) throw new T3Error('attachment', 'missing upload identifier');
+    await this.#fetch(path, 'upload', {
+      method: 'POST', headers: { 'Content-Type': normalizedMime }, body: Buffer.from(bytes),
+    }, false);
+    return { ...metadata, id, reference: { ...metadata, id } };
+  }
+
+  async download(_threadId: string, attachment: Attachment, maxBytes: number): Promise<Uint8Array> {
+    if (attachment.sizeBytes > maxBytes) throw new T3Error('attachment', 'file exceeds the configured size limit');
+    const result = await this.#rpc('assets.createUrl', { resource: {
+      _tag: 'attachment', attachmentId: attachment.id,
+      fileName: attachment.name, mimeType: attachment.mimeType, disposition: 'attachment',
+    } });
+    const response = await this.#fetch(this.#assetPath(result.relativeUrl, '/api/assets/'), 'download', {}, false);
+    const reader = response.body?.getReader();
+    if (!reader) throw new T3Error('attachment', 'missing download body');
+    const chunks: Uint8Array[] = [];
+    let length = 0;
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        length += value.byteLength;
+        if (length > maxBytes) throw new T3Error('attachment', 'file exceeds the configured size limit');
+        chunks.push(value);
+      }
+    } catch (error) {
+      await reader.cancel().catch(() => {});
+      if (error instanceof T3Error) throw error;
+      throw new T3Error('attachment', 'download failed');
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks, length);
+  }
+
+  async stop(threadId: string, runId: string, commandId: string): Promise<void> {
+    await this.#dispatch({ type: 'run.interrupt', threadId, runId, commandId, holdQueue: true });
+  }
+
+  async respond(threadId: string, request: PendingRequest, response: {
+    decision?: string; answers?: Record<string, string[]>;
+  }, commandId: string): Promise<void> {
+    const common = { type: 'runtime-request.respond', threadId, requestId: request.id, commandId };
+    if (request.kind === 'approval') {
+      const decision = response.decision;
+      if (!decision || !request.decisions.includes(decision) || !approvedDecisions.has(decision)) {
+        throw new T3Error('approval', 'decision is not available');
+      }
+      await this.#dispatch({ ...common, decision });
+      return;
+    }
+    if (!response.answers) throw new T3Error('question', 'missing answers');
+    const answers: Record<string, string | string[]> = Object.create(null) as Record<string, string | string[]>;
+    for (const question of request.questions) {
+      const supplied = response.answers[question.id];
+      if (!supplied?.length) continue;
+      const raw = rows(request.raw.questions).find(candidate => candidate.id === question.id);
+      const values = supplied.map(value => {
+        const option = rows(raw?.options).find(candidate => candidate.label === value);
+        return optional(option?.value) ?? value;
+      });
+      const first = values[0];
+      if (first !== undefined) answers[question.id] = question.multiple ? values : first;
+    }
+    await this.#dispatch({ ...common, answers });
+  }
+
+  async fork(threadId: string, newThreadId: string, commandId: string): Promise<void> {
+    await this.#dispatch({
+      ...source, type: 'thread.fork', commandId, sourceThreadId: threadId,
+      targetThreadId: newThreadId, sourcePoint: { type: 'latest_stable' }, sideChat: true, title: 'Side chat',
+    });
+  }
+
+  async create(projectId: string, threadId: string, title: string, provider: string, commandId: string): Promise<void> {
+    if (!this.#projects.has(projectId)) await this.#shell();
+    const project = this.#projects.get(projectId);
+    if (!project) throw new T3Error('thread creation', 'unknown project');
+    const config = await this.#rpc('server.getConfig', {});
+    const providers = rows(config.providers).filter(entry => entry.enabled === true);
+    const wanted = provider.toLowerCase() === 'agy' ? 'antigravity' : provider.toLowerCase();
+    const selection = record(project.defaultModelSelection);
+    const picked = providers.find(entry => entry.instanceId === provider) ??
+      providers.find(entry => entry.driver === wanted && entry.instanceId === selection.instanceId) ??
+      providers.find(entry => entry.driver === wanted || entry.instanceId === wanted);
+    const instanceId = string(picked?.instanceId);
+    if (!instanceId) throw new T3Error('thread creation', 'requested provider is not enabled');
+    const models = rows(picked?.models);
+    const model = (selection.instanceId === instanceId ? string(selection.model) : '') ||
+      string(models.find(model => model.isDefault === true)?.slug) || string(models[0]?.slug);
+    if (!model) throw new T3Error('thread creation', 'requested provider has no available model');
+    await this.#rpc('orchestration.launchThread', {
+      commandId, threadId, projectId, title, creationSource: 'web',
+      modelSelection: selection.instanceId === instanceId && selection.model === model
+        ? selection : { instanceId, model },
+      runtimeMode: 'approval-required', interactionMode: 'default', workspaceStrategy: { type: 'root' },
+    }, true);
+  }
+}

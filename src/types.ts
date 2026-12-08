@@ -1,0 +1,69 @@
+export type Json = Record<string, unknown>;
+export interface Target { chatId: string; rootId?: string }
+export interface Resource { kind: 'image' | 'file'; key: string; name: string }
+export interface Incoming {
+  id: string; appId: string; senderId: string; chatId: string; rootId?: string;
+  isPrivate: boolean; mentioned: boolean; text: string; resources: Resource[];
+}
+export interface CardClick {
+  id: string; appId: string; senderId: string; chatId: string; messageId: string;
+  token: string; form?: Json;
+}
+export interface PlatformMessage { type: 'interactive' | 'text' | 'image' | 'file'; content: string }
+export interface FeishuPort {
+  start(onMessage: (message: Incoming) => Promise<void>, onClick: (click: CardClick) => Promise<void>): Promise<void>;
+  close(): Promise<void>;
+  botId(): Promise<string>;
+  createGroup(ownerId: string, title: string, uuid: string): Promise<string>;
+  renameGroup(chatId: string, title: string): Promise<void>;
+  send(target: Target, message: PlatformMessage, uuid: string): Promise<string>;
+  update(messageId: string, message: PlatformMessage): Promise<void>;
+  download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array>;
+  upload(kind: 'image' | 'file', bytes: Uint8Array, name: string): Promise<string>;
+  isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean>;
+}
+export interface Attachment {
+  id: string; name: string; mimeType: string; sizeBytes: number;
+  // The server-authored attachment reference, passed back without inventing IDs.
+  reference: Json;
+}
+export interface ThreadInfo {
+  id: string; projectId: string; title: string; createdAt: string; cwd: string;
+  provider: string; parentId?: string; sideChat: boolean; archived: boolean;
+}
+export interface ChatMessage {
+  id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
+  runId?: string; complete: boolean; attachments: Attachment[];
+}
+export interface Question {
+  id: string; text: string; options: string[]; multiple: boolean;
+}
+export interface PendingRequest {
+  id: string; runId?: string; kind: 'approval' | 'question'; title: string;
+  questions: Question[]; decisions: string[]; raw: Json;
+}
+export interface ThreadSnapshot {
+  thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
+  activeRunId?: string; sequence: number; progress: string[];
+}
+export interface Submission {
+  commandId: string; messageId: string; text: string; attachments: Attachment[];
+}
+export interface T3Port {
+  connect(): Promise<void>;
+  close(): Promise<void>;
+  info(): Promise<{version: string; environmentId: string}>;
+  threads(): Promise<ThreadInfo[]>;
+  snapshot(threadId: string): Promise<ThreadSnapshot>;
+  send(threadId: string, submission: Submission): Promise<void>;
+  upload(threadId: string, bytes: Uint8Array, name: string, mimeType: string): Promise<Attachment>;
+  download(threadId: string, attachment: Attachment, maxBytes: number): Promise<Uint8Array>;
+  stop(threadId: string, runId: string, commandId: string): Promise<void>;
+  respond(threadId: string, request: PendingRequest, response: {decision?: string; answers?: Record<string, string[]>}, commandId: string): Promise<void>;
+  fork(threadId: string, newThreadId: string, commandId: string): Promise<void>;
+  create(projectId: string, threadId: string, title: string, provider: string, commandId: string): Promise<void>;
+  onChange(listener: (threadId?: string) => void): () => void;
+}
+export class UncertainWriteError extends Error {
+  constructor(public readonly operation: string) { super(`${operation}: outcome unknown; reconciliation required`); }
+}

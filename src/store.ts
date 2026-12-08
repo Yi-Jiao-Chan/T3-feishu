@@ -1,0 +1,93 @@
+import { DatabaseSync } from 'node:sqlite';
+import { mkdirSync, chmodSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import type { Incoming, CardClick, PlatformMessage, Target, Submission } from './types.js';
+
+export const stableId = (...parts: string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
+export interface Binding { thread_id: string; chat_id: string; root_id: string; title: string; cutoff: string }
+export interface Inbox { id: string; kind: 'message' | 'action'; payload: string; state: string; submission: string | null; thread_id: string | null; created_at: string }
+export interface Delivery { key: string; chat_id: string; root_id: string; payload: string; hash: string; sent_hash: string | null; message_id: string | null; state: string; nonce: string; created_at: string; attempt_payload: string|null; attempt_hash: string|null }
+export interface Action { token: string; thread_id: string; chat_id: string; request_id: string; payload: string; expires_at: string; message_id: string | null }
+
+export class Store {
+  readonly db: DatabaseSync;
+  constructor(directory: string) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 }); chmodSync(directory, 0o700);
+    const filename = join(directory, 'bridge.sqlite');
+    this.db = new DatabaseSync(filename); chmodSync(filename, 0o600);
+    this.db.exec(`PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;
+      CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS bindings(thread_id TEXT PRIMARY KEY,chat_id TEXT NOT NULL,root_id TEXT NOT NULL DEFAULT '',title TEXT NOT NULL,cutoff TEXT NOT NULL,UNIQUE(chat_id,root_id));
+      CREATE TABLE IF NOT EXISTS inbox(id TEXT PRIMARY KEY,kind TEXT NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',submission TEXT,thread_id TEXT,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS outbox(key TEXT PRIMARY KEY,chat_id TEXT NOT NULL,root_id TEXT NOT NULL,payload TEXT NOT NULL,hash TEXT NOT NULL,sent_hash TEXT,message_id TEXT,state TEXT NOT NULL DEFAULT 'pending',nonce TEXT NOT NULL,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS actions(token TEXT PRIMARY KEY,thread_id TEXT NOT NULL,chat_id TEXT NOT NULL,request_id TEXT NOT NULL,payload TEXT NOT NULL,expires_at TEXT NOT NULL,message_id TEXT);
+      CREATE TABLE IF NOT EXISTS groups(thread_id TEXT PRIMARY KEY,nonce TEXT NOT NULL,state TEXT NOT NULL,chat_id TEXT,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS attachments(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS origins(message_id TEXT PRIMARY KEY,inbox_id TEXT NOT NULL);
+    `);
+    const outboxColumns=this.db.prepare('PRAGMA table_info(outbox)').all().map(row=>row.name);
+    for(const column of ['attempt_payload','attempt_hash'])if(!outboxColumns.includes(column))this.db.exec(`ALTER TABLE outbox ADD COLUMN ${column} TEXT`);
+    for(const column of ['first_attempt_at','retry_at','attempts'])if(!outboxColumns.includes(column))this.db.exec(`ALTER TABLE outbox ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    // In-flight effects survive process death as uncertain, never as unsent.
+    this.db.exec("UPDATE inbox SET state='unknown' WHERE state='dispatching'; UPDATE outbox SET state='unknown' WHERE state='sending'; UPDATE groups SET state='unknown' WHERE state='creating'");
+    if (!this.meta('discoverySince')) this.setMeta('discoverySince', new Date().toISOString());
+  }
+  close(): void { this.db.close(); }
+  meta(key: string): string | undefined { return (this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as {value: string} | undefined)?.value; }
+  setMeta(key: string, value: string): void { this.db.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value); }
+  bindings(): Binding[] { return this.db.prepare('SELECT * FROM bindings').all() as unknown as Binding[]; }
+  binding(threadId: string): Binding | undefined { return this.db.prepare('SELECT * FROM bindings WHERE thread_id=?').get(threadId) as unknown as Binding | undefined; }
+  target(chatId: string, rootId = ''): Binding | undefined { return this.db.prepare('SELECT * FROM bindings WHERE chat_id=? AND root_id=?').get(chatId, rootId) as unknown as Binding | undefined; }
+  bind(threadId: string, target: Target, title: string, cutoff: string): void {
+    this.db.prepare('INSERT INTO bindings VALUES(?,?,?,?,?)').run(threadId, target.chatId, target.rootId ?? '', title, cutoff);
+  }
+  title(threadId: string, title: string): void { this.db.prepare('UPDATE bindings SET title=? WHERE thread_id=?').run(title, threadId); }
+  accept(kind: 'message' | 'action', id: string, payload: Incoming | CardClick): boolean {
+    return this.db.prepare('INSERT OR IGNORE INTO inbox(id,kind,payload,created_at) VALUES(?,?,?,?)').run(id, kind, JSON.stringify(payload), new Date().toISOString()).changes === 1;
+  }
+  pending(): Inbox[] { return this.db.prepare("SELECT * FROM inbox WHERE state IN ('pending','unknown') ORDER BY created_at LIMIT 100").all() as unknown as Inbox[]; }
+  state(id: string, state: string): void { this.db.prepare('UPDATE inbox SET state=? WHERE id=?').run(state, id); }
+  prepare(id: string, threadId: string, submission: Submission): void {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE inbox SET submission=?,thread_id=? WHERE id=?').run(JSON.stringify(submission), threadId, id);
+      this.db.prepare('INSERT OR IGNORE INTO origins VALUES(?,?)').run(submission.messageId, id);
+      this.db.exec('COMMIT');
+    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+  isOrigin(messageId: string): boolean { return !!this.db.prepare('SELECT 1 FROM origins WHERE message_id=?').get(messageId); }
+  attachment(key: string): string | undefined { return (this.db.prepare('SELECT value FROM attachments WHERE key=?').get(key) as {value: string} | undefined)?.value; }
+  cacheAttachment(key: string, value: unknown): void { this.db.prepare('INSERT INTO attachments VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value)); }
+  stage(key: string, target: Target, message: PlatformMessage): void {
+    const payload = JSON.stringify(message), hash = stableId(payload);
+    this.db.prepare(`INSERT INTO outbox(key,chat_id,root_id,payload,hash,nonce,created_at) VALUES(?,?,?,?,?,?,?)
+      ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,hash=excluded.hash,
+      state=CASE WHEN outbox.hash=excluded.hash THEN outbox.state WHEN outbox.message_id IS NOT NULL THEN 'pending' ELSE outbox.state END`).run(key, target.chatId, target.rootId ?? '', payload, hash, randomUUID(), new Date().toISOString());
+  }
+  deliveries(): Delivery[] {
+    this.db.prepare("UPDATE outbox SET state='needs-review' WHERE state='unknown' AND message_id IS NULL AND first_attempt_at>0 AND first_attempt_at<?").run(Date.now()-50*60000);
+    return this.db.prepare("SELECT * FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? ORDER BY retry_at,created_at LIMIT 50").all(Date.now()) as unknown as Delivery[];
+  }
+  delivering(key: string,payload: string,hash: string): void { this.db.prepare("UPDATE outbox SET state='sending',attempt_payload=?,attempt_hash=?,first_attempt_at=CASE WHEN first_attempt_at=0 THEN ? ELSE first_attempt_at END WHERE key=?").run(payload,hash,Date.now(),key); }
+  delivered(key: string, id: string, hash: string): void { this.db.prepare("UPDATE outbox SET message_id=?,sent_hash=?,attempts=0,retry_at=0,state=CASE WHEN hash=? THEN 'sent' ELSE 'pending' END WHERE key=?").run(id, hash, hash, key); }
+  uncertain(key: string): void { this.db.prepare("UPDATE outbox SET state='unknown',attempts=attempts+1,retry_at=?+MIN(300000,3000*(1 << MIN(attempts,7))) WHERE key=?").run(Date.now(),key); }
+  deliveredId(key: string): string | undefined { return (this.db.prepare('SELECT message_id FROM outbox WHERE key=?').get(key) as {message_id?: string} | undefined)?.message_id; }
+  action(threadId: string, chatId: string, requestId: string, payload: unknown): string {
+    const json = JSON.stringify(payload), token = stableId('action', threadId, chatId, requestId, json);
+    // A still-pending request keeps its card usable; resolved requests are checked again on click.
+    this.db.prepare('INSERT INTO actions VALUES(?,?,?,?,?,?,NULL) ON CONFLICT(token) DO UPDATE SET expires_at=excluded.expires_at').run(token, threadId, chatId, requestId, json, new Date(Date.now()+24*3600000).toISOString());
+    return token;
+  }
+  getAction(token: string): Action | undefined { return this.db.prepare('SELECT * FROM actions WHERE token=?').get(token) as unknown as Action | undefined; }
+  actionMessage(threadId: string, requestId: string, messageId: string): void { this.db.prepare('UPDATE actions SET message_id=? WHERE thread_id=? AND request_id=?').run(messageId, threadId, requestId); }
+  group(threadId: string): {nonce: string;state:string;chat_id:string|null;created_at:string} {
+    this.db.prepare("INSERT OR IGNORE INTO groups VALUES(?,?,'pending',NULL,?)").run(threadId, randomUUID(), new Date().toISOString());
+    return this.db.prepare('SELECT * FROM groups WHERE thread_id=?').get(threadId) as unknown as {nonce:string;state:string;chat_id:string|null;created_at:string};
+  }
+  groupState(threadId: string, state: string, chatId?: string): void { this.db.prepare('UPDATE groups SET state=?,chat_id=COALESCE(?,chat_id) WHERE thread_id=?').run(state, chatId ?? null, threadId); }
+  status(): Record<string, unknown> {
+    const count = (table:string) => this.db.prepare(`SELECT state,COUNT(*) AS count FROM ${table} GROUP BY state`).all();
+    return {bindings:this.bindings().length, inbox:count('inbox'), outbox:count('outbox'), groups:count('groups')};
+  }
+}

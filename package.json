@@ -1,0 +1,17 @@
+{
+  "name": "t3-feishu",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Continue the same remote T3 Code conversations from Feishu",
+  "type": "module",
+  "bin": {"t3-feishu": "dist/cli.js"},
+  "engines": {"node": ">=22.16.0"},
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "tsc --noEmit -p tsconfig.json",
+    "test": "tsx --test test/*.test.ts",
+    "start": "node dist/cli.js serve"
+  },
+  "dependencies": {"@larksuiteoapi/node-sdk": "1.77.0", "ws": "8.18.3"},
+  "devDependencies": {"@types/node": "22.19.0", "@types/ws": "8.18.1", "tsx": "4.20.6", "typescript": "5.9.3"}
+}

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+coverage/
+.env*
+.feishu*
+*.secret
+*.token
+pairing-code
+*.db*
+*.sqlite*
+*.log
+config.local.json
+credentials*
+runtime/

@@ -1,0 +1,274 @@
+import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage } from 'node:http';
+import { once } from 'node:events';
+import test, { type TestContext } from 'node:test';
+import { WebSocketServer, type WebSocket } from 'ws';
+import { T3Client } from '../src/t3.js';
+import { UncertainWriteError, type Json } from '../src/types.js';
+
+const token = 'mock-and-never-real-bearer';
+const ticket = 'mock-and-never-real-ticket';
+const time = '2026-12-08T01:01:00Z';
+const committed = { type: 'image', id: 'committed.png', name: 'shot.png', mimeType: 'image/png', sizeBytes: 3 };
+const mainThread = {
+  id: 'thread', title: 'Main', projectId: 'project', providerInstanceId: 'agy-personal',
+  lineage: {}, createdAt: time, archivedAt: null,
+};
+const project = { id: 'project', workspaceRoot: '/workspace', defaultModelSelection: null };
+const bytes = Buffer.from([0, 127, 255]);
+
+async function waitFor(condition: () => boolean): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    if (condition()) return;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.fail('timed out waiting for mock transport');
+}
+
+async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15') {
+  const requests: Json[] = [];
+  const paths: string[] = [];
+  const uploads: Buffer[] = [];
+  let rejectedHeader: string | undefined;
+  let ticketCount = 0;
+  let lastSocket: WebSocket | undefined;
+  const wss = new WebSocketServer({ noServer: true });
+  const server = createServer(async (req, res) => {
+    const path = req.url ?? '';
+    paths.push(path);
+    const send = (value: unknown) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(value));
+    };
+    if (path === '/.well-known/t3/environment') {
+      assert.equal(req.headers.authorization, undefined);
+      send({ serverVersion: version, orchestrationProtocolVersion: 2, environmentId: 'server' });
+    } else if (path === '/api/attachments/upload/mock.slot') {
+      assert.equal(req.method, 'POST');
+      assert.equal(req.headers.authorization, undefined);
+      assert.equal(req.headers['content-type'], 'image/png');
+      uploads.push(await collect(req));
+      res.writeHead(204).end();
+    } else if (path === '/api/assets/mock.signature/shot.png') {
+      assert.equal(req.headers.authorization, undefined);
+      res.writeHead(200, { 'Content-Type': 'image/png' }).end(bytes);
+    } else if (req.headers.authorization !== `Bearer ${token}` || req.headers['x-t3-orchestration-protocol'] !== '2') {
+      rejectedHeader = 'invalid auth headers';
+      res.writeHead(401).end();
+    } else if (path === '/api/auth/websocket-ticket/rpc') {
+      assert.equal(req.method, 'POST');
+      ticketCount++;
+      send({ ticket, expiresAt: time });
+    } else if (path === '/api/orchestration/shell') {
+      send({
+        schemaVersion: 3, snapshotSequence: 4, projects: [project],
+        threads: [mainThread, { ...mainThread, id: 'sub', lineage: { relationshipToParent: 'subagent' } }],
+        archivedThreads: [{ ...mainThread, id: 'archived', archivedAt: time }],
+      });
+    } else if (path === '/api/orchestration/threads/thread/bounded') {
+      send({
+        snapshotSequence: 13, historyCursor: 'first+/', hasMoreHistory: true,
+        projection: {
+          thread: { ...mainThread, worktreePath: '/worktree' },
+          runs: [{ id: 'r', status: 'running', ordinal: 3 }],
+          messages: [
+            { id: 'new', threadId: 'thread', role: 'assistant', text: 'new', streaming: true, runId: 'r', createdAt: '2026-12-08T02:01:00Z', attachments: [committed] },
+            { id: 'foreign', threadId: 'child', role: 'assistant', text: 'exclude', createdAt: time },
+          ],
+          runtimeRequests: [
+            { id: 'approval', status: 'pending', responseCapability: { type: 'live' } },
+            { id: 'question', status: 'pending', responseCapability: { type: 'message' } },
+            { id: 'stale', status: 'pending', responseCapability: { type: 'not_resumable' } },
+          ],
+          turnItems: [
+            { type: 'approval_request', requestId: 'approval', runId: 'r', prompt: 'Run gate?', options: [{ decision: 'accept' }, { decision: 'decline' }] },
+            { type: 'user_input_request', requestId: 'question', runId: 'r', questions: [
+              { id: 'q1', question: 'Pick one', options: [{ label: 'First', value: 'x' }] },
+              { id: 'q2', question: 'Pick several', multiSelect: true, options: [] },
+            ] },
+            { type: 'approval_request', requestId: 'stale', prompt: 'Do not echo' },
+            { type: 'command_execution', status: 'running', runId: 'r', input: token },
+            { type: 'reasoning', status: 'completed', runId: 'r', text: 'private reasoning' },
+          ],
+        },
+      });
+    } else if (path === '/api/orchestration/threads/thread/history?view=conversation&cursor=first%2B%2F') {
+      send({ snapshotSequence: 13, hasMoreHistory: true, nextCursor: 'older', items: [], messages: [
+        { id: 'older', threadId: 'thread', role: 'user', text: 'older', createdAt: time },
+      ] });
+    } else if (path === '/api/orchestration/threads/thread/history?view=conversation&cursor=older') {
+      send({ snapshotSequence: 13, hasMoreHistory: false, nextCursor: null, items: [
+        { sourceThreadId: 'thread', visibility: 'local', item: { messageId: 'oldest', type: 'assistant_message', text: 'oldest', startedAt: '2026-12-08T00:00:00Z' } },
+        { sourceThreadId: 'thread', visibility: 'inherited', item: { messageId: 'inherited', type: 'assistant_message', text: 'leave out' } },
+      ] });
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+
+  server.on('upgrade', (req, socket, head) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    assert.equal(url.pathname, '/ws');
+    assert.equal(url.searchParams.get('orchestrationProtocol'), '2');
+    assert.equal(url.searchParams.get('wsTicket'), ticket);
+    wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws));
+  });
+  wss.on('connection', socket => {
+    lastSocket = socket;
+    socket.on('message', data => {
+      const request = JSON.parse(data.toString()) as Json;
+      requests.push(request);
+      if (request._tag !== 'Request') return;
+      const payload = request.payload as Json;
+      const write = (value: Json) => socket.send(JSON.stringify(value));
+      const result = (value: Json) => write({
+        _tag: 'Exit', requestId: request.id, exit: { _tag: 'Success', value },
+      });
+      switch (request.tag) {
+        case 'orchestration.subscribeShell':
+          write({ _tag: 'Chunk', requestId: request.id, values: [
+            { kind: 'snapshot', snapshot: { snapshotSequence: 4 } }, { kind: 'synchronized' },
+          ] });
+          break;
+        case 'orchestration.subscribeThread':
+          write({ _tag: 'Chunk', requestId: request.id, values: [
+            { kind: 'event', sequence: 14, event: { type: 'message.updated' } },
+            { kind: 'synchronized' },
+          ] });
+          break;
+        case 'orchestration.dispatchCommand':
+          if (payload.commandId === 'uncertain') break;
+          if (payload.commandId === 'denied') {
+            write({ _tag: 'Exit', requestId: request.id, exit: {
+              _tag: 'Failure', cause: [{ _tag: 'Fail', error: { message: `Sensitive ${ticket}` } }],
+            } });
+            break;
+          }
+          if (payload.commandId === 'drop') {
+            socket.terminate();
+            break;
+          }
+          result({ sequence: 15 });
+          break;
+        case 'orchestration.launchThread':
+          result({ threadId: payload.threadId, resumed: false });
+          break;
+        case 'attachments.createUploadUrl':
+          result({ attachmentId: 'pending', relativeUrl: '/api/attachments/upload/mock.slot', expiresAt: 1000 });
+          break;
+        case 'assets.createUrl':
+          result({ relativeUrl: '/api/assets/mock.signature/shot.png', expiresAt: 2000 });
+          break;
+        case 'server.getConfig':
+          result({ providers: [{ instanceId: 'agy-personal', driver: 'antigravity', enabled: true, models: [{ slug: 'fallback' }, { slug: 'default', isDefault: true }] }] });
+          break;
+        default:
+          assert.fail(`unexpected RPC tag ${request.tag}`);
+      }
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  assert(address && typeof address !== 'string');
+  const client = new T3Client({ origin: `http://127.0.0.1:${address.port}`, token, timeoutMs });
+  t.after(async () => {
+    await client.close();
+    for (const socket of wss.clients) socket.terminate();
+    wss.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    assert.equal(rejectedHeader, undefined);
+  });
+  return {
+    client, paths, requests, uploads,
+    ticketCount: () => ticketCount,
+    push: (msg: Json) => lastSocket?.send(JSON.stringify(msg)),
+  };
+}
+
+async function collect(request: IncomingMessage): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of request) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+}
+
+test('connects with a scoped ticket, normalizes history, and invalidates per-thread', async t => {
+  const { client, paths, requests } = await mock(t);
+  const changes: (string | undefined)[] = [];
+  client.onChange(threadId => changes.push(threadId));
+  await client.connect();
+  assert.deepEqual(await client.threads(), [
+    { id: 'thread', title: 'Main', projectId: 'project', provider: 'agy-personal', cwd: '/workspace', parentId: undefined, createdAt: time, archived: false, sideChat: false },
+    { id: 'archived', title: 'Main', projectId: 'project', provider: 'agy-personal', cwd: '/workspace', parentId: undefined, createdAt: time, archived: true, sideChat: false },
+  ]);
+  const snapshot = await client.snapshot('thread');
+  assert.equal(snapshot.thread.cwd, '/worktree');
+  assert.equal(snapshot.activeRunId, 'r');
+  assert.equal(snapshot.sequence, 13);
+  assert.deepEqual(snapshot.messages.map(message => message.id), ['oldest', 'older', 'new']);
+  assert.equal(snapshot.messages[2]?.complete, false);
+  assert.deepEqual(snapshot.requests.map(request => request.id), ['approval', 'question']);
+  assert.deepEqual(snapshot.progress, ['命令进行中']);
+  await waitFor(() => changes.includes('thread'));
+  const subscription = requests.find(request => request.tag === 'orchestration.subscribeThread');
+  assert.deepEqual(subscription?.payload, { threadId: 'thread', afterSequence: 13, acceptBoundedSnapshot: true, requestCompletionMarker: true });
+  assert(requests.some(frame => frame._tag === 'Ack' && frame.requestId === subscription?.id));
+  await client.snapshot('thread');
+  assert.equal(paths.filter(path => path.includes('/history?')).length, 2);
+});
+
+test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {
+  const { client, requests, uploads } = await mock(t);
+  const snapshot = await client.snapshot('thread');
+  const attachment = await client.upload('thread', bytes, 'shot.png', 'image/png');
+  assert.deepEqual(uploads, [bytes]);
+  await client.send('thread', { commandId: 'cmd', messageId: 'message', text: 'keep this', attachments: [attachment] });
+  const sent = requests.find(request => (request.payload as Json | undefined)?.commandId === 'cmd');
+  assert.deepEqual(sent?.payload, {
+    type: 'message.dispatch', createdBy: 'user', creationSource: 'web', threadId: 'thread',
+    commandId: 'cmd', messageId: 'message', text: 'keep this', attachments: [attachment.reference],
+    dispatchMode: { type: 'queue_after_active' }, explicitQueue: true,
+  });
+  const currentAttachment = snapshot.messages[2]?.attachments[0];
+  assert(currentAttachment);
+  assert.deepEqual(await client.download('thread', currentAttachment, 3), bytes);
+  await assert.rejects(client.download('thread', { ...currentAttachment, sizeBytes: 0 }, 2), /size limit/);
+  await client.stop('thread', 'r', 'stop');
+  const approval = snapshot.requests[0];
+  const question = snapshot.requests[1];
+  assert(approval && question);
+  await client.respond('thread', approval, { decision: 'accept' }, 'approve');
+  await client.respond('thread', question, { answers: { q1: ['First'], q2: ['one', 'two'] } }, 'answer');
+  await client.fork('thread', 'side', 'fork');
+  await client.create('project', 'created', 'Agy Thread', 'agy', 'create');
+  const payload = (id: string) => requests.find(request => (request.payload as Json | undefined)?.commandId === id)?.payload;
+  assert.deepEqual(payload('stop'), { type: 'run.interrupt', threadId: 'thread', runId: 'r', commandId: 'stop', holdQueue: true });
+  assert.deepEqual(payload('approve'), { type: 'runtime-request.respond', threadId: 'thread', requestId: 'approval', commandId: 'approve', decision: 'accept' });
+  assert.deepEqual(payload('answer'), { type: 'runtime-request.respond', threadId: 'thread', requestId: 'question', commandId: 'answer', answers: { q1: 'x', q2: ['one', 'two'] } });
+  assert.equal((payload('fork') as Json).sideChat, true);
+  assert.deepEqual((payload('create') as Json).modelSelection, { instanceId: 'agy-personal', model: 'default' });
+});
+
+test('keeps remote secret text out of errors and treats lost write results as uncertain', async t => {
+  const { client, requests, ticketCount } = await mock(t, 350);
+  await client.connect();
+  await client.snapshot('thread');
+  await waitFor(() => requests.some(frame => frame._tag === 'Ack' && frame.requestId === '2'));
+  await assert.rejects(client.stop('thread', 'r', 'denied'), (error: Error) =>
+    !(error instanceof UncertainWriteError) && /rejected/.test(error.message) && !error.message.includes(ticket));
+  await assert.rejects(client.stop('thread', 'r', 'uncertain'), UncertainWriteError);
+  await assert.rejects(client.stop('thread', 'r', 'drop'), UncertainWriteError);
+  await client.connect();
+  assert.equal(ticketCount(), 2);
+  await waitFor(() => requests.filter(request => request.tag === 'orchestration.subscribeThread').length === 2);
+  const resumed = requests.filter(request => request.tag === 'orchestration.subscribeThread').at(-1);
+  assert.equal((resumed?.payload as Json).afterSequence, 14);
+  assert.equal(requests.filter(request => (request.payload as Json | undefined)?.commandId === 'drop').length, 1);
+  assert(!requests.some(request => request._tag === 'Interrupt'));
+});
+
+test('fails before authentication when the server version is incompatible', async t => {
+  const { client, ticketCount } = await mock(t, 3000, '0.1.16');
+  await assert.rejects(client.connect(), /expected server 0.1.15/);
+  assert.equal(ticketCount(), 0);
+});

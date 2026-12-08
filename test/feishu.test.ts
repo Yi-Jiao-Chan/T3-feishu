@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import { setImmediate } from 'node:timers/promises';
+import { test } from 'node:test';
+import type { Client, WSClient } from '@larksuiteoapi/node-sdk';
+import { decodeCardClick, decodeMessage, FeishuGateway } from '../src/feishu.js';
+import { UncertainWriteError } from '../src/types.js';
+
+const appId = 'cli_test';
+const botId = 'ou_bot';
+const config = { appId, appSecret: 'unused-test-secret' };
+const image = { kind: 'image' as const, key: 'img_v3_original', name: 'example.png' };
+const rootMessage = {
+  message_id: 'om_incoming', chat_id: 'oc_group', root_id: 'om_root', chat_type: 'group',
+  message_type: 'text', content: JSON.stringify({ text: 'Question' }),
+};
+const user = { sender_type: 'user', sender_id: { open_id: 'ou_actor' } };
+const messageEnvelope = (message: Record<string, unknown> = rootMessage) => ({
+  schema: '2.0',
+  header: { app_id: appId, event_id: 'incoming_event', event_type: 'im.message.receive_v1' },
+  event: { sender: user, message },
+});
+const cardEnvelope = {
+  schema: '2.0',
+  header: { app_id: appId, event_id: 'click_event', event_type: 'card.action.trigger' },
+  event: {
+    token: 'platform_callback_token', operator: { open_id: 'ou_actor' },
+    context: { open_message_id: 'om_card', open_chat_id: 'oc_group' },
+    action: { value: { token: 'opaque_bridge_token' }, form_value: { answer: ['yes', 'no'] } },
+  },
+};
+
+test('normalizes Feishu text, preserving unrelated mentions and unmatched placeholders', () => {
+  const message = {
+    ...rootMessage, content: JSON.stringify({ text: '@_user_1 ask @_user_10 @_user_2 and @_all' }),
+    mentions: [
+      { key: '@_user_1', id: { open_id: botId }, name: 'Task bot' },
+      { key: '@_user_2', id: { open_id: 'ou_teammate' }, name: 'Teammate' },
+      { key: '@_all', name: 'All' },
+    ],
+  };
+  assert.deepEqual(decodeMessage(messageEnvelope(message), appId, botId), {
+    id: 'om_incoming', appId, senderId: 'ou_actor', chatId: 'oc_group', rootId: 'om_root',
+    isPrivate: false, mentioned: true, text: 'ask @_user_10 @Teammate and @All', resources: [],
+  });
+  const flattened = { app_id: appId, sender: user, message: { ...message, chat_type: 'p2p' } };
+  assert.equal(decodeMessage(flattened, appId, botId)?.isPrivate, true);
+  assert.equal(decodeMessage(messageEnvelope(message), 'cli_other', botId), undefined);
+});
+
+test('normalizes localized posts with inline images and separate file attachments', () => {
+  const content = {
+    zh_cn: { title: 'Summary', content_v2: [
+      [
+        { tag: 'at', user_id: botId, user_name: 'Bot name' },
+        { tag: 'text', text: 'Ask ' },
+        { tag: 'at', user_id: 'ou_someone', user_name: 'Someone' },
+        { tag: 'text', text: ' about the file.' },
+      ],
+      [
+        { tag: 'img', image_key: image.key, file_name: image.name },
+        { tag: 'file', file_key: 'file_v3_report' },
+        { tag: 'img', image_key: '../invalid' },
+        null,
+      ],
+    ] },
+    files: [
+      { file_key: 'file_v3_report', file_name: 'folder/report.pdf' },
+      { file_key: 'file_v3_folder', file_name: 'folder', is_folder: true },
+      { file_key: 'file_v3_extra', file_name: '../extra.txt' },
+      { file_key: 123, file_name: 'bad-key' },
+    ],
+  };
+  const decoded = decodeMessage(messageEnvelope({
+    ...rootMessage, message_type: 'post', content: JSON.stringify(content),
+  }), appId, botId);
+  assert.equal(decoded?.text, 'Summary\nAsk @Someone about the file.');
+  assert.equal(decoded?.mentioned, true);
+  assert.deepEqual(decoded?.resources, [
+    image, { kind: 'file', key: 'file_v3_report', name: 'report.pdf' },
+    { kind: 'file', key: 'file_v3_extra', name: 'extra.txt' },
+  ]);
+});
+
+test('accepts standalone images and files, and rejects malformed or nonuser events', () => {
+  const standalone = (kind: string, content: unknown) =>
+    messageEnvelope({ ...rootMessage, message_type: kind, content: JSON.stringify(content) });
+  assert.deepEqual(decodeMessage(standalone('image', { image_key: image.key }), appId, botId)?.resources, [
+    { ...image, name: 'image' },
+  ]);
+  assert.deepEqual(decodeMessage(standalone('file', { file_key: 'file_v3_file', file_name: 'text.txt' }), appId, botId)?.resources, [
+    { kind: 'file', key: 'file_v3_file', name: 'text.txt' },
+  ]);
+  assert.equal(decodeMessage(standalone('file', { file_key: 'https://somewhere.example' }), appId, botId), undefined);
+  assert.equal(decodeMessage(standalone('file', { file_key: 'file_v3_folder', is_folder: true }), appId, botId), undefined);
+  assert.equal(decodeMessage(messageEnvelope({ ...rootMessage, content: '{' }), appId, botId), undefined);
+  assert.equal(decodeMessage(messageEnvelope({ ...rootMessage, message_id: '' }), appId, botId), undefined);
+  assert.equal(decodeMessage({ sender: { ...user, sender_type: 'app' }, message: rootMessage }, appId, botId), undefined);
+});
+
+test('shapes callback context, bridge token, form and stable event key', () => {
+  assert.deepEqual(decodeCardClick(cardEnvelope, appId), {
+    id: 'card:click_event', appId, senderId: 'ou_actor', chatId: 'oc_group', messageId: 'om_card',
+    token: 'opaque_bridge_token', form: { answer: ['yes', 'no'] },
+  });
+  const fallback = decodeCardClick(cardEnvelope.event, appId);
+  assert.match(fallback?.id ?? '', /^card:[a-f0-9]{64}$/);
+  assert.equal(decodeCardClick(cardEnvelope.event, appId)?.id, fallback?.id);
+  assert.notEqual(decodeCardClick({ ...cardEnvelope.event, operator: { open_id: 'ou_other' } }, appId)?.id, fallback?.id);
+  assert.equal(decodeCardClick({ ...cardEnvelope.event, action: {} }, appId), undefined);
+  assert.equal(decodeCardClick({ ...cardEnvelope.event, context: { open_chat_id: 'oc_group' } }, appId), undefined);
+  assert.equal(decodeCardClick(cardEnvelope, 'cli_other'), undefined);
+});
+
+test('registers the SDK long connection handlers and acknowledges only after persistence', async () => {
+  let resolvePersistence!: () => void;
+  const persistence = new Promise<void>(resolve => { resolvePersistence = resolve; });
+  let startOptions: Parameters<WSClient['start']>[0] | undefined;
+  let closed = 0;
+  let received = 0;
+  let clicks = 0;
+  let apiCalls = 0;
+  const gateway = new FeishuGateway(config, {
+    api: { request: async () => { apiCalls++; return { code: 0, bot: { open_id: botId } }; } },
+    createSocket: callbacks => ({
+      start: async options => { startOptions = options; callbacks.onReady(); },
+      close: () => { closed++; },
+    }),
+  });
+  await gateway.start(async () => { received++; }, async () => { clicks++; await persistence; });
+  assert.ok(startOptions);
+  const dispatch = (event: unknown) => startOptions!.eventDispatcher.invoke(event, { needCheck: false });
+  await dispatch(messageEnvelope());
+  assert.equal(received, 1);
+  let acknowledged = false;
+  const ack = dispatch(cardEnvelope).then(() => { acknowledged = true; });
+  await setImmediate();
+  assert.equal(clicks, 1);
+  assert.equal(acknowledged, false);
+  resolvePersistence();
+  await ack;
+  assert.equal(acknowledged, true);
+  assert.equal(await gateway.botId(), botId);
+  assert.equal(apiCalls, 1);
+  await gateway.close();
+  await dispatch(messageEnvelope());
+  assert.equal(received, 1);
+  assert.equal(closed, 1);
+});
+
+test('closes a socket that cannot connect before the startup deadline', async () => {
+  let closed = 0;
+  const gateway = new FeishuGateway(config, {
+    startupTimeoutMs: 15,
+    api: { request: async () => ({ code: 0, bot: { open_id: botId } }) },
+    createSocket: () => ({
+      start: async () => {},
+      close: () => { closed++; },
+    }),
+  });
+  await assert.rejects(gateway.start(async () => {}, async () => {}), /Feishu long connection failed/);
+  assert.equal(closed, 1);
+});
+
+type ApiRequest = Parameters<Client['request']>[0];
+
+function uploadForm(request: ApiRequest | undefined): FormData {
+  const transform = Array.isArray(request?.transformRequest) ? request.transformRequest[0] : undefined;
+  assert.ok(transform);
+  const form: unknown = Reflect.apply(transform, undefined, []);
+  assert.ok(form instanceof FormData);
+  return form;
+}
+
+test('passes idempotency UUIDs for sends and creation, and writes multipart files and images', async () => {
+  const requests: ApiRequest[] = [];
+  const gateway = new FeishuGateway(config, { api: { request: async request => {
+    requests.push(request);
+    return { code: 0, data: { chat_id: 'oc_new', message_id: 'om_new', file_key: 'file_new', image_key: 'img_new' } };
+  } } });
+  assert.equal(await gateway.createGroup('ou_actor', 'Group', 'group_uuid'), 'oc_new');
+  assert.equal(await gateway.send({ chatId: 'oc_new' }, { type: 'text', content: '{"text":"hello"}' }, 'send_uuid'), 'om_new');
+  assert.equal(await gateway.send({ chatId: 'oc_new', rootId: 'om_root' }, {
+    type: 'text', content: '{"text":"reply"}',
+  }, 'reply_uuid'), 'om_new');
+  await gateway.renameGroup('oc_new', 'New title');
+  await gateway.update('om_new', { type: 'interactive', content: '{}' });
+  assert.equal(await gateway.upload('file', Buffer.from([0, 255]), 'notes.bin'), 'file_new');
+  assert.equal(await gateway.upload('image', Uint8Array.from([1, 2]), 'picture.png'), 'img_new');
+
+  const [group, send, reply, rename, update, uploadFile, uploadImage] = requests;
+  assert.deepEqual(group?.params, { user_id_type: 'open_id', uuid: 'group_uuid', set_bot_manager: true });
+  assert.deepEqual(group?.data, {
+    name: 'Group', owner_id: 'ou_actor', user_id_list: ['ou_actor'], chat_mode: 'group', chat_type: 'private',
+  });
+  assert.deepEqual(send?.params, { receive_id_type: 'chat_id' });
+  assert.equal(send?.data?.uuid, 'send_uuid');
+  assert.equal(send?.data?.receive_id, 'oc_new');
+  assert.equal(reply?.url, '/open-apis/im/v1/messages/om_root/reply');
+  assert.equal(reply?.data?.uuid, 'reply_uuid');
+  assert.equal(reply?.data?.reply_in_thread, true);
+  assert.deepEqual([rename?.method, rename?.data], ['PUT', { name: 'New title' }]);
+  assert.deepEqual([update?.method, update?.data], ['PATCH', { content: '{}' }]);
+
+  assert.equal(uploadFile?.url, '/open-apis/im/v1/files');
+  const fileForm = uploadForm(uploadFile);
+  assert.equal(fileForm.get('file_type'), 'stream');
+  assert.equal(fileForm.get('file_name'), 'notes.bin');
+  const file = fileForm.get('file');
+  assert.ok(file instanceof File);
+  assert.equal(file.name, 'notes.bin');
+  assert.deepEqual(new Uint8Array(await file.arrayBuffer()), Uint8Array.from([0, 255]));
+
+  assert.equal(uploadImage?.url, '/open-apis/im/v1/images');
+  const imageForm = uploadForm(uploadImage);
+  assert.equal(imageForm.get('image_type'), 'message');
+  const uploadedImage = imageForm.get('image');
+  assert.ok(uploadedImage instanceof File);
+  assert.equal(uploadedImage.name, 'picture.png');
+});
+
+test('rejects missing write identifiers and sanitizes platform and network errors', async () => {
+  const gateway = new FeishuGateway(config, { api: { request: async () => ({ code: 0 }) } });
+  await assert.rejects(gateway.createGroup('ou_actor', 'Group', 'uuid'), UncertainWriteError);
+  await assert.rejects(gateway.send({ chatId: 'oc_group' }, { type: 'text', content: '{}' }, 'uuid'), UncertainWriteError);
+  await assert.rejects(gateway.upload('file', Buffer.from('hello'), 'file.txt'), UncertainWriteError);
+  const rejections = new FeishuGateway(config, { api: { request: async () => {
+    throw { message: 'raw network error', config: { data: 'secret' }, response: {
+      status: 403, data: { code: 230027, msg: 'private message text' },
+    } };
+  } } });
+  await assert.rejects(rejections.renameGroup('oc_group', 'private title'), {
+    message: 'Feishu rename group failed (HTTP 403, platform code 230027)',
+  });
+  const unsafeNetwork = new FeishuGateway(config, { api: { request: async () => {
+    throw new Error('secret URL and payload');
+  } } });
+  await assert.rejects(unsafeNetwork.renameGroup('oc_group', 'private title'), {
+    message: 'Feishu rename group: outcome unknown; reconciliation required',
+  });
+});
+
+test('streams original bytes and rejects oversize, stalled and platform error downloads', async () => {
+  const download = (chunks: Buffer[], headers: Record<string, string> = {}) => {
+    const stream = Readable.from(chunks);
+    const gateway = new FeishuGateway(config, { api: { request: async request => {
+      assert.equal(request.url, '/open-apis/im/v1/messages/om_original/resources/img_v3_original');
+      assert.deepEqual(request.params, { type: 'image' });
+      assert.equal(request.responseType, 'stream');
+      return { data: stream, headers, status: 200 };
+    } } });
+    return { stream, pending: gateway.download('om_original', image, 40) };
+  };
+
+  assert.deepEqual(await download([Buffer.from([0, 255]), Buffer.from([128])]).pending, Buffer.from([0, 255, 128]));
+  const declaredOversize = download([], { 'content-length': '41' });
+  await assert.rejects(declaredOversize.pending, /resource exceeds the size limit/);
+  assert.equal(declaredOversize.stream.destroyed, true);
+  const observedOversize = download([Buffer.alloc(20), Buffer.alloc(21)]);
+  await assert.rejects(observedOversize.pending, /resource exceeds the size limit/);
+  assert.equal(observedOversize.stream.destroyed, true);
+  const jsonBody = Buffer.from('{"code":234043,"msg":"private"}');
+  await assert.rejects(download([jsonBody], { 'content-type': 'application/json; charset=utf-8' }).pending, {
+    message: 'Feishu download resource failed (HTTP 200, platform code 234043)',
+  });
+  assert.deepEqual(await download([jsonBody], {
+    'content-type': 'application/json', 'content-disposition': 'attachment; filename=data.json',
+  }).pending, jsonBody);
+
+  const keepAlive = setTimeout(() => {}, 2_000);
+  const stalled = new Readable({ read() {} });
+  const gateway = new FeishuGateway(config, {
+    timeoutMs: 15,
+    api: { request: async () => ({ status: 200, data: stalled }) },
+  });
+  try {
+    await assert.rejects(gateway.download('om_original', image, 40), /download resource failed/);
+    assert.equal(stalled.destroyed, true);
+  } finally {
+    clearTimeout(keepAlive);
+  }
+});
+
+test('requires the actual owner, one human, and membership of this bot', async () => {
+  const group = { owner_id: 'ou_actor', owner_id_type: 'open_id', user_count: '1', bot_count: '1' };
+  const members = { items: [{ member_id: 'ou_actor', member_id_type: 'open_id' }], has_more: false };
+  const verify = (chat: object = group, users: object = members, isInChat = true) => {
+    const gateway = new FeishuGateway(config, { api: { request: async request => {
+      if (request.url?.endsWith('/is_in_chat')) return { code: 0, data: { is_in_chat: isInChat } };
+      if (request.url?.endsWith('/members')) return { code: 0, data: users };
+      return { code: 0, data: chat };
+    } } });
+    return gateway.isOwnerOnlyGroup('oc_group', 'ou_actor');
+  };
+  assert.equal(await verify(), true);
+  assert.equal(await verify({ ...group, owner_id: 'ou_someone_else' }), false);
+  assert.equal(await verify({ ...group, bot_count: '2' }), false);
+  assert.equal(await verify(group, members, false), false);
+  assert.equal(await verify(group, { ...members, items: [...members.items, { member_id: 'ou_other' }] }), false);
+  assert.equal(await verify(group, { ...members, has_more: true }), false);
+  assert.equal(await verify(group, { ...members, trigger_security_conf_limit: true }), false);
+});

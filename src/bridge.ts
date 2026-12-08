@@ -1,0 +1,338 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
+import { relative, isAbsolute, sep } from 'node:path';
+import { realpathSync } from 'node:fs';
+import { readSecret, type Config } from './config.js';
+import { Store, stableId, type Binding, type Inbox } from './store.js';
+import { card, errorCode, splitText } from './cards.js';
+import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Submission, type Attachment, type Target } from './types.js';
+
+const HELP = 'Mac 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
+type Log = (event:string,detail?:Record<string,unknown>)=>void;
+export class Bridge {
+  private running = false;
+  private timer?: ReturnType<typeof setInterval>;
+  private unsubscribe?: () => void;
+  private stopped = false;
+  constructor(readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,private log:Log=()=>{}) {
+    const app=this.store.meta('appId');if(app&&app!==config.feishu.appId)throw new Error('State belongs to another Feishu application');
+    this.store.setMeta('appId',config.feishu.appId);
+    const owner=this.store.meta('ownerId');
+    if(config.feishu.ownerId)this.store.setMeta('ownerId',config.feishu.ownerId);
+    else if(owner){this.config.feishu.ownerId=owner;if(!this.config.feishu.allowedUsers.includes(owner))this.config.feishu.allowedUsers.push(owner);}
+  }
+  async start(): Promise<void> {
+    const info=await this.t3.info();
+    if(info.version!==this.config.t3.expectedVersion) throw new Error('Unsupported T3 version; validate protocol before upgrading');
+    const environment=this.store.meta('environmentId');
+    if(environment && environment!==info.environmentId) throw new Error('State belongs to another T3 environment');
+    this.store.setMeta('environmentId',info.environmentId);
+    await this.t3.connect();
+    await this.feishu.start(m=>this.accept(m),c=>this.acceptClick(c));
+    this.unsubscribe=this.t3.onChange(()=>{void this.tick()});
+    this.timer=setInterval(()=>{void this.tick()},this.config.pollMs);
+    await this.tick();
+  }
+  async stop(): Promise<void> {
+    this.stopped=true;if(this.timer)clearInterval(this.timer);this.unsubscribe?.();
+    // Do not close SQLite while an in-flight effect still records its receipt.
+    while(this.running) await new Promise(r=>setTimeout(r,25));
+    await this.feishu.close();await this.t3.close();
+  }
+  async accept(message:Incoming): Promise<void> {
+    if(message.appId===this.config.feishu.appId && !this.config.feishu.ownerId && message.isPrivate && this.config.feishu.pairingTokenFile){
+      const match=/^\/pair\s+(\S+)\s*$/.exec(message.text);
+      if(match){
+        const digest=(text:string)=>createHash('sha256').update(text).digest();
+        if(timingSafeEqual(digest(match[1]!),digest(readSecret(this.config.feishu.pairingTokenFile)))){
+          this.store.setMeta('ownerId',message.senderId);this.config.feishu.ownerId=message.senderId;this.config.feishu.allowedUsers.push(message.senderId);
+          // Do not persist the one-time pairing token in the inbox or a reply.
+          message={...message,text:'/paired'};
+        }
+      }
+    }
+    if(message.appId!==this.config.feishu.appId || !this.config.feishu.allowedUsers.includes(message.senderId)) return;
+    if(!message.id || message.text.length>48000 || message.resources.length>8) return;
+    this.store.accept('message',stableId('in',message.appId,message.id),message);
+    // Only durable intake here. Platform ACK must not wait for T3 or Feishu I/O.
+  }
+  async acceptClick(click:CardClick): Promise<void> {
+    if(click.appId!==this.config.feishu.appId || !this.config.feishu.allowedUsers.includes(click.senderId)) return;
+    this.store.accept('action',stableId('click',click.appId,click.id),click);
+  }
+  async tick(): Promise<void> {
+    if(this.running || this.stopped)return;
+    this.running=true;
+    try {
+      const threads=await this.t3.threads();
+      if(this.config.discovery.enabled&&this.config.feishu.ownerId){try{await this.discover(threads)}catch(e){this.log('discovery.deferred',{kind:errorCode(e)})}}
+      for(const row of this.store.pending()) {
+        const event=JSON.parse(row.payload) as Incoming|CardClick;
+        if(event.appId!==this.config.feishu.appId||!this.config.feishu.allowedUsers.includes(event.senderId)){this.store.state(row.id,'ignored');continue;}
+        try {if(row.kind==='message') await this.handleMessage(row,threads); else await this.handleClick(row);}
+        catch(e){
+          this.log('input.deferred',{kind:errorCode(e)});
+          if(row.kind==='message'){
+            const m=JSON.parse(row.payload) as Incoming;
+            this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},card('输入尚未确认','这条输入暂未完成。桥会核对持久收据；请勿重复发送同一任务。可在 T3 查看当前状态。'));
+          }
+        }
+      }
+      for(const binding of this.store.bindings()) {
+        try {await this.sync(binding)}catch(e){this.log('sync.deferred',{kind:errorCode(e)})}
+      }
+      await this.flush();
+      this.store.setMeta('lastSuccessfulPoll',new Date().toISOString());
+    }catch(e){this.log('poll.deferred',{kind:errorCode(e)})}
+    finally{this.running=false}
+  }
+  private allowed(thread:ThreadInfo):boolean {
+    const d=this.config.discovery;
+    if(thread.archived)return false;
+    if(d.projectIds.length && !d.projectIds.includes(thread.projectId))return false;
+    if(d.providers.length && !d.providers.some(p=>thread.provider===p || thread.provider.startsWith(`${p}:`)))return false;
+    if(d.roots.length){
+      try{const cwd=realpathSync(thread.cwd);if(!d.roots.some(root=>{const r=relative(realpathSync(root),cwd);return r===''||(!r.startsWith(`..${sep}`)&&r!=='..'&&!isAbsolute(r))}))return false}catch{return false}
+    }
+    return true;
+  }
+  private async discover(threads:ThreadInfo[]):Promise<void> {
+    const since=this.store.meta('discoverySince')!;
+    for(const thread of threads){
+      if(!this.allowed(thread)||thread.parentId||thread.sideChat||thread.createdAt<since||this.store.binding(thread.id))continue;
+      if(Number(this.store.meta(`discoverRetry:${thread.id}`)??0)>Date.now())continue;
+      try{
+      const snap=await this.t3.snapshot(thread.id);
+      if(!snap.messages.some(m=>m.role==='user'))continue;
+      const group=this.store.group(thread.id);
+      // Platform group creation has a bounded idempotency window. Never blindly recreate an old unknown group.
+      if(group.state==='needs-review')continue;
+      if(group.state==='unknown' && Date.now()-Date.parse(group.created_at)>50*60000){this.store.groupState(thread.id,'needs-review');continue;}
+      let chatId=group.chat_id;
+      if(!chatId){
+        this.store.groupState(thread.id,'creating');
+        try{chatId=await this.feishu.createGroup(this.config.feishu.ownerId,thread.title||'T3 会话',group.nonce);this.store.groupState(thread.id,'created',chatId)}
+        catch(e){this.store.groupState(thread.id,'unknown');throw e}
+      }
+      this.store.bind(thread.id,{chatId},thread.title,thread.createdAt);
+      this.store.stage(`welcome:${thread.id}`,{chatId},card('T3 会话已连接','可在这里继续同一个远端会话。发送 `/help` 查看用法。'));
+      }catch(e){this.store.setMeta(`discoverRetry:${thread.id}`,String(Date.now()+30000));this.log('discovery.thread.deferred',{kind:errorCode(e)});}
+    }
+  }
+  private reply(row:Inbox,target:Target,text:string):void {this.store.stage(`reply:${row.id}`,target,card('T3 飞书',text));}
+  private async handleMessage(row:Inbox,threads:ThreadInfo[]):Promise<void> {
+    const m=JSON.parse(row.payload) as Incoming,target={chatId:m.chatId,rootId:m.rootId};
+    let binding=this.store.target(m.chatId,m.rootId);
+    // Replies outside a mapped side topic continue the main conversation.
+    if(!binding&&m.rootId)binding=this.store.target(m.chatId);
+    if(!m.isPrivate&&!m.mentioned){
+      if(!binding||!await this.feishu.isOwnerOnlyGroup(m.chatId,m.senderId)){this.store.state(row.id,'ignored');return;}
+    }
+    const text=m.text.trim(),[command,...args]=text.split(/\s+/);
+    if(command==='/paired'){this.reply(row,target,'已绑定为 T3-feishu 所有者。之后在 Mac 新建的 T3 主会话会自动创建群。发送 /help 查看用法。');this.store.state(row.id,'done');return;}
+    if(row.submission){
+      const saved=this.store.meta(`operation:${row.id}`),op=saved?JSON.parse(saved) as Mutation:undefined;
+      const side=op?.kind==='side'&&op.id===row.thread_id&&binding?.thread_id===op.threadId&&this.store.binding(op.id)?.root_id===op.target.rootId;
+      if(!row.thread_id||!binding||(!side&&binding.thread_id!==row.thread_id)){this.store.state(row.id,'ignored');return;}
+      if(side&&!this.allowed((await this.t3.snapshot(binding.thread_id)).thread)){this.store.state(row.id,'ignored');return;}
+      await this.dispatch(row,JSON.parse(row.submission) as Submission);return;
+    }
+    const pendingOperation=this.store.meta(`operation:${row.id}`);
+    if(pendingOperation){await this.operation(row,JSON.parse(pendingOperation));return;}
+    if(command==='/help'){this.reply(row,target,HELP);this.store.state(row.id,'done');return;}
+    if(command==='/sessions'){
+      const list=threads.filter(t=>this.allowed(t)&&!t.sideChat&&!t.parentId).slice(-25);
+      this.reply(row,target,list.map(t=>`${t.title}\n\`${t.id}\``).join('\n\n')||'没有可绑定的会话。');this.store.state(row.id,'done');return;
+    }
+    if(command==='/bind'){
+      if(m.senderId!==this.config.feishu.ownerId) {this.store.state(row.id,'ignored');return;}
+      const thread=threads.find(t=>t.id===args[0]&&this.allowed(t));
+      if(!thread||this.store.binding(thread.id)||this.store.target(m.chatId,m.rootId)){this.reply(row,target,'会话不存在、不在允许范围或已绑定。');this.store.state(row.id,'done');return;}
+      this.store.bind(thread.id,target,thread.title,new Date().toISOString());
+      this.reply(row,target,'已绑定。此后输入和回复会双向同步，旧历史不会批量重发。');this.store.state(row.id,'done');return;
+    }
+    if(command==='/new'){
+      if(m.senderId!==this.config.feishu.ownerId||binding){this.reply(row,target,'请在未绑定的群或独立话题中创建。');this.store.state(row.id,'done');return;}
+      const project=args[0]??this.config.defaults.projectId;
+      if(!project || (this.config.discovery.projectIds.length&&!this.config.discovery.projectIds.includes(project))){this.reply(row,target,'请使用 /new <允许的项目 ID> [标题]。');this.store.state(row.id,'done');return;}
+      const id=stableId('new',row.id);
+      await this.operation(row,{kind:'create',project,id,title:args.slice(1).join(' ')||'飞书任务',target,createdAt:new Date().toISOString()});return;
+    }
+    if(!binding){this.reply(row,target,'此处还未绑定 T3 会话。发送 /sessions 选择会话，再用 /bind <ID> 绑定。');this.store.state(row.id,'done');return;}
+    const snap=await this.t3.snapshot(binding.thread_id);
+    if(!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
+    if(command==='/status'){this.reply(row,target,`${snap.thread.title}\n${snap.activeRunId?'执行中':'空闲'} · 待处理请求 ${snap.requests.length}`);this.store.state(row.id,'done');return;}
+    if(command==='/stop'){
+      if(!snap.activeRunId){this.reply(row,target,'当前没有执行中的轮次。');this.store.state(row.id,'done');return;}
+      await this.operation(row,{kind:'stop',threadId:binding.thread_id,runId:snap.activeRunId});return;
+    }
+    if(command==='/answer'){
+      const req=snap.requests.find(r=>r.id===args[0]&&r.kind==='question');
+      if(!req){this.reply(row,target,'问题已结束，或请求 ID 不存在。');this.store.state(row.id,'done');return;}
+      const body=args.slice(1).join(' ');let answers:Record<string,string[]>;
+      try{answers=body.startsWith('{')?JSON.parse(body):{[req.questions[0]?.id??'answer']:[body]};
+        if(!body||!req.questions.every(q=>Array.isArray(answers[q.id])&&answers[q.id]!.every(v=>typeof v==='string')))throw new Error('Invalid answers');}
+      catch{this.reply(row,target,'请填写全部问题的回答。多个问题使用 JSON，例如 {"问题ID":["回答"]}。');this.store.state(row.id,'done');return;}
+      await this.performResponse(row,binding.thread_id,req,{answers});return;
+    }
+    if(command==='/btw'||command==='/side'){
+      if(!args.length||m.resources.length){this.reply(row,target,'用法 /btw <问题>，这一入口只接收文字。');this.store.state(row.id,'done');return;}
+      await this.sideChat(row,binding,args.join(' '));return;
+    }
+    const attachments:Attachment[]=[];
+    for(let i=0;i<m.resources.length;i++){
+      const resource=m.resources[i]!,key=stableId('upload',row.id,String(i));
+      const cached=this.store.attachment(key);
+      if(cached){attachments.push(JSON.parse(cached) as Attachment);continue;}
+      const bytes=await this.feishu.download(m.id,resource,this.config.maxAttachmentBytes);
+      const mime=detectMime(bytes,resource.name);
+      const attachment=await this.t3.upload(binding.thread_id,bytes,resource.name,mime);
+      this.store.cacheAttachment(key,attachment);attachments.push(attachment);
+    }
+    const submission:Submission={commandId:stableId('command',row.id),messageId:stableId('message',row.id),text:text||'请查看附件。',attachments};
+    this.store.prepare(row.id,binding.thread_id,submission);
+    await this.dispatch({...row,thread_id:binding.thread_id},submission);
+  }
+  private async dispatch(row:Inbox,submission:Submission):Promise<void>{
+    if(!row.thread_id)throw new Error('Missing submission target');
+    const snapshot=await this.t3.snapshot(row.thread_id);
+    if(!this.allowed(snapshot.thread)){this.store.state(row.id,'ignored');return;}
+    if(row.state==='unknown'){
+      if(snapshot.messages.some(m=>m.id===submission.messageId)){this.store.state(row.id,'done');return;}
+      // T3's durable command receipt makes retrying this exact ID safe.
+    }
+    this.store.state(row.id,'dispatching');
+    try{await this.t3.send(row.thread_id,submission);this.store.state(row.id,'done')}
+    catch(e){this.store.state(row.id,e instanceof UncertainWriteError?'unknown':'failed');throw e}
+  }
+  private async sideChat(row:Inbox,binding:Binding,question:string):Promise<void>{
+    const child=stableId('side',row.id),key=`side:${row.id}`;
+    // Publish the topic first, so both the branch and its reply have one durable destination.
+    this.store.stage(key,{chatId:binding.chat_id},card('T3 侧聊',question));
+    await this.flush();const root=this.store.deliveredId(key);if(!root)return;
+    await this.operation(row,{kind:'side',threadId:binding.thread_id,id:child,question,target:{chatId:binding.chat_id,rootId:root},createdAt:new Date().toISOString()});
+  }
+  private async operation(row:Inbox,op:Mutation):Promise<void>{
+    this.store.setMeta(`operation:${row.id}`,JSON.stringify(op));
+    const snapshot=op.kind==='create'?undefined:await this.t3.snapshot(op.threadId);
+    if(snapshot&&!this.allowed(snapshot.thread)){this.store.state(row.id,'ignored');return;}
+    if(op.kind==='create'&&this.config.discovery.projectIds.length&&!this.config.discovery.projectIds.includes(op.project)){this.store.state(row.id,'ignored');return;}
+    // Read failures leave the durable intent retryable; only the mutation can have an uncertain receipt.
+    const exists=op.kind==='stop'?false:(await this.t3.threads()).some(t=>t.id===op.id);
+    this.store.state(row.id,'dispatching');
+    try{
+      if(op.kind==='stop'){
+        if(snapshot?.activeRunId===op.runId)await this.t3.stop(op.threadId,op.runId,stableId('stop',row.id));
+      }else{
+        if(!exists){
+          if(op.kind==='create')await this.t3.create(op.project,op.id,op.title,this.config.defaults.provider,stableId('create',row.id));
+          else await this.t3.fork(op.threadId,op.id,stableId('fork',row.id));
+        }
+        if(!this.store.binding(op.id))this.store.bind(op.id,op.target,op.kind==='create'?op.title:`侧聊：${op.question.slice(0,30)}`,op.createdAt);
+        if(op.kind==='create')this.reply(row,op.target,'会话已创建，可以发送任务。');
+        else{
+          const submission={commandId:stableId('side-send',row.id),messageId:stableId('side-message',row.id),text:op.question,attachments:[]};
+          this.store.prepare(row.id,op.id,submission);this.store.state(row.id,'pending');
+          // Sending has its own journal and read reconciliation; do not classify a failed read as a failed write.
+          await this.dispatch({...row,thread_id:op.id},submission);return;
+        }
+      }
+      this.store.state(row.id,'done');
+    }catch(e){if(!this.store.db.prepare('SELECT submission FROM inbox WHERE id=?').get(row.id)?.submission)this.store.state(row.id,e instanceof UncertainWriteError?'unknown':'failed');throw e}
+  }
+  private async performResponse(row:Inbox,threadId:string,req:PendingRequest,response:{decision?:string;answers?:Record<string,string[]>}):Promise<void>{
+    this.store.state(row.id,'dispatching');
+    try{await this.t3.respond(threadId,req,response,stableId('respond',row.id));this.store.state(row.id,'done')}
+    catch(e){this.store.state(row.id,e instanceof UncertainWriteError?'unknown':'failed');throw e}
+  }
+  private async handleClick(row:Inbox):Promise<void>{
+    const click=JSON.parse(row.payload) as CardClick,a=this.store.getAction(click.token);
+    if(!a||a.chat_id!==click.chatId||Date.parse(a.expires_at)<Date.now()){this.store.state(row.id,'ignored');return;}
+    const expected=this.store.deliveredId(`request:${a.thread_id}:${a.request_id}`);
+    if(!expected||expected!==click.messageId){this.store.state(row.id,'ignored');return;}
+    const snap=await this.t3.snapshot(a.thread_id),req=snap.requests.find(r=>r.id===a.request_id);
+    const binding=this.store.binding(a.thread_id);
+    if(!binding||binding.chat_id!==click.chatId||!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
+    if(!req){this.store.state(row.id,'done');return;}
+    const action=JSON.parse(a.payload) as {decision?:string;question?:boolean};
+    if(action.decision){if(!req.decisions.includes(action.decision)){this.store.state(row.id,'ignored');return;}await this.performResponse(row,a.thread_id,req,{decision:action.decision});}
+    else if(action.question){
+      const answers:Record<string,string[]>={};
+      for(let i=0;i<req.questions.length;i++){
+        const q=req.questions[i]!,value=click.form?.[`q${i}`];
+        if(typeof value!=='string'||!value.trim()){this.store.state(row.id,'ignored');return;}
+        answers[q.id]=q.multiple?value.split(/[,，]/).map(s=>s.trim()).filter(Boolean):[value];
+      }
+      await this.performResponse(row,a.thread_id,req,{answers});
+    }
+  }
+  private async sync(binding:Binding):Promise<void>{
+    const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowed(snapshot.thread))return;
+    const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
+    if(!binding.root_id&&snapshot.thread.title&&snapshot.thread.title!==binding.title){
+      const group=this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
+      if(group?.chat_id===binding.chat_id){try{await this.feishu.renameGroup(binding.chat_id,snapshot.thread.title);this.store.title(binding.thread_id,snapshot.thread.title)}catch(e){this.log('rename.deferred',{kind:errorCode(e)})}}
+    }
+    for(const message of snapshot.messages){
+      if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
+      const parts=splitText(message.text);
+      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'Agy / T3 回复':'T3 正在回复',parts[i]!));
+      for(const attachment of message.attachments){
+        const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
+        if(Number(this.store.meta(`attachmentRetry:${key}`)??0)>Date.now())continue;
+        try{
+        let cached=this.store.attachment(key);
+        if(!cached){
+          const bytes=await this.t3.download(binding.thread_id,attachment,this.config.maxAttachmentBytes);
+          const kind=attachment.mimeType.startsWith('image/')?'image':'file';
+          const resourceKey=await this.feishu.upload(kind,bytes,attachment.name);
+          const record={type:kind,content:JSON.stringify(kind==='image'?{image_key:resourceKey}:{file_key:resourceKey})};
+          this.store.cacheAttachment(key,record);cached=JSON.stringify(record);
+        }
+        this.store.stage(`attachment:${key}`,target,JSON.parse(cached));
+        }catch(e){
+          this.store.setMeta(`attachmentRetry:${key}`,String(Date.now()+300000));
+          this.store.stage(`attachment-error:${key}`,target,card('附件暂未同步',`附件「${attachment.name.slice(0,200)}」超过同步大小限制，或暂时无法读取。请在 T3 打开原附件；其他消息会继续同步。`));
+          this.log('attachment.deferred',{kind:errorCode(e)});
+        }
+      }
+    }
+    const priorRun=this.store.meta(`activeRun:${binding.thread_id}`);
+    if(priorRun&&priorRun!==snapshot.activeRunId&&this.store.deliveredId(`progress:${binding.thread_id}:${priorRun}`))this.store.stage(`progress:${binding.thread_id}:${priorRun}`,target,card('执行进度','本轮已结束。'));
+    if(snapshot.activeRunId&&snapshot.progress.length)this.store.stage(`progress:${binding.thread_id}:${snapshot.activeRunId}`,target,card('执行进度',snapshot.progress.slice(-12).join('\n').slice(-6000)));
+    this.store.setMeta(`activeRun:${binding.thread_id}`,snapshot.activeRunId??'');
+    const pendingIds=snapshot.requests.map(r=>r.id);
+    const old=JSON.parse(this.store.meta(`requests:${binding.thread_id}`)??'[]') as string[];
+    for(const request of snapshot.requests){
+      const buttons=request.kind==='approval'?request.decisions.map(decision=>({label:decisionLabel(decision),token:this.store.action(binding.thread_id,binding.chat_id,request.id,{decision})})):
+        [{label:'提交回答',token:this.store.action(binding.thread_id,binding.chat_id,request.id,{question:true})}];
+      this.store.stage(`request:${binding.thread_id}:${request.id}`,target,card(request.kind==='approval'?'需要审批':'需要回答',`${request.title}\n\n请求 \`${request.id}\``,buttons,request.kind==='question'?request.questions:undefined));
+    }
+    for(const id of old.filter(id=>!pendingIds.includes(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
+    this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
+  }
+  async flush():Promise<void>{
+    for(const row of this.store.deliveries()){
+      if(row.hash===row.sent_hash){this.store.delivered(row.key,row.message_id!,row.hash);continue;}
+      const wirePayload=row.message_id?row.payload:(row.attempt_payload??row.payload),wireHash=row.message_id?row.hash:(row.attempt_hash??row.hash);
+      this.store.delivering(row.key,wirePayload,wireHash);
+      try{
+        let id=row.message_id;const payload=JSON.parse(wirePayload);
+        if(id)await this.feishu.update(id,payload);
+        else id=await this.feishu.send({chatId:row.chat_id,rootId:row.root_id||undefined},payload,row.nonce);
+        this.store.delivered(row.key,id,wireHash);
+      }catch(e){this.store.uncertain(row.key);this.log('delivery.deferred',{kind:errorCode(e)});}
+    }
+  }
+}
+type Mutation = {kind:'stop';threadId:string;runId:string} | {kind:'create';project:string;id:string;title:string;target:Target;createdAt:string} | {kind:'side';threadId:string;id:string;question:string;target:Target;createdAt:string};
+export function decisionLabel(value:string):string{
+  return ({accept:'允许一次',acceptForSession:'本会话允许',acceptAlways:'永久允许',decline:'拒绝',cancel:'取消'} as Record<string,string>)[value]??value;
+}
+export function detectMime(bytes:Uint8Array,name:string):string{
+  if(bytes[0]===0x89&&bytes[1]===0x50&&bytes[2]===0x4e&&bytes[3]===0x47)return'image/png';
+  if(bytes[0]===0xff&&bytes[1]===0xd8&&bytes[2]===0xff)return'image/jpeg';
+  if(Buffer.from(bytes.subarray(0,4)).toString()==='RIFF'&&Buffer.from(bytes.subarray(8,12)).toString()==='WEBP')return'image/webp';
+  if(Buffer.from(bytes.subarray(0,5)).toString()==='%PDF-')return'application/pdf';
+  if(/\.(txt|md|csv|json|yaml|yml|log|ts|js|py|go)$/i.test(name))return'text/plain';
+  return'application/octet-stream';
+}

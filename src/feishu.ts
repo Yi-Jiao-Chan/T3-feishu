@@ -1,0 +1,523 @@
+import { createHash } from 'node:crypto';
+import { addAbortSignal, Readable } from 'node:stream';
+import * as lark from '@larksuiteoapi/node-sdk';
+import {
+  type CardClick, type FeishuPort, type Incoming, type Json, type PlatformMessage,
+  type Resource, type Target, UncertainWriteError,
+} from './types.js';
+
+const IM = '/open-apis/im/v1';
+const BOT_INFO = '/open-apis/bot/v3/info';
+const API_TIMEOUT_MS = 15_000;
+const STARTUP_TIMEOUT_MS = 30_000;
+const MAX_EVENT_CONTENT = 1024 * 1024;
+const MAX_ERROR_BODY = 64 * 1024;
+
+// The SDK's error and trace arguments can contain credentials and message bodies.
+const discard = () => {};
+const quiet = {
+  logger: { error: discard, warn: discard, info: discard, debug: discard, trace: discard },
+  loggerLevel: lark.LoggerLevel.error,
+};
+
+interface FeishuConfig {
+  appId: string;
+  appSecret: string;
+  domain?: 'feishu' | 'lark';
+}
+
+type ApiRequest = Parameters<lark.Client['request']>[0];
+
+interface GatewayDependencies {
+  api?: { request(request: ApiRequest): Promise<unknown> };
+  createSocket?: (callbacks: {
+    onReady: () => void;
+    onError: () => void;
+  }) => Pick<lark.WSClient, 'start' | 'close'>;
+  timeoutMs?: number;
+  startupTimeoutMs?: number;
+}
+
+function object(value: unknown): Json | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Json : undefined;
+}
+
+function string(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function identifier(value: unknown): string {
+  const id = string(value);
+  return id.length <= 256 && /^[a-zA-Z0-9_-]+$/.test(id) ? id : '';
+}
+
+function pathSegment(value: string): string {
+  if (!identifier(value)) throw new Error('Feishu identifier is invalid');
+  return value;
+}
+
+function parseObject(value: unknown): Json | undefined {
+  if (typeof value !== 'string' || value.length > MAX_EVENT_CONTENT) return undefined;
+  try {
+    return object(JSON.parse(value));
+  } catch {
+    return undefined;
+  }
+}
+
+function eventParts(payload: unknown, appId: string) {
+  const raw = object(payload);
+  if (!raw) return undefined;
+  const header = object(raw.header);
+  const event = object(raw.event) ?? raw;
+  for (const suppliedApp of [raw.app_id, header?.app_id, event.app_id]) {
+    if (suppliedApp !== undefined && suppliedApp !== appId) return undefined;
+  }
+  return { event, eventId: identifier(header?.event_id ?? raw.event_id) };
+}
+
+function fileName(value: unknown, fallback: string): string {
+  const name = string(value).split(/[\\/]/u).at(-1)?.replace(/[\u0000-\u001f\u007f]/gu, '').trim();
+  return name && name !== '.' && name !== '..' ? name : fallback;
+}
+
+function postBody(content: Json): Json | undefined {
+  const hasBody = (body: Json) =>
+    ('title' in body || Array.isArray(body.content) || Array.isArray(body.content_v2));
+  if (hasBody(content)) return content;
+  for (const locale of ['zh_cn', 'en_us', 'ja_jp', ...Object.keys(content)]) {
+    if (!/^[a-z]{2,3}[_-][a-z]{2,4}$/i.test(locale)) continue;
+    const body = object(content[locale]);
+    if (body && (hasBody(body) || Array.isArray(body.files))) return body;
+  }
+  return Array.isArray(content.files) ? content : undefined;
+}
+
+export function decodeMessage(payload: unknown, appId: string, botId: string): Incoming | undefined {
+  const { event } = eventParts(payload, appId) ?? {};
+  const sender = object(event?.sender);
+  const senderId = identifier(object(sender?.sender_id)?.open_id);
+  const message = object(event?.message);
+  const id = identifier(message?.message_id);
+  const chatId = identifier(message?.chat_id);
+  if (!senderId || sender?.sender_type !== 'user' || !id || !chatId ||
+      (message?.chat_type !== 'p2p' && message?.chat_type !== 'group')) return undefined;
+  const content = parseObject(message.content);
+  if (!content) return undefined;
+
+  let mentioned = false;
+  const mentions = new Map<string, string>();
+  const namesById = new Map<string, string>();
+  for (const raw of Array.isArray(message.mentions) ? message.mentions : []) {
+    const mention = object(raw);
+    const key = string(mention?.key);
+    if (!/^@(?:_user_\d+|_all)$/.test(key)) continue;
+    const actorId = identifier(object(mention?.id)?.open_id);
+    if (actorId && actorId === botId) {
+      mentions.set(key, '');
+      mentioned = true;
+    } else {
+      const name = string(mention?.name);
+      const label = name ? `@${name}` : key;
+      mentions.set(key, label);
+      if (actorId) namesById.set(actorId, label);
+    }
+  }
+
+  const resources = new Map<string, Resource>();
+  const addResource = (kind: Resource['kind'], value: unknown, rawName?: unknown) => {
+    const key = identifier(value);
+    if (!key) return;
+    const name = fileName(rawName, '');
+    const index = `${kind}:${key}`;
+    const previous = resources.get(index);
+    if (!previous || (previous.name === kind && name)) {
+      resources.set(index, { kind, key, name: name || kind });
+    }
+  };
+
+  let text = '';
+  switch (message.message_type) {
+    case 'text':
+      // Match whole placeholders, so @_user_1 never strips part of @_user_10.
+      text = string(content.text).replace(/@(?:_user_\d+|_all)\b/g, key => mentions.get(key) ?? key);
+      break;
+    case 'image':
+      addResource('image', content.image_key, content.file_name);
+      break;
+    case 'file':
+      if (content.is_folder !== true) addResource('file', content.file_key, content.file_name);
+      break;
+    case 'post': {
+      const body = postBody(content);
+      if (!body) return undefined;
+      const lines = [string(body.title)].filter(Boolean);
+      const rows = Array.isArray(body.content) ? body.content : body.content_v2;
+      for (const row of Array.isArray(rows) ? rows : []) {
+        if (!Array.isArray(row)) continue;
+        let line = '';
+        for (const raw of row) {
+          const element = object(raw);
+          switch (element?.tag) {
+            case 'text':
+            case 'code_block':
+              line += string(element.text);
+              break;
+            case 'a':
+              line += string(element.text) || string(element.href);
+              break;
+            case 'at': {
+              const actor = string(element.user_id);
+              if (actor && actor === botId) {
+                mentioned = true;
+              } else if (actor || string(element.user_name)) {
+                const label = string(element.user_name) || actor;
+                line += mentions.get(actor) ?? namesById.get(actor) ?? (label.startsWith('@') ? label : `@${label}`);
+              }
+              break;
+            }
+            case 'img':
+              addResource('image', element.image_key, element.file_name);
+              break;
+            case 'file':
+            case 'media':
+              if (element.is_folder !== true) addResource('file', element.file_key, element.file_name);
+              break;
+          }
+        }
+        lines.push(line);
+      }
+      // The rich-text editor may store file attachments alongside the paragraphs.
+      for (const files of new Set([body.files, content.files])) {
+        for (const raw of Array.isArray(files) ? files : []) {
+          const file = object(raw);
+          if (file && file.is_folder !== true) addResource('file', file.file_key, file.file_name);
+        }
+      }
+      text = lines.join('\n');
+      break;
+    }
+    default:
+      return undefined;
+  }
+
+  text = text.trim();
+  if (!text && !resources.size && !mentioned) return undefined;
+  return {
+    id, appId, senderId, chatId, rootId: identifier(message.root_id) || undefined,
+    isPrivate: message.chat_type === 'p2p', mentioned, text, resources: [...resources.values()],
+  };
+}
+
+export function decodeCardClick(payload: unknown, appId: string): CardClick | undefined {
+  const { event, eventId } = eventParts(payload, appId) ?? {};
+  const context = object(event?.context);
+  const action = object(event?.action);
+  const senderId = identifier(object(event?.operator)?.open_id);
+  const chatId = identifier(context?.open_chat_id ?? event?.open_chat_id);
+  const messageId = identifier(context?.open_message_id ?? event?.open_message_id);
+  const token = identifier(object(action?.value)?.token);
+  if (!senderId || !chatId || !messageId || !token) return undefined;
+  const dedupe = eventId || createHash('sha256')
+    .update(JSON.stringify([appId, string(event?.token) || token, senderId, messageId])).digest('hex');
+  return { id: `card:${dedupe}`, appId, senderId, chatId, messageId, token, form: object(action?.form_value) };
+}
+
+function integer(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined;
+}
+
+class FeishuApiError extends Error {
+  constructor(operation: string, status?: number, code?: number) {
+    const details = [
+      status === undefined ? '' : `HTTP ${status}`,
+      code === undefined ? '' : `platform code ${code}`,
+    ].filter(Boolean).join(', ');
+    super(details ? `Feishu ${operation} failed (${details})` : `Feishu ${operation} failed`);
+  }
+}
+
+function createHttpClient(timeoutMs: number) {
+  const http = lark.defaultHttpInstance.create({
+    timeout: timeoutMs,
+    maxRedirects: 0,
+    maxContentLength: MAX_EVENT_CONTENT,
+  });
+  http.interceptors.response.use(response => {
+    // The SDK otherwise turns token endpoint business errors into strings with
+    // the server's unsanitized message and no structured platform code.
+    if (response.config.url?.endsWith('/auth/v3/tenant_access_token/internal')) {
+      const code = integer(object(response.data)?.code);
+      if (code) throw new FeishuApiError('authorize', response.status, code);
+    }
+    return response.config.responseType === 'stream' ? response : response.data;
+  });
+  // The interceptor supplies the response body expected by the SDK's HTTP interface.
+  return http as unknown as lark.HttpInstance;
+}
+
+export class FeishuGateway implements FeishuPort {
+  private readonly api: NonNullable<GatewayDependencies['api']>;
+  private readonly createSocket: NonNullable<GatewayDependencies['createSocket']>;
+  private readonly timeoutMs: number;
+  private readonly startupTimeoutMs: number;
+  private readonly appId: string;
+  private botIdentity?: Promise<string>;
+  private stopConnection?: () => void;
+
+  constructor(config: FeishuConfig, deps: GatewayDependencies = {}) {
+    this.appId = config.appId;
+    this.timeoutMs = deps.timeoutMs ?? API_TIMEOUT_MS;
+    this.startupTimeoutMs = deps.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
+    const settings = {
+      ...quiet, appId: config.appId, appSecret: config.appSecret,
+      domain: config.domain === 'lark' ? lark.Domain.Lark : lark.Domain.Feishu,
+      httpInstance: createHttpClient(this.timeoutMs),
+    };
+    this.api = deps.api ?? new lark.Client(settings);
+    this.createSocket = deps.createSocket ?? (callbacks => new lark.WSClient({
+      ...settings, ...callbacks, handshakeTimeoutMs: this.timeoutMs, wsConfig: { pingTimeout: 10 },
+    }));
+  }
+
+  async start(onMessage: (message: Incoming) => Promise<void>, onClick: (click: CardClick) => Promise<void>) {
+    if (this.stopConnection) throw new Error('Feishu long connection already started');
+    const lifetime = new AbortController();
+    let socket: ReturnType<typeof this.createSocket> | undefined;
+    const stop = () => {
+      lifetime.abort();
+      socket?.close({ force: true });
+    };
+    this.stopConnection = stop;
+
+    try {
+      const botId = await this.botId();
+      if (lifetime.signal.aborted) throw new Error('Feishu long connection closed');
+      const dispatcher = new lark.EventDispatcher(quiet).register({
+        'im.message.receive_v1': async (payload: unknown) => {
+          const message = decodeMessage(payload, this.appId, botId);
+          if (message && !lifetime.signal.aborted) await onMessage(message);
+        },
+        'card.action.trigger': async (payload: unknown) => {
+          const click = decodeCardClick(payload, this.appId);
+          // The bridge resolves this promise after persistence. The SDK then
+          // acknowledges the callback while the queued work runs separately.
+          if (click && !lifetime.signal.aborted) await onClick(click);
+        },
+      });
+      await new Promise<void>((resolve, reject) => {
+        let ready = false;
+        const clear = () => {
+          clearTimeout(timer);
+          lifetime.signal.removeEventListener('abort', fail);
+        };
+        const fail = () => {
+          clear();
+          reject(new Error('Feishu long connection failed'));
+        };
+        const timer = setTimeout(fail, this.startupTimeoutMs);
+        lifetime.signal.addEventListener('abort', fail, { once: true });
+        try {
+          socket = this.createSocket({
+            onReady: () => {
+              ready = true;
+              clear();
+              resolve();
+            },
+            onError: () => {
+              if (ready) {
+                if (!lifetime.signal.aborted) console.error('Feishu long connection could not reconnect');
+              } else {
+                fail();
+              }
+            },
+          });
+          void socket.start({ eventDispatcher: dispatcher }).catch(fail);
+        } catch {
+          fail();
+        }
+      });
+    } catch (error) {
+      if (this.stopConnection === stop) {
+        this.stopConnection = undefined;
+        stop();
+      }
+      throw error;
+    }
+  }
+
+  async close() {
+    const stop = this.stopConnection;
+    this.stopConnection = undefined;
+    stop?.();
+  }
+
+  botId(): Promise<string> {
+    this.botIdentity ??= this.json('read bot info', { method: 'GET', url: BOT_INFO }).then(result => {
+      const id = identifier(object(result.bot)?.open_id);
+      if (!id) throw new FeishuApiError('read bot info');
+      return id;
+    }).catch(error => {
+      this.botIdentity = undefined;
+      throw error;
+    });
+    return this.botIdentity;
+  }
+
+  async createGroup(ownerId: string, title: string, uuid: string): Promise<string> {
+    const operation = 'create group';
+    const result = await this.json(operation, {
+      method: 'POST', url: `${IM}/chats`,
+      params: { user_id_type: 'open_id', uuid, set_bot_manager: true },
+      data: {
+        name: title, owner_id: ownerId, user_id_list: [ownerId],
+        chat_mode: 'group', chat_type: 'private',
+      },
+    });
+    return this.outputId(operation, result, 'chat_id');
+  }
+
+  async renameGroup(chatId: string, title: string): Promise<void> {
+    await this.json('rename group', {
+      method: 'PUT', url: `${IM}/chats/${pathSegment(chatId)}`, data: { name: title },
+    });
+  }
+
+  async send(target: Target, message: PlatformMessage, uuid: string): Promise<string> {
+    const operation = target.rootId ? 'reply to message' : 'send message';
+    const data = { msg_type: message.type, content: message.content, uuid };
+    const result = await this.json(operation, target.rootId ? {
+      method: 'POST', url: `${IM}/messages/${pathSegment(target.rootId)}/reply`,
+      data: { ...data, reply_in_thread: true },
+    } : {
+      method: 'POST', url: `${IM}/messages`, params: { receive_id_type: 'chat_id' },
+      data: { ...data, receive_id: target.chatId },
+    });
+    return this.outputId(operation, result, 'message_id');
+  }
+
+  async update(messageId: string, message: PlatformMessage): Promise<void> {
+    if (message.type !== 'interactive') throw new Error('Feishu card update requires an interactive message');
+    await this.json('update card', {
+      method: 'PATCH', url: `${IM}/messages/${pathSegment(messageId)}`, data: { content: message.content },
+    });
+  }
+
+  async download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error('Feishu resource size limit is invalid');
+    const operation = 'download resource';
+    const signal = AbortSignal.timeout(this.timeoutMs);
+    const response = object(await this.request(operation, {
+      method: 'GET', url: `${IM}/messages/${pathSegment(messageId)}/resources/${pathSegment(resource.key)}`,
+      params: { type: resource.kind }, responseType: 'stream', signal,
+    }));
+    const stream = response?.data;
+    const status = integer(response?.status);
+    if (!(stream instanceof Readable)) throw new FeishuApiError(operation, status);
+    const headers = object(response?.headers);
+    const size = Number(headers?.['content-length']);
+    try {
+      if (status !== undefined && status !== 200) throw new FeishuApiError(operation, status);
+      if (size > maxBytes) throw new Error('Feishu resource exceeds the size limit');
+      let total = 0;
+      const chunks: Buffer[] = [];
+      addAbortSignal(signal, stream);
+      try {
+        for await (const chunk of stream) {
+          if (!(chunk instanceof Uint8Array)) throw new FeishuApiError(operation, status);
+          total += chunk.byteLength;
+          if (total > maxBytes) break;
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+      } catch {
+        throw new FeishuApiError(operation, status);
+      }
+      if (total > maxBytes) throw new Error('Feishu resource exceeds the size limit');
+      const bytes = Buffer.concat(chunks, total);
+      const mediaType = string(headers?.['content-type']).split(';')[0]?.trim().toLowerCase();
+      if (mediaType === 'application/json' && !headers?.['content-disposition'] && total <= MAX_ERROR_BODY) {
+        const code = integer(parseObject(bytes.toString('utf8'))?.code);
+        if (code) throw new FeishuApiError(operation, status, code);
+      }
+      return bytes;
+    } finally {
+      stream.destroy();
+    }
+  }
+
+  async upload(kind: 'image' | 'file', bytes: Uint8Array, name: string): Promise<string> {
+    const operation = `upload ${kind}`;
+    const partName = fileName(name, kind);
+    const form = new FormData();
+    if (kind === 'image') {
+      form.append('image_type', 'message');
+    } else {
+      form.append('file_type', 'stream');
+      form.append('file_name', partName);
+    }
+    form.append(kind, new Blob([Uint8Array.from(bytes)]), partName);
+    const result = await this.json(operation, {
+      method: 'POST', url: `${IM}/${kind}s`,
+      // Client.request spreads its data into a plain object. The transform
+      // passes the actual FormData to Axios so it can generate the boundary.
+      transformRequest: [() => form],
+    });
+    return this.outputId(operation, result, `${kind}_key`);
+  }
+
+  async isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean> {
+    if (!identifier(senderId)) return false;
+    const path = `${IM}/chats/${pathSegment(chatId)}`;
+    const group = (await this.json('read group', {
+      method: 'GET', url: path, params: { user_id_type: 'open_id' },
+    })).data;
+    const chat = object(group);
+    if (chat?.owner_id !== senderId || (chat.owner_id_type !== undefined && chat.owner_id_type !== 'open_id') ||
+        (chat.user_count !== '1' && chat.user_count !== 1) ||
+        (chat.bot_count !== '1' && chat.bot_count !== 1)) return false;
+    const [bot, users] = await Promise.all([
+      this.json('read bot membership', { method: 'GET', url: `${path}/members/is_in_chat` }),
+      this.json('read group members', {
+        method: 'GET', url: `${path}/members`, params: { member_id_type: 'open_id', page_size: 100 },
+      }),
+    ]);
+    const members = object(users.data);
+    const items = members?.items;
+    const member = Array.isArray(items) && items.length === 1 ? object(items[0]) : undefined;
+    return object(bot.data)?.is_in_chat === true && members?.has_more === false &&
+      members.trigger_security_conf_limit !== true && member?.member_id === senderId &&
+      (member.member_id_type === undefined || member.member_id_type === 'open_id');
+  }
+
+  private async request(operation: string, request: ApiRequest): Promise<unknown> {
+    const signal = request.signal ?? AbortSignal.timeout(this.timeoutMs);
+    try {
+      return await this.api.request({ timeout: this.timeoutMs, ...request, signal });
+    } catch (error) {
+      if (error instanceof FeishuApiError) throw error;
+      const response = object(object(error)?.response);
+      const status = integer(response?.status);
+      const data = response?.data;
+      if (data instanceof Readable) data.destroy();
+      const code = integer(object(data)?.code);
+      if (request.method !== 'GET' && !code && (status === undefined || status === 408 || status >= 500)) {
+        throw new UncertainWriteError(`Feishu ${operation}`);
+      }
+      throw new FeishuApiError(operation, status, code);
+    }
+  }
+
+  private async json(operation: string, request: ApiRequest): Promise<Json> {
+    const result = object(await this.request(operation, request));
+    const code = integer(result?.code);
+    if (result && code === 0) return result;
+    if (code === undefined && request.method !== 'GET') throw new UncertainWriteError(`Feishu ${operation}`);
+    throw new FeishuApiError(operation, undefined, code);
+  }
+
+  private outputId(operation: string, result: Json, key: string): string {
+    const id = identifier(object(result.data)?.[key]);
+    if (!id) throw new UncertainWriteError(`Feishu ${operation}`);
+    return id;
+  }
+}
