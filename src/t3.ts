@@ -10,6 +10,7 @@ import {
   type CotItem,
   type Json,
   type PendingRequest,
+  type QueueAction,
   type Reasoning,
   type Submission,
   type T3Port,
@@ -654,6 +655,22 @@ export class T3Client implements T3Port {
     const turnItems = rows(projection.turnItems);
     const localItems = localTurnItems(rows(projection.visibleTurnItems), threadId);
     const localRequestItems = [...localItems, ...turnItems].filter(item => item.threadId === undefined || item.threadId === threadId);
+    const active = runs[0];
+    const providerThread = rows(projection.providerThreads).find(value => value.id === active?.providerThreadId);
+    const session = rows(projection.providerSessions).find(value => value.id === providerThread?.providerSessionId);
+    const turns = record(record(session?.capabilities).turns);
+    const hasProviderTurn = active?.status === 'running' && !!active.activeAttemptId &&
+      rows(projection.providerTurns).some(turn => turn.runAttemptId === active.activeAttemptId && turn.status === 'running');
+    const isStopping = localRequestItems.some(item =>
+      item.runId === activeRunId && item.type === 'run_interrupt_request' && item.status !== 'cancelled');
+    const supportsSteer = turns.supportsActiveSteering === true ||
+      (turns.supportsInterrupt === true && turns.supportsSteeringByInterruptRestart === true);
+    const steerTargetRunId = hasProviderTurn && !isStopping && supportsSteer ? activeRunId : undefined;
+    const queueRuns = projectedRuns.map(run=>({
+      id:string(run.id),userMessageId:string(run.userMessageId),status:string(run.status),
+      position:number(run.queuePosition),held:run.queueHeld===true,
+      steerPending:!!run.steerWhenReadyRunId,freshContext:run.freshContext===true,
+    })).filter(run=>run.id&&run.userMessageId);
     const cotItems = new Map<string, Json>();
     for (const item of [...history.items, ...localRequestItems]) {
       const id = string(item.id);
@@ -717,7 +734,7 @@ export class T3Client implements T3Port {
       return [{id: string(request.id), title: approvalTitle(item, requestTools), decision}];
     });
     return {
-      thread, sequence, activeRunId, heldQueueCount, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
+      thread, sequence, activeRunId, heldQueueCount, queueRuns, steerTargetRunId, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
     };
@@ -797,6 +814,13 @@ export class T3Client implements T3Port {
 
   async stop(threadId: string, runId: string, commandId: string): Promise<void> {
     await this.#dispatch({ type: 'run.interrupt', threadId, runId, commandId, holdQueue: true });
+  }
+
+  async queueAction(threadId: string, runId: string, action: QueueAction, commandId: string): Promise<void> {
+    const command = action.kind === 'steer'
+      ? {type:'queued-message.promote-to-steer',queuedRunId:runId,targetRunId:action.targetRunId}
+      : {type:action.kind==='start'?'queued-run.start':'queued-run.cancel',runId};
+    await this.#dispatch({...command,threadId,commandId});
   }
 
   async respond(threadId: string, request: PendingRequest, response: {

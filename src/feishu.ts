@@ -445,6 +445,22 @@ export class FeishuGateway implements FeishuPort {
     });
   }
 
+  async addReaction(messageId: string, emoji: string): Promise<string> {
+    const operation = 'add message reaction';
+    const result = await this.json(operation,{
+      method:'POST',url:`${IM}/messages/${pathSegment(messageId)}/reactions`,
+      data:{reaction_type:{emoji_type:emoji}},signal:AbortSignal.timeout(2000),
+    });
+    return this.outputId(operation,result,'reaction_id');
+  }
+
+  async deleteReaction(messageId: string, reactionId: string): Promise<void> {
+    await this.json('delete message reaction',{
+      method:'DELETE',url:`${IM}/messages/${pathSegment(messageId)}/reactions/${pathSegment(reactionId)}`,
+      signal:AbortSignal.timeout(2000),
+    });
+  }
+
   async createCot(target: Target, origin?: string): Promise<CotMessage> {
     const operation = 'create native CoT';
     const receiveId = pathSegment(target.chatId);

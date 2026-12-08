@@ -1,6 +1,6 @@
 import type { AnsweredRequest, Json, PlatformMessage, PendingRequest } from './types.js';
 
-type CardOptions = { details?: string; source?: string; complete?: boolean };
+type CardOptions = { details?: string; source?: string; complete?: boolean; statusOnly?: boolean };
 type CardButton = { label: string; token: string };
 
 // Card markdown supports native tags such as <at>; user-provided text must stay text.
@@ -40,7 +40,9 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   const interaction = title === '需要审批' || title === '需要回答' || title === '已回答' || title === '审批已处理';
   const elements: Json[] = [];
   const body = text || '（无文字内容）';
-  if (thinking) {
+  if (options.statusOnly) {
+    elements.push(markdown([title,text].filter(Boolean).join(' · '),'notation'));
+  } else if (thinking) {
     elements.push(panel(options.complete ? '思考过程' : '思考中', body));
   } else if (progress) {
     const complete=options.complete ?? text.includes('本轮已结束');

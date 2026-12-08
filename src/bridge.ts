@@ -5,23 +5,26 @@ import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
 import { answeredCard, card, errorCode, splitText } from './cards.js';
 import { CotDelivery } from './cot-delivery.js';
-import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Submission, type Attachment, type Target } from './types.js';
+import { QueueFeedback, queueActions, queueCardKey } from './queue.js';
+import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type Submission, type Attachment, type Target } from './types.js';
 
 const HELP = 'Mac 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
-  return count ? `\n还有 ${count} 条任务暂停在队列中，可在 Mac T3 恢复。` : '';
+  return count ? `\n还有 ${count} 条任务暂停在队列中。` : '';
 }
 
 export class Bridge {
   private readonly cot: CotDelivery;
+  private readonly queue: QueueFeedback;
   private running = false;
   private timer?: ReturnType<typeof setInterval>;
   private unsubscribe?: () => void;
   private stopped = false;
   constructor(readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,private log:Log=()=>{}) {
     this.cot=new CotDelivery(store,feishu,event=>this.log(event));
+    this.queue=new QueueFeedback(store,feishu,log);
     const app=this.store.meta('appId');if(app&&app!==config.feishu.appId)throw new Error('State belongs to another Feishu application');
     this.store.setMeta('appId',config.feishu.appId);
     const owner=this.store.meta('ownerId');
@@ -286,13 +289,31 @@ export class Bridge {
   private async handleClick(row:Inbox):Promise<void>{
     const click=JSON.parse(row.payload) as CardClick,a=this.store.getAction(click.token);
     if(!a||a.chat_id!==click.chatId||Date.parse(a.expires_at)<Date.now()){this.store.state(row.id,'ignored');return;}
-    const expected=this.store.deliveredId(`request:${a.thread_id}:${a.request_id}`);
+    const action=JSON.parse(a.payload) as {decision?:string;question?:boolean;queue?:QueueAction};
+    const key=action.queue?queueCardKey(a.thread_id,a.request_id):`request:${a.thread_id}:${a.request_id}`;
+    const expected=this.store.deliveredId(key);
     if(!expected||expected!==click.messageId){this.store.state(row.id,'ignored');return;}
     const snap=await this.t3.snapshot(a.thread_id),req=snap.requests.find(r=>r.id===a.request_id);
     const binding=this.store.binding(a.thread_id);
     if(!binding||binding.chat_id!==click.chatId||!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
+    if(action.queue){
+      const run=snap.queueRuns?.find(value=>value.id===a.request_id);
+      const origin=run&&this.queue.origin(binding,run);
+      if(!run||!origin||(click.senderId!==origin.senderId&&click.senderId!==this.config.feishu.ownerId)){
+        this.store.state(row.id,'ignored');return;
+      }
+      const wanted=action.queue;
+      const available=queueActions(snap,run,origin).some(({action})=>
+        action.kind===wanted.kind&&(action.kind!=='steer'||wanted.kind==='steer'&&action.targetRunId===wanted.targetRunId));
+      if(!available){this.store.state(row.id,'done');return;}
+      this.store.state(row.id,'dispatching');
+      try{
+        await this.t3.queueAction(a.thread_id,run.id,wanted,stableId('queue-action',row.id));
+        this.store.state(row.id,'done');
+      }catch(error){this.store.state(row.id,error instanceof UncertainWriteError?'unknown':'failed');throw error;}
+      return;
+    }
     if(!req){this.store.state(row.id,'done');return;}
-    const action=JSON.parse(a.payload) as {decision?:string;question?:boolean};
     if(action.decision){if(!req.decisions.includes(action.decision)){this.store.state(row.id,'ignored');return;}await this.performResponse(row,a.thread_id,req,{decision:action.decision});}
     else if(action.question){
       const answers:Record<string,string[]>={};
@@ -316,6 +337,7 @@ export class Bridge {
   private async sync(binding:Binding):Promise<void>{
     const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowed(snapshot.thread))return;
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
+    this.queue.sync(binding,snapshot);
     const cotKeys=new Map<string,string>();
     const commentary=new Set<string>();
     const existingMirror=this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?');
@@ -397,6 +419,7 @@ export class Bridge {
   }
   async flush():Promise<void>{
     await this.flushCards();
+    await this.queue.flushReactions();
     await this.cot.flush();
     await this.flushCards();
   }

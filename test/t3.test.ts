@@ -403,6 +403,23 @@ test('counts only T3 queued runs explicitly held after stopping', async t=>{
   assert.equal((await client.snapshot('thread')).heldQueueCount,1);
 });
 
+test('uses T3 native queued-message promotion without sending the input anew', async t=>{
+  const {client,requests}=await mock(t,3000,'0.1.15',{
+    runs:[{id:'r',status:'running',activeAttemptId:'attempt',providerThreadId:'provider-thread'},
+      {id:'queued',status:'queued',queuePosition:1,userMessageId:'original'}],
+    providerThreads:[{id:'provider-thread',providerSessionId:'session'}],
+    providerSessions:[{id:'session',capabilities:{turns:{supportsActiveSteering:true}}}],
+    providerTurns:[{runAttemptId:'attempt',status:'running'}],
+  });
+  const snapshot=await client.snapshot('thread');
+  assert.equal(snapshot.steerTargetRunId,'r');
+  assert.equal(snapshot.queueRuns?.[0]?.userMessageId,'original');
+  await client.queueAction('thread','queued',{kind:'steer',targetRunId:'r'},'steer-once');
+  const dispatch=requests.find(request=>request.tag==='orchestration.dispatchCommand');
+  assert.deepEqual(dispatch?.payload,{type:'queued-message.promote-to-steer',queuedRunId:'queued',
+    targetRunId:'r',threadId:'thread',commandId:'steer-once'});
+});
+
 test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {
   const { client, requests, uploads } = await mock(t);
   const snapshot = await client.snapshot('thread');

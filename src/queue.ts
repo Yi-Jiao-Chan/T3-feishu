@@ -1,0 +1,93 @@
+import { card, errorCode } from './cards.js';
+import type { Binding, Store } from './store.js';
+import type { FeishuPort, Incoming, QueueAction, QueueRun, ThreadSnapshot } from './types.js';
+
+export const queueCardKey = (threadId: string, runId: string) => `queue:${threadId}:${runId}`;
+
+export function queueActions(snapshot: ThreadSnapshot, run: QueueRun, origin: Incoming):
+    {label: string; action: QueueAction}[] {
+  if (run.status !== 'queued' || run.steerPending) return [];
+  const result: {label: string; action: QueueAction}[] = [{label:'移除',action:{kind:'cancel'}}];
+  if (run.held && !snapshot.activeRunId) {
+    result.unshift({label:'继续执行',action:{kind:'start'}});
+  } else if (!run.held && !run.freshContext && snapshot.steerTargetRunId && !origin.text.trimStart().startsWith('/')) {
+    result.unshift({label:'追加引导',action:{kind:'steer',targetRunId:snapshot.steerTargetRunId}});
+  }
+  return result;
+}
+
+export class QueueFeedback {
+  private readonly reactions = new Map<string,{messageId: string; emoji: string}>();
+
+  constructor(private store: Store, private feishu: FeishuPort, private log: (event: string, detail: Record<string,unknown>) => void) {}
+
+  origin(binding: Binding, run: QueueRun): Incoming | undefined {
+    const row = this.store.db.prepare(`SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id
+      WHERE o.message_id=? AND i.thread_id=? AND i.state='done'`).get(run.userMessageId,binding.thread_id);
+    if(!row)return;
+    const incoming = JSON.parse(String(row.payload)) as Incoming;
+    if (incoming.chatId === binding.chat_id && incoming.senderType !== 'bot' && /^om_[\w-]+$/.test(incoming.id)) return incoming;
+  }
+
+  sync(binding: Binding, snapshot: ThreadSnapshot): void {
+    for(const run of snapshot.queueRuns??[]){
+      const key=queueCardKey(binding.thread_id,run.id);
+      if(run.status!=='queued'&&!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
+      const origin=this.origin(binding,run);
+      if(!origin)continue;
+      const target={chatId:binding.chat_id,rootId:binding.root_id||origin.rootId};
+      const message=snapshot.messages.find(value=>value.id===run.userMessageId);
+      let title:string,detail:string,emoji:string;
+      if(run.status==='queued'){
+        title=run.steerPending?'正在追加引导':run.held?'队列已暂停':'已排队';
+        detail=run.steerPending?'消息已提交给 T3。':run.position>0?`队列第 ${run.position} 条`:'';
+        emoji='OneSecond';
+      }else if(run.status==='cancelled'&&message?.runId&&message.runId!==run.id){
+        title='已追加引导';detail='消息已加入执行轮次';
+        emoji=this.executionReaction(snapshot,binding.thread_id,message.runId);
+      }else{
+        title=({completed:'已完成',failed:'执行失败',interrupted:'任务中断',cancelled:'已移除',rolled_back:'已移除'} as Record<string,string>)[run.status]??'已进入会话';
+        detail='';
+        emoji=this.executionReaction(snapshot,binding.thread_id,run.id);
+      }
+      const buttons=queueActions(snapshot,run,origin).map(({label,action})=>({
+        label,token:this.store.action(binding.thread_id,binding.chat_id,run.id,{queue:action}),
+      }));
+      this.store.stage(key,target,card(title,detail,buttons,undefined,{statusOnly:true}));
+      const reactionKey=`queueReaction:${origin.id}`, current=this.reaction(reactionKey);
+      if(!current?.changing&&(current?.emoji??'')!==emoji)this.reactions.set(reactionKey,{messageId:origin.id,emoji});
+      else this.reactions.delete(reactionKey);
+    }
+  }
+
+  private executionReaction(snapshot: ThreadSnapshot, threadId: string, runId: string): string {
+    const status=snapshot.queueRuns?.find(run=>run.id===runId)?.status;
+    if(status==='failed')return 'CrossMark';
+    if(status==='interrupted'||status==='cancelled'||status==='rolled_back')return '';
+    const replyDelivered=status==='completed'&&snapshot.messages.some(message=>message.role==='assistant'&&
+      message.complete&&message.runId===runId&&this.store.deliveredId(`message:${threadId}:${message.id}:0`));
+    return replyDelivered?'CheckMark':'OnIt';
+  }
+
+  private reaction(key: string): {emoji?: string; id?: string; changing?: true} | undefined {
+    const value=this.store.meta(key);
+    return value?JSON.parse(value):undefined;
+  }
+
+  async flushReactions(): Promise<void> {
+    const deadline=Date.now()+2000;
+    for(const [key,{messageId,emoji}] of this.reactions){
+      if(Date.now()>=deadline)break;
+      this.reactions.delete(key);
+      const previous=this.reaction(key);
+      if(previous?.changing||(previous?.emoji??'')===emoji)continue;
+      // A crash or ambiguous Feishu write must not resend the same reaction.
+      this.store.setMeta(key,JSON.stringify({...previous,changing:true}));
+      try{
+        if(previous?.id)await this.feishu.deleteReaction(messageId,previous.id);
+        const id=emoji?await this.feishu.addReaction(messageId,emoji):undefined;
+        this.store.setMeta(key,JSON.stringify({emoji,id}));
+      }catch(error){this.log('reaction.deferred',{kind:errorCode(error)});}
+    }
+  }
+}

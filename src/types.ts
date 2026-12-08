@@ -33,6 +33,8 @@ export interface FeishuPort {
   renameGroup(chatId: string, title: string): Promise<void>;
   send(target: Target, message: PlatformMessage, uuid: string): Promise<string>;
   update(messageId: string, message: PlatformMessage): Promise<void>;
+  addReaction(messageId: string, emoji: string): Promise<string>;
+  deleteReaction(messageId: string, reactionId: string): Promise<void>;
   download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array>;
   upload(kind: 'image' | 'file', bytes: Uint8Array, name: string): Promise<string>;
   isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean>;
@@ -68,10 +70,17 @@ export interface AnsweredRequest {
 export interface ResolvedApproval {
   id: string; title: string; decision: string;
 }
+export interface QueueRun {
+  id: string; userMessageId: string; status: string; position: number;
+  held: boolean; steerPending: boolean; freshContext: boolean;
+}
+export type QueueAction = {kind: 'steer'; targetRunId: string} | {kind: 'start' | 'cancel'};
 export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
   activeRunId?: string; sequence: number; progress: string[];
   heldQueueCount?: number;
+  queueRuns?: QueueRun[];
+  steerTargetRunId?: string;
   reasoning?: Reasoning[];
   cotRuns?: CotDocument[];
   answeredRequests?: AnsweredRequest[];
@@ -90,6 +99,7 @@ export interface T3Port {
   upload(threadId: string, bytes: Uint8Array, name: string, mimeType: string): Promise<Attachment>;
   download(threadId: string, attachment: Attachment, maxBytes: number): Promise<Uint8Array>;
   stop(threadId: string, runId: string, commandId: string): Promise<void>;
+  queueAction(threadId: string, runId: string, action: QueueAction, commandId: string): Promise<void>;
   respond(threadId: string, request: PendingRequest, response: {decision?: string; answers?: Record<string, string[]>}, commandId: string): Promise<void>;
   fork(threadId: string, newThreadId: string, commandId: string): Promise<void>;
   create(projectId: string, threadId: string, title: string, provider: string, commandId: string): Promise<void>;

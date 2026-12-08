@@ -17,6 +17,7 @@ import {
   type Incoming,
   type PendingRequest,
   type PlatformMessage,
+  type QueueAction,
   type Submission,
   type T3Port,
   type Target,
@@ -112,6 +113,9 @@ class T3Stub implements T3Port {
     return Uint8Array.of(1, 2);
   }
   async stop(_threadId: string, _runId: string, _commandId: string) { throw new Error('Unexpected T3 stop'); }
+  async queueAction(_threadId: string, _runId: string, _action: QueueAction, _commandId: string) {
+    throw new Error('Unexpected T3 queue action');
+  }
   async respond(threadId: string, request: PendingRequest, response: { decision?: string; answers?: Record<string,string[]> }) {
     this.responses.push({ threadId, requestId: request.id, ...structuredClone(response) });
     const snapshot = this.active.get(threadId);
@@ -139,6 +143,7 @@ class FeishuStub implements FeishuPort {
   readonly updates: { id: string; message: PlatformMessage }[] = [];
   readonly createdGroups: string[] = [];
   readonly cotEvents: CotEvent[] = [];
+  readonly reactions: {messageId:string;emoji?:string;removed?:string}[] = [];
   failGroupName?: string;
   loseNextSendAck = false;
   onMessage?: (value: Incoming) => Promise<void>;
@@ -155,6 +160,13 @@ class FeishuStub implements FeishuPort {
   async createCot() { return {messageId:'om_native',cotId:'cot_native'}; }
   async appendCot(_message: unknown, events: CotEvent[]) { this.cotEvents.push(...events); }
   async completeCot() {}
+  async addReaction(messageId:string,emoji:string) {
+    this.reactions.push({messageId,emoji});
+    return 'reaction_'+this.reactions.length;
+  }
+  async deleteReaction(messageId:string,reactionId:string) {
+    this.reactions.push({messageId,removed:reactionId});
+  }
   async send(target: Target, value: PlatformMessage, uuid: string) {
     this.attempts.push({ target, message: value, uuid });
     const existing = this.sent.get(uuid);
@@ -245,6 +257,89 @@ test('acknowledges stop submission while the original run remains active',async 
   await f.bridge.tick();
   const reply=[...f.feishu.sent.values()][0];
   assert.match(reply?.message.content??'',/停止请求已提交/);
+});
+
+test('renders and updates one Feishu queue card and sends native steer for its authorized input',async t=>{
+  const f=fixture(t);
+  const send={...incoming('om_queued_origin','Add this'),isPrivate:false,mentioned:true};
+  await f.bridge.accept(send);
+  await f.bridge.tick();
+  const {messageId}=f.t3.submissions[0]!.submission;
+  const snap=f.t3.active.get('main')!;
+  snap.activeRunId='active-first';
+  snap.steerTargetRunId='active-first';
+  snap.queueRuns=[{id:'queued',userMessageId:messageId,status:'queued',position:1,held:false,steerPending:false,freshContext:false}];
+  await f.bridge.tick();
+  const key='queue:main:queued';
+  const button=(kind:string)=>{
+    const row=f.store.db.prepare('SELECT token FROM actions WHERE request_id=? AND json_extract(payload,\'$.queue.kind\')=? ORDER BY rowid DESC LIMIT 1').get('queued',kind);
+    assert(row);
+    return String(row.token);
+  };
+  const click=(id:string,token:string,messageId:string,senderId=owner)=>({id,token,messageId,senderId,appId,chatId:chat});
+  const cardId=f.store.deliveredId(key)!;
+  assert.equal(typeof cardId,'string');
+  assert.deepEqual(f.feishu.reactions,[{messageId:'om_queued_origin',emoji:'OneSecond'}]);
+  const stale=button('steer');
+
+  snap.activeRunId='active-second';
+  snap.steerTargetRunId='active-second';
+  await f.bridge.tick();
+  const current=button('steer');
+  await f.bridge.acceptClick(click('wrong-card',current,'wrong-message'));
+  await f.bridge.acceptClick(click('stale-card',stale,cardId));
+  await f.bridge.tick();
+  assert.equal(f.store.deliveredId(key),cardId);
+
+  const operations:QueueAction[]=[];
+  f.t3.queueAction=async (threadId,runId,action)=>{
+    assert.equal(threadId,'main');
+    assert.equal(runId,'queued');
+    operations.push(action);
+    snap.queueRuns![0]!.status='cancelled';
+    snap.messages.find(item=>item.id===messageId)!.runId='active-second';
+  };
+  const input=click('valid-steer',current,cardId);
+  await f.bridge.acceptClick(input);
+  await f.bridge.tick();
+  await f.restart();
+  await f.bridge.acceptClick(input);
+  await f.bridge.tick();
+  assert.deepEqual(operations,[{kind:'steer',targetRunId:'active-second'}]);
+  assert.equal(f.t3.submissions.length,1);
+  const delivered=[...f.feishu.sent.values()].find(sent=>sent.id===cardId);
+  assert.match(delivered?.message.content??'',/已追加引导/);
+  assert(!delivered?.message.content.includes('callback'));
+  assert.deepEqual(f.feishu.reactions,[
+    {messageId:'om_queued_origin',emoji:'OneSecond'},{messageId:'om_queued_origin',removed:'reaction_1'},
+    {messageId:'om_queued_origin',emoji:'OnIt'},
+  ]);
+});
+
+test('a held Feishu queue item has continue and removal controls, but cannot steer',async t=>{
+  const f=fixture(t);
+  await f.bridge.accept(incoming('om_held_input','Wait for stop'));
+  await f.bridge.tick();
+  const snap=f.t3.active.get('main')!;
+  snap.queueRuns=[{id:'held',userMessageId:f.t3.submissions[0]!.submission.messageId,
+    status:'queued',position:1,held:true,steerPending:false,freshContext:false}];
+  await f.bridge.tick();
+  const cardId=f.store.deliveredId('queue:main:held')!;
+  const sent=[...f.feishu.sent.values()].find(item=>item.id===cardId);
+  assert.match(sent?.message.content??'',/队列已暂停.*继续执行.*移除/);
+  assert(!sent?.message.content.includes('追加引导'));
+  const start=f.store.db.prepare("SELECT token FROM actions WHERE request_id='held' AND json_extract(payload,'$.queue.kind')='start'").get();
+  const operations:QueueAction[]=[];
+  f.t3.queueAction=async (_threadId,_runId,action)=>{
+    operations.push(action);
+    snap.queueRuns![0]!.status='running';
+    snap.activeRunId='held';
+  };
+  await f.bridge.acceptClick({id:'start-held',token:String(start?.token),messageId:cardId,senderId:owner,appId,chatId:chat});
+  await f.bridge.tick();
+  assert.deepEqual(operations,[{kind:'start'}]);
+  assert.equal(f.store.deliveredId('queue:main:held'),cardId);
+  assert.match(sent?.message.content??'',/已进入会话/);
 });
 
 test('explicit commentary streams in CoT once while final answers remain chat messages', async t => {
