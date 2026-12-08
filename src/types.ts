@@ -16,6 +16,7 @@ export interface CotEvent { event_type: string; content: string; timestamp: numb
 export class CotRejectedError extends Error {}
 export interface CotItem {
   id: string; kind: 'reasoning' | 'tool'; text?: string; title?: string;
+  messageId?: string; detailOmitted?: true;
   input?: string; output?: string; exitCode?: number;
   status?: 'inProgress' | 'completed' | 'failed' | 'declined' | 'unknown';
   complete?: boolean; timestamp: number;
@@ -53,7 +54,7 @@ export interface ChatMessage {
   runId?: string; complete: boolean; attachments: Attachment[];
   providerLabel?: string;
 }
-export interface Reasoning { id: string; runId?: string; text: string; createdAt: string; complete: boolean }
+export interface Reasoning { id: string; runId?: string; text: string; createdAt: string; complete: boolean; detailOmitted?: true }
 export interface Question {
   id: string; text: string; options: string[]; multiple: boolean;
 }

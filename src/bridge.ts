@@ -302,9 +302,17 @@ export class Bridge {
     const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowed(snapshot.thread))return;
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
     const cotKeys=new Map<string,string>();
+    const commentary=new Set<string>();
+    const existingMirror=this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?');
     for(const run of snapshot.cotRuns??[]){
       if(run.createdAt<binding.cutoff)continue;
-      const key=this.cot.stage(run,target);if(key)cotKeys.set(run.runId,key);
+      const items=run.items.filter(item=>!item.messageId||!existingMirror.get(`message:${binding.thread_id}:${item.messageId}:0`));
+      const staged=this.cot.stage({...run,items},target);
+      if(staged){
+        cotKeys.set(run.runId,staged.key);
+        const stagedIds=new Set(staged.messageIds);
+        for(const item of items)if(item.messageId&&stagedIds.has(item.messageId))commentary.add(item.messageId);
+      }
     }
     if(!binding.root_id&&snapshot.thread.title&&snapshot.thread.title!==binding.title){
       const group=this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
@@ -318,7 +326,7 @@ export class Bridge {
     }
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
-      const parts=splitText(message.text);
+      const parts=commentary.has(message.id)?[]:splitText(message.text);
       for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'Mac · T3':message.providerLabel?`${message.providerLabel} · T3`:'T3'}),message.role==='assistant'&&message.runId?cotKeys.get(message.runId):undefined);
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);

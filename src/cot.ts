@@ -386,14 +386,14 @@ export function closeCotSegment(doc: CotDocument, confirmed: CotState, now: numb
   return p.batch(true);
 }
 
-export function nextCotSegment(doc: CotDocument, confirmed: CotState): CotState {
-  if (!confirmed.segmentFinished || confirmed.finished) {
+export function nextCotSegment(doc: CotDocument, confirmed: CotState, recoveredDetail = false): CotState {
+  if (!confirmed.segmentFinished || confirmed.finished !== recoveredDetail) {
     throw new Error('Cannot advance a CoT segment before its rollover closes');
   }
   const state = stateFor(doc, confirmed);
   state.segment++;
   state.eventCount = 0;
-  state.started = state.closingSegment = state.segmentFinished = false;
+  state.started = state.finished = state.closingSegment = state.segmentFinished = false;
   delete state.segmentNotice;
   return state;
 }

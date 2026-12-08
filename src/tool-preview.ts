@@ -43,7 +43,7 @@ export function toolPreview(item: Json, credentials: string[] = []): Pick<CotIte
       break;
     case 'subagent': input = text(item.prompt); output = text(item.result) || text(item.progress); break;
   }
-  if (item.outputOmitted === true || item.promptOmitted === true || item.resultOmitted === true) output += '\n（工具详情暂未完整加载，稍后重试）';
+  if (item.outputOmitted === true || item.promptOmitted === true || item.resultOmitted === true) output += '\n（工具详情暂未完整加载）';
   input = clipPreview(publicToolText(input, credentials), 1200);
   output = clipPreview(publicToolText(output, credentials), 2400);
   return {

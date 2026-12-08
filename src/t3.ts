@@ -10,6 +10,7 @@ import {
   type CotItem,
   type Json,
   type PendingRequest,
+  type Reasoning,
   type Submission,
   type T3Port,
   type ThreadInfo,
@@ -21,6 +22,10 @@ const protocol = '2';
 const approvedDecisions = new Set(['accept', 'acceptForSession', 'acceptAlways', 'decline', 'cancel']);
 const activeRunStatuses = new Set(['preparing', 'starting', 'running', 'waiting']);
 const nativeImageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const toolLabels = new Map([
+  ['command_execution', '命令执行'], ['file_change', '文件修改'], ['file_search', '文件搜索'],
+  ['web_search', '网页搜索'], ['dynamic_tool', '工具调用'], ['subagent', '子任务'],
+]);
 const MiB = 1024 * 1024;
 
 interface Options {
@@ -102,6 +107,34 @@ function localMessageRows(items: Json[], threadId: string): Json[] {
     if (!role || !item.messageId) return [];
     return [{ ...item, id: item.messageId, role, createdAt: item.startedAt ?? item.updatedAt, threadId }];
   });
+}
+
+function localTurnItems(items: Json[], threadId: string): Json[] {
+  return items.filter(row => row.sourceThreadId === threadId && row.visibility === 'local')
+    .map(row => record(row.item));
+}
+
+function isCotItem(item: Json): boolean {
+  return item.type === 'reasoning' || toolLabels.has(string(item.type)) ||
+    item.type === 'proposed_plan' || item.type === 'todo_list' ||
+    (item.type === 'assistant_message' && item.phase === 'commentary' && item.delivery !== 'async');
+}
+
+function bodyOmitted(item: Json): boolean {
+  return item.textOmitted === true || item.outputOmitted === true ||
+    item.promptOmitted === true || item.resultOmitted === true;
+}
+
+function publicProgress(item: Json, message: ChatMessage | undefined, credentials: string[]): string {
+  if (item.type === 'assistant_message') {
+    return publicToolText(item.textOmitted === true ? message?.text ?? '' : string(item.text) || message?.text || '', credentials);
+  }
+  if (item.type === 'proposed_plan') return publicToolText(string(item.markdown), credentials);
+  const steps = rows(item.steps).map(step => {
+    const text = string(step.text);
+    return text ? `- [${step.status === 'completed' ? 'x' : ' '}] ${text}${step.status === 'running' ? '（进行中）' : ''}` : '';
+  });
+  return publicToolText([string(item.explanation), ...steps].filter(Boolean).join('\n'), credentials);
 }
 
 function questionsFor(item: Json): PendingRequest['questions'] {
@@ -205,9 +238,8 @@ export class T3Client implements T3Port {
   #shellSequence?: number;
   #watchedThreads = new Map<string, number>();
   #projects = new Map<string, Json>();
-  #history = new Map<string, { cursor: string; messages: Json[]; reasoning: Json[] }>();
-  #reasoningBodies = new Map<string, { revision: string; item: Json }>();
-  #toolBodies = new Map<string, { revision: string; item: Json }>();
+  #history = new Map<string, { cursor: string; messages: Json[]; items: Json[] }>();
+  #itemBodies = new Map<string, { revision: string; item: Json }>();
   #providerLabels = new Map<string, string>();
   #catalogReadAt = 0;
 
@@ -508,16 +540,16 @@ export class T3Client implements T3Port {
     });
   }
 
-  async #historyMessages(path: string, threadId: string, snapshot: Json): Promise<{messages: Json[]; reasoning: Json[]}> {
+  async #historyProjection(path: string, threadId: string, snapshot: Json): Promise<{messages: Json[]; items: Json[]}> {
     const first = optional(snapshot.historyCursor);
     if (snapshot.hasMoreHistory !== true || !first) {
       this.#history.delete(threadId);
-      return {messages: [], reasoning: []};
+      return {messages: [], items: []};
     }
     const cached = this.#history.get(threadId);
     if (cached?.cursor === first) return cached;
     const messages = new Map<string, Json>();
-    const reasoning = new Map<string, Json>();
+    const items = new Map<string, Json>();
     const seen = new Set<string>();
     let cursor: string | undefined = first;
     while (cursor) {
@@ -527,37 +559,15 @@ export class T3Client implements T3Port {
       for (const message of [...localMessageRows(rows(page.items), threadId), ...rows(page.messages)]) {
         if (string(message.id)) messages.set(string(message.id), message);
       }
-      for (const row of rows(page.items)) {
-        const item=record(row.item);
-        if(row.sourceThreadId===threadId&&row.visibility==='local'&&item.type==='reasoning'&&string(item.id))reasoning.set(string(item.id),item);
+      for (const item of localTurnItems(rows(page.items), threadId)) {
+        const id = string(item.id);
+        if (id && isCotItem(item)) items.set(id, item);
       }
       cursor = page.hasMoreHistory === true ? optional(page.nextCursor) : undefined;
       if (page.hasMoreHistory === true && !cursor) throw new T3Error('history', 'missing next history cursor');
     }
-    const result = {messages:[...messages.values()],reasoning:[...reasoning.values()]};
+    const result = {messages:[...messages.values()],items:[...items.values()]};
     this.#history.set(threadId, { cursor: first, ...result });
-    return result;
-  }
-
-  async #visibleReasoning(threadId: string, items: Json[], createdAt: string) {
-    const visible=new Map<string,Json>();
-    for(const item of items)if(item.type==='reasoning'&&string(item.id)&&(item.threadId===undefined||item.threadId===threadId))visible.set(string(item.id),item);
-    const result=[];
-    for(let item of visible.values()){
-      if(item.textOmitted===true){
-        const id=string(item.id),revision=string(item.updatedAt),cached=this.#reasoningBodies.get(id);
-        if(cached?.revision===revision)item=cached.item;
-        else try{
-          const full=record((await this.#rpc('orchestration.getTurnItem',{threadId,itemId:id})).item);
-          if(full.id===id&&full.type==='reasoning'&&full.threadId===threadId){
-            item=full;
-            if(full.streaming!==true){this.#reasoningBodies.set(id,{revision,item:full});if(this.#reasoningBodies.size>512)this.#reasoningBodies.delete(this.#reasoningBodies.keys().next().value!);}
-          }
-        }catch{/* Keep the visible preview and retry the full body next poll. */}
-      }
-      const text=string(item.text)+(item.textOmitted===true?'\n\n（思考内容暂未完整加载，稍后重试）':'');
-      if(text)result.push({id:string(item.id),runId:optional(item.runId),text,createdAt:string(item.startedAt)||string(item.updatedAt)||createdAt,complete:item.streaming!==true});
-    }
     return result;
   }
 
@@ -571,18 +581,20 @@ export class T3Client implements T3Port {
     }catch{/* A catalog read failure must not stop conversation synchronization. */}
   }
 
-  async #toolBody(threadId: string, item: Json): Promise<Json> {
-    if (item.outputOmitted !== true && item.promptOmitted !== true && item.resultOmitted !== true) return item;
+  async #turnItemBody(threadId: string, item: Json): Promise<Json> {
+    if (!bodyOmitted(item)) return item;
     const key = JSON.stringify([threadId, item.id]), revision = JSON.stringify([item.runId, item.updatedAt, item.status]);
-    const cached = this.#toolBodies.get(key);
+    const cached = this.#itemBodies.get(key);
     if (cached?.revision === revision) return cached.item;
     try {
       const full = record((await this.#rpc('orchestration.getTurnItem', { threadId, itemId: item.id })).item);
       if (full.id === item.id && full.threadId === threadId && full.runId === item.runId && full.type === item.type &&
-          full.outputOmitted !== true && full.promptOmitted !== true && full.resultOmitted !== true) {
-        if (['completed', 'failed', 'declined', 'cancelled'].includes(string(full.status))) {
-          this.#toolBodies.set(key, { revision, item: full });
-          if (this.#toolBodies.size > 512) this.#toolBodies.delete(this.#toolBodies.keys().next().value!);
+          !bodyOmitted(full) && !(Date.parse(string(full.updatedAt)) < Date.parse(string(item.updatedAt))) &&
+          (item.type !== 'reasoning' || typeof full.text === 'string')) {
+        if (item.type === 'reasoning' ? full.streaming === false :
+            ['completed', 'failed', 'declined', 'cancelled'].includes(string(full.status))) {
+          this.#itemBodies.set(key, { revision, item: full });
+          if (this.#itemBodies.size > 512) this.#itemBodies.delete(this.#itemBodies.keys().next().value!);
         }
         return full;
       }
@@ -603,7 +615,7 @@ export class T3Client implements T3Port {
     const projectId = string(rawThread.projectId);
     if (!this.#projects.has(projectId)) await this.#shell();
     const thread = toThread(rawThread, this.#projects.get(projectId) ?? {});
-    const history = await this.#historyMessages(path, threadId, data);
+    const history = await this.#historyProjection(path, threadId, data);
     await this.#loadProviderLabels();
     const runProviders=new Map(rows(projection.runs).map(run=>[string(run.id),string(record(run.modelSelection).instanceId)||string(run.providerInstanceId)]));
     const messages = new Map<string, ChatMessage>();
@@ -624,36 +636,69 @@ export class T3Client implements T3Port {
       .sort((left, right) => number(right.ordinal) - number(left.ordinal));
     const activeRunId = optional(runs[0]?.id);
     const turnItems = rows(projection.turnItems);
-    const localItems=rows(projection.visibleTurnItems).filter(row=>row.sourceThreadId===threadId&&row.visibility==='local').map(row=>record(row.item));
-    const reasoning=await this.#visibleReasoning(threadId,[...history.reasoning,...localItems,...turnItems],thread.createdAt);
-    const toolsById=new Map([...localItems,...turnItems].filter(item=>item.threadId===undefined||item.threadId===threadId).map(item=>[string(item.id),item]));
-    const toolLabels:Record<string,string>={command_execution:'命令执行',file_change:'文件修改',file_search:'文件搜索',web_search:'网页搜索',dynamic_tool:'工具调用',subagent:'子任务'};
-    for (const [id, item] of toolsById) if (id && toolLabels[string(item.type)] && string(item.runId)) toolsById.set(id, await this.#toolBody(threadId, item));
+    const localItems = localTurnItems(rows(projection.visibleTurnItems), threadId);
+    const localRequestItems = [...localItems, ...turnItems].filter(item => item.threadId === undefined || item.threadId === threadId);
+    const cotItems = new Map<string, Json>();
+    for (const item of [...history.items, ...localRequestItems]) {
+      const id = string(item.id);
+      if (id && (item.threadId === undefined || item.threadId === threadId)) cotItems.set(id, item);
+    }
+    const reasoning: Reasoning[] = [];
+    const itemsByRun = new Map<string, CotItem[]>();
     const credentials = [this.#token()];
+    for (const projected of [...cotItems.values()].filter(isCotItem).sort((a,b) => number(a.ordinal) - number(b.ordinal))) {
+      const runId = optional(projected.runId);
+      const label = toolLabels.get(string(projected.type));
+      if (projected.type !== 'reasoning' && (!runId || !runProviders.has(runId))) continue;
+      const item = projected.type === 'reasoning' || label ? await this.#turnItemBody(threadId, projected) : projected;
+      const id = string(item.id), createdAt = string(item.startedAt) || string(item.updatedAt) || thread.createdAt;
+      const timestamp = Date.parse(createdAt) || Date.now();
+      const detail = bodyOmitted(item) ? {detailOmitted: true as const} : {};
+      let cot: CotItem;
+      if (item.type === 'reasoning') {
+        const text = [string(item.text), detail.detailOmitted ? '（完整思考暂未加载）' : ''].filter(Boolean).join('\n\n');
+        if (!text) continue;
+        const complete = item.streaming !== true;
+        reasoning.push({id,runId,text,createdAt,complete,...detail});
+        cot = {id,kind:'reasoning',text,complete,timestamp,...detail};
+      } else if (label) {
+        const title = item.type === 'dynamic_tool' && string(item.toolName)
+          ? publicToolText(string(item.toolName), credentials).slice(0,256) : label;
+        const status: CotItem['status'] = item.status === 'completed' ? 'completed' : item.status === 'failed' ? 'failed'
+          : item.status === 'declined' ? 'declined' : item.status === 'running' || item.status === 'pending' ? 'inProgress' : 'unknown';
+        cot = {id,kind:'tool',title,status,...toolPreview(item,credentials),timestamp,...detail};
+      } else {
+        const messageId = item.type === 'assistant_message' ? optional(item.messageId) : undefined;
+        const message = messageId ? messages.get(messageId) : undefined;
+        if (item.type === 'assistant_message' && (!messageId || message?.role !== 'assistant')) continue;
+        const text = publicProgress(item, message, credentials).replaceAll('<','&lt;').replaceAll('>','&gt;');
+        if (!text) continue;
+        const title = messageId ? '执行进展' : item.type === 'todo_list' ? '待办清单' : '计划';
+        cot = {id,kind:'reasoning',text:`**${title}**\n${text}`,complete:message?.complete ?? item.streaming !== true,timestamp,
+          ...(messageId ? {messageId} : {})};
+      }
+      if (!runId) continue;
+      const items = itemsByRun.get(runId);
+      if (items) items.push(cot);
+      else itemsByRun.set(runId,[cot]);
+    }
     const cotRuns:CotDocument[]=rows(projection.runs).filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').map(run=>{
       const runId=string(run.id),createdAt=string(run.requestedAt)||string(run.startedAt)||thread.createdAt;
-      const timestamp=(value:unknown)=>Date.parse(string(value))||Date.parse(createdAt)||Date.now();
-      const items:CotItem[]=reasoning.filter(item=>item.runId===runId).map(item=>({id:item.id,kind:'reasoning',text:item.text,complete:item.complete,timestamp:timestamp(item.createdAt)}));
-      for(const item of toolsById.values()){
-        const label=toolLabels[string(item.type)];if(!label||item.runId!==runId||!string(item.id))continue;
-        const title=item.type==='dynamic_tool'&&string(item.toolName)?publicToolText(string(item.toolName),credentials).slice(0,256):label;
-        const status:CotItem['status']=item.status==='completed'?'completed':item.status==='failed'?'failed':item.status==='declined'?'declined':item.status==='running'||item.status==='pending'?'inProgress':'unknown';
-        items.push({id:string(item.id),kind:'tool',title,status,...toolPreview(item,credentials),timestamp:timestamp(item.startedAt??item.updatedAt)});
-      }
+      const items=itemsByRun.get(runId)??[];
       items.sort((a,b)=>a.timestamp-b.timestamp);
       const status:CotDocument['status']=run.status==='completed'?'completed':run.status==='failed'?'failed':run.status==='interrupted'||run.status==='cancelled'?'interrupted':'inProgress';
       return {threadId,runId,userMessageId:optional(run.userMessageId),createdAt,status,items};
     });
-    const localRequestItems = [...localItems, ...turnItems].filter(item => item.threadId === undefined || item.threadId === threadId);
+    const requestTools = localRequestItems.filter(item => toolLabels.has(string(item.type)));
     const requestItems = new Map(localRequestItems.filter(item => string(item.requestId)).map(item => [item.requestId, item]));
     const requests = rows(projection.runtimeRequests).flatMap(request =>
-      toRequest(request, requestItems.get(request.id) ?? {}, [...toolsById.values()]) ?? []);
-    const answeredRequests = [...toolsById.values()].flatMap(item => answeredRequest(item) ?? []);
+      toRequest(request, requestItems.get(request.id) ?? {}, requestTools) ?? []);
+    const answeredRequests = [...requestItems.values()].flatMap(item => answeredRequest(item) ?? []);
     const resolvedApprovals = rows(projection.runtimeRequests).flatMap(request => {
       const item = requestItems.get(request.id), decision = string(request.decision);
       // A completed tool or a received click does not prove an approval decision.
       if (request.status !== 'resolved' || !approvedDecisions.has(decision) || item?.type !== 'approval_request') return [];
-      return [{id: string(request.id), title: approvalTitle(item, [...toolsById.values()]), decision}];
+      return [{id: string(request.id), title: approvalTitle(item, requestTools), decision}];
     });
     return {
       thread, sequence, activeRunId, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,

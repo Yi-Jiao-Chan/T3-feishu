@@ -12,6 +12,7 @@ import {
   type Attachment,
   type CardClick,
   type ChatMessage,
+  type CotEvent,
   type FeishuPort,
   type Incoming,
   type PendingRequest,
@@ -137,6 +138,7 @@ class FeishuStub implements FeishuPort {
   readonly attempts: { target: Target; message: PlatformMessage; uuid: string }[] = [];
   readonly updates: { id: string; message: PlatformMessage }[] = [];
   readonly createdGroups: string[] = [];
+  readonly cotEvents: CotEvent[] = [];
   failGroupName?: string;
   loseNextSendAck = false;
   onMessage?: (value: Incoming) => Promise<void>;
@@ -151,7 +153,7 @@ class FeishuStub implements FeishuPort {
   }
   async renameGroup() {}
   async createCot() { return {messageId:'om_native',cotId:'cot_native'}; }
-  async appendCot() {}
+  async appendCot(_message: unknown, events: CotEvent[]) { this.cotEvents.push(...events); }
   async completeCot() {}
   async send(target: Target, value: PlatformMessage, uuid: string) {
     this.attempts.push({ target, message: value, uuid });
@@ -208,6 +210,30 @@ function fixture(testContext: TestContext, overrides: Partial<Config> = {}) {
     },
   };
 }
+
+test('explicit commentary streams in CoT once while final answers remain chat messages', async t => {
+  const f = fixture(t), snapshot = f.t3.active.get('main')!;
+  const startedAt = new Date().toISOString();
+  const update = message('update','assistant','Checking the files',{runId:'run'});
+  const attachment: Attachment = {id:'report',name:'report.txt',mimeType:'text/plain',sizeBytes:1,reference:{}};
+  update.attachments.push(attachment);
+  snapshot.messages.push(update);
+  snapshot.cotRuns = [{
+    threadId:'main',runId:'run',createdAt:startedAt,status:'inProgress',
+    items:[{id:'progress',messageId:'update',kind:'reasoning',text:update.text,complete:true,timestamp:Date.now()}],
+  }];
+  await f.bridge.tick();
+  assert(f.feishu.cotEvents.some(event=>event.content.includes(update.text)));
+  assert(![...f.feishu.sent.values()].some(sent=>sent.message.content.includes(update.text)));
+  assert([...f.feishu.sent.values()].some(sent=>sent.message.type==='file'));
+  // A provider can promote the same assistant item to the final answer.
+  snapshot.cotRuns[0]!.status='completed';
+  snapshot.cotRuns[0]!.items=[];
+  update.text='Finished checking';
+  await f.bridge.tick();
+  assert([...f.feishu.sent.values()].some(sent=>sent.message.content.includes(update.text)));
+  assert(!f.feishu.cotEvents.some(event=>event.content.includes(update.text)));
+});
 
 function findSent(feishu: FeishuStub, text: string): Sent | undefined {
   return [...feishu.sent.values()].find(record => record.message.content.includes(text));

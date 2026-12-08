@@ -25,7 +25,7 @@ async function waitFor(condition: () => boolean): Promise<void> {
   assert.fail('timed out waiting for mock transport');
 }
 
-async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraProjection: Json = {}, fullItems: Record<string, Json> = {}) {
+async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraProjection: Json = {}, fullItems: Record<string, Json> = {}, historyItems: Json[] = []) {
   const requests: Json[] = [];
   const paths: string[] = [];
   const uploads: Buffer[] = [];
@@ -87,7 +87,7 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
               { id: 'q2', question: 'Pick several', multiSelect: true, options: [] },
             ] },
             { type: 'approval_request', requestId: 'stale', prompt: 'Do not echo' },
-            { id:'command-1', threadId:'thread', type: 'command_execution', status: 'running', runId: 'r', input: token },
+            { id:'command-1', threadId:'thread', type: 'command_execution', status: 'running', runId: 'r', input: token, ordinal: 2 },
             { id: 'thought', threadId: 'thread', type: 'reasoning', status: 'completed', runId: 'r', text: 'visible preview', textOmitted: true, streaming: false, startedAt: time, updatedAt: time },
             { id: 'foreign-thought', threadId: 'child', type: 'reasoning', text: 'not local', streaming: true },
             { id:'answered-item',threadId:'thread',type:'user_input_request',status:'completed',requestId:'answered',questions:[
@@ -115,6 +115,7 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
         { sourceThreadId: 'thread', visibility: 'inherited', item: { messageId: 'inherited', type: 'assistant_message', text: 'leave out' } },
         { sourceThreadId: 'thread', visibility: 'local', item: { id: 'old-thought', threadId: 'thread', type: 'reasoning', text: 'older visible thinking', streaming: false, startedAt: time } },
         { sourceThreadId: 'thread', visibility: 'inherited', item: { id: 'inherited-thought', type: 'reasoning', text: 'leave out' } },
+        ...historyItems,
       ] });
     } else {
       res.writeHead(404).end();
@@ -178,7 +179,7 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
           result({ providers: [{ instanceId: 'agy-personal', driver: 'antigravity', enabled: true, models: [{ slug: 'fallback' }, { slug: 'default', isDefault: true }] },{instanceId:'claude-work',driver:'claudeAgent',enabled:true}] });
           break;
         case 'orchestration.getTurnItem':
-          if (payload.itemId !== 'thought') { result({ item: fullItems[String(payload.itemId)] }); break; }
+          if (payload.itemId !== 'thought' || Object.hasOwn(fullItems,'thought')) { result({ item: fullItems[String(payload.itemId)] }); break; }
           assert.deepEqual(payload,{threadId:'thread',itemId:'thought'});
           result({item:{id:'thought',threadId:'thread',type:'reasoning',text:'full visible thinking',runId:'r',streaming:false,startedAt:time,updatedAt:time}});
           break;
@@ -292,7 +293,7 @@ test('loads omitted public tool bodies generically, retains real output and cach
   assert(!first.some(i=>i.id==='private-tool'||i.id==='inherited'));
   await client.snapshot('thread');
   assert.equal(requests.filter(r=>r.tag==='orchestration.getTurnItem'&&(r.payload as Json).itemId==='cmd').length,1);
-  command.updatedAt='2026-12-08T01:02:00Z';fullItems.cmd={...fullItems.cmd,output:'corrected output'};
+  command.updatedAt='2026-12-08T01:02:00Z';fullItems.cmd={...fullItems.cmd,updatedAt:command.updatedAt,output:'corrected output'};
   assert.equal((await client.snapshot('thread')).cotRuns![0]!.items.find(i=>i.id==='cmd')?.output,'corrected output');
 });
 
@@ -307,6 +308,63 @@ test('rejects mismatched full tool identities and retries without losing the vis
   }
   fullItems.cmd={...command,outputOmitted:false,output:'real output'};
   assert.equal((await client.snapshot('thread')).cotRuns![0]!.items[0]!.output,'real output');
+});
+
+test('projects paged reasoning, tools, explicit commentary and plans without inheriting other threads',async t=>{
+  const base={threadId:'thread',runId:'r',startedAt:time,updatedAt:time,status:'completed'};
+  const local=(item:Json)=>({sourceThreadId:'thread',visibility:'local',item:{...base,...item}});
+  const inherited=(item:Json)=>({sourceThreadId:'other',visibility:'inherited',item:{...base,...item}});
+  const {client}=await mock(t,3000,'0.1.15',{
+    turnItems:[
+      {...base,id:'latest-thought',type:'reasoning',text:'second',ordinal:4},
+      {...base,id:'cmd',type:'command_execution',input:'pwd',output:'/current',ordinal:5},
+      {...base,id:'todo',type:'todo_list',steps:[{text:'Do work',status:'running'}],ordinal:6},
+      {...base,id:'final-item',type:'assistant_message',phase:'final_answer',messageId:'final',text:'answer',ordinal:7},
+      {...base,id:'side',type:'assistant_message',phase:'commentary',delivery:'async',messageId:'notice',text:'external notice'},
+    ],
+    messages:[
+      {...base,id:'public-message',role:'assistant',text:'Visible update',createdAt:time},
+      {...base,id:'final',role:'assistant',text:'answer',createdAt:time},
+    ],
+  },{},[
+    local({id:'early-thought',type:'reasoning',text:'first',ordinal:1}),
+    local({id:'old-tool',type:'command_execution',input:'pwd',output:'/old',ordinal:2}),
+    local({id:'commentary',type:'assistant_message',phase:'commentary',messageId:'public-message',text:'',textOmitted:true,ordinal:3}),
+    local({id:'plan',type:'proposed_plan',markdown:'Run checks',ordinal:3}),
+    local({id:'cmd',type:'command_execution',input:'stale',output:'/stale',ordinal:5}),
+    inherited({id:'hidden-tool',type:'command_execution',input:'must not send'}),
+  ]);
+  const snapshot=await client.snapshot('thread');
+  const items=snapshot.cotRuns![0]!.items;
+  assert.deepEqual(items.map(item=>item.id),['early-thought','old-tool','commentary','plan','latest-thought','cmd','todo']);
+  assert.equal(items[1]?.output,'/old');
+  assert.equal(items[2]?.messageId,'public-message');
+  assert.match(items[2]?.text??'',/Visible update/);
+  assert.match(items[3]?.text??'',/Run checks/);
+  assert.equal(items[5]?.output,'/current');
+  assert.match(items[6]?.text??'',/Do work（进行中）/);
+  assert(snapshot.messages.some(message=>message.id==='final' && message.text==='answer'));
+});
+
+test('does not cache an omitted or mismatched reasoning body and retries the same revision',async t=>{
+  const preview={id:'thought',threadId:'thread',runId:'r',type:'reasoning',text:'T3 preview…',textOmitted:true,
+    status:'completed',streaming:false,updatedAt:time};
+  const fullItems:Record<string,Json>={thought:{...preview,text:'still omitted'}};
+  const {client,requests}=await mock(t,3000,'0.1.15',{turnItems:[preview]},fullItems);
+  for(const mismatch of [{textOmitted:true},{runId:'other'},{threadId:'other'}]){
+    fullItems.thought={...preview,textOmitted:false,text:'foreign detail',...mismatch};
+    const item=(await client.snapshot('thread')).cotRuns![0]!.items[0]!;
+    assert(item.detailOmitted);
+    assert.match(item.text??'',/T3 preview/);
+    assert(!item.text?.includes('foreign detail'));
+  }
+  fullItems.thought={...preview,text:'complete payload',textOmitted:false};
+  for(let i=0;i<2;i++){
+    const item=(await client.snapshot('thread')).cotRuns![0]!.items[0]!;
+    assert.equal(item.text,'complete payload');
+    assert.equal(item.detailOmitted,undefined);
+  }
+  assert.equal(requests.filter(r=>r.tag==='orchestration.getTurnItem').length,4);
 });
 
 test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {

@@ -18,14 +18,32 @@ export class CotDelivery {
     return this.store.db.prepare('SELECT * FROM cot_streams WHERE key=?').get(key) as unknown as Stream | undefined;
   }
 
-  stage(doc: CotDocument, target: Target): string | undefined {
+  stage(doc: CotDocument, target: Target): {key: string; messageIds: string[]} | undefined {
     const key=stableId('cot',doc.threadId,doc.runId),previous=this.get(key);
     if(!previous&&doc.status!=='inProgress'&&doc.createdAt<this.store.meta('nativeCotSince')!)return;
+    const staged = (document: CotDocument) => ({key, messageIds: document.items.flatMap(item => item.messageId ?? [])});
     if(previous){
       if(previous.chat_id!==target.chatId||previous.root_id!==(target.rootId??''))throw new Error('Native CoT target changed');
       const old=JSON.parse(previous.document) as CotDocument;
       const items=new Map(old.items.map(item=>[item.id,item]));
-      for(const item of doc.items)items.set(item.id,item);
+      const confirmed=previous.confirmed?JSON.parse(previous.confirmed) as CotState:undefined;
+      if(confirmed?.finished && ['ready','active','closed'].includes(previous.state)){
+        // A confirmed terminal event freezes this segment, including during completion.
+        if(previous.state!=='closed')return staged(old);
+        const recovered=doc.items.filter(item=>items.get(item.id)?.detailOmitted && !item.detailOmitted);
+        if(!recovered.length)return staged(old);
+        for(const item of recovered)items.set(item.id,item);
+        const revised={...old,items:[...items.values()]};
+        const next=nextCotSegment(revised,confirmed,true);
+        this.store.db.prepare("UPDATE cot_streams SET state='ready',document=?,confirmed=?,message_id=NULL,cot_id=NULL WHERE key=?")
+          .run(JSON.stringify(revised),JSON.stringify(next),key);
+        return staged(revised);
+      }
+      for(const item of doc.items){
+        // A temporary source failure must not replace a previously loaded full body.
+        if(item.detailOmitted && items.has(item.id) && !items.get(item.id)?.detailOmitted) continue;
+        items.set(item.id,item);
+      }
       doc={...doc,items:[...items.values()].sort((a,b)=>a.timestamp-b.timestamp)};
     }
     const raw=JSON.stringify(doc);
@@ -34,7 +52,7 @@ export class CotDelivery {
       state=CASE WHEN cot_streams.document<>excluded.document AND cot_streams.state='active' THEN 'ready' ELSE cot_streams.state END`)
       .run(key,doc.threadId,doc.runId,target.chatId,target.rootId??'',raw,new Date().toISOString());
     if(previous?.state==='fallback')this.fallback(this.get(key)!);
-    return key;
+    return staged(doc);
   }
 
   private fallback(row: Stream): void {
@@ -65,9 +83,10 @@ export class CotDelivery {
         const doc=JSON.parse(row.document) as CotDocument;
         const state=row.confirmed?JSON.parse(row.confirmed) as CotState:undefined;
         let phase:string,pending:unknown,after:CotState|undefined=state;
+        let origin: string | undefined;
         let perform:()=>Promise<CotMessage|void>;
         if(!row.cot_id){
-          const origin=this.origin(row,doc);
+          origin=this.origin(row,doc);
           // Let a Mac input mirror arrive before its native CoT reply.
           if(doc.userMessageId&&!origin)break;
           const target={chatId:row.chat_id,rootId:row.root_id||undefined};
@@ -95,8 +114,8 @@ export class CotDelivery {
           const result=await perform();
           if(phase==='create'){
             if(!result?.messageId||!result.cotId)throw new Error('Native CoT identity not confirmed');
-            this.store.db.prepare("UPDATE cot_streams SET state='ready',message_id=?,cot_id=? WHERE key=?")
-              .run(result.messageId,result.cotId,row.key);
+            this.store.db.prepare("UPDATE cot_streams SET state='ready',message_id=?,cot_id=?,origin_id=? WHERE key=?")
+              .run(result.messageId,result.cotId,origin??'',row.key);
           }else if(phase==='complete'&&state?.segmentFinished&&!state.finished){
             const next=nextCotSegment(doc,state);
             this.store.db.prepare("UPDATE cot_streams SET state='ready',confirmed=?,message_id=NULL,cot_id=NULL WHERE key=?")
