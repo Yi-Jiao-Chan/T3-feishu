@@ -150,7 +150,9 @@ test('registers the SDK long connection handlers and acknowledges only after per
   let received = 0;
   let clicks = 0;
   let apiCalls = 0;
+  const diagnostics: { event: string; detail?: Record<string, unknown> }[] = [];
   const gateway = new FeishuGateway(config, {
+    diagnostic: (event, detail) => diagnostics.push({ event, detail }),
     api: { request: async () => { apiCalls++; return { code: 0, bot: { open_id: botId } }; } },
     createSocket: callbacks => ({
       start: async options => { startOptions = options; callbacks.onReady(); },
@@ -160,8 +162,15 @@ test('registers the SDK long connection handlers and acknowledges only after per
   await gateway.start(async () => { received++; }, async () => { clicks++; await persistence; });
   assert.ok(startOptions);
   const dispatch = (event: unknown) => startOptions!.eventDispatcher.invoke(event, { needCheck: false });
-  await dispatch(messageEnvelope());
+  await dispatch(messageEnvelope({ ...rootMessage, content: JSON.stringify({ text: 'private-user-message' }) }));
   assert.equal(received, 1);
+  await dispatch(messageEnvelope({ ...rootMessage, message_id: 'om_rejected', content: 'private-invalid-content' }));
+  assert.equal(received, 1);
+  assert.deepEqual(diagnostics.filter(d => d.event === 'feishu.message_event').map(d => d.detail), [
+    { decoded: true, appMatches: true, messageId: 'om_incoming', chatId: 'oc_group', messageType: 'text', chatType: 'group', senderType: 'user', mentioned: false },
+    { decoded: false, appMatches: true, messageId: 'om_rejected', chatId: 'oc_group', messageType: 'text', chatType: 'group', senderType: 'user', mentioned: undefined },
+  ]);
+  assert(!JSON.stringify(diagnostics).includes('private-'));
   let acknowledged = false;
   const ack = dispatch(cardEnvelope).then(() => { acknowledged = true; });
   await setImmediate();

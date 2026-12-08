@@ -26,7 +26,10 @@ export function enableCardFrames(socket: WSClient, diagnostic: Diagnostic = () =
   const original = internal.handleEventData.bind(socket);
   internal.handleEventData = async frame => {
     const headers = Object.fromEntries(frame.headers.map(header => [header.key, header.value]));
-    if (headers.type !== 'card') return original(frame);
+    if (headers.type !== 'card') {
+      if (headers.type === 'event') diagnostic('feishu.event_frame');
+      return original(frame);
+    }
     const started = Date.now();
     const response: { code: number; data?: string } = { code: 200 };
     try {

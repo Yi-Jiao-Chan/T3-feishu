@@ -53,9 +53,10 @@ export class Bridge {
         }
       }
     }
-    if(!this.authorized(message))return;
-    if(!message.id || message.text.length>48000 || message.resources.length>8) return;
-    this.store.accept('message',stableId('in',message.appId,message.id),message);
+    if(!this.authorized(message)){this.log('input.ignored',{messageId:message.id,reason:'unauthorized'});return;}
+    if(!message.id || message.text.length>48000 || message.resources.length>8){this.log('input.ignored',{messageId:message.id,reason:'invalid-or-oversized'});return;}
+    const accepted=this.store.accept('message',stableId('in',message.appId,message.id),message);
+    this.log('input.received',{messageId:message.id,chatId:message.chatId,accepted,mentioned:message.mentioned});
     // Only durable intake here. Platform ACK must not wait for T3 or Feishu I/O.
   }
   async acceptClick(click:CardClick): Promise<boolean> {
@@ -145,7 +146,7 @@ export class Bridge {
     // Replies outside a mapped side topic continue the main conversation.
     if(!binding&&m.rootId)binding=this.store.target(m.chatId);
     if(!m.isPrivate&&!m.mentioned){
-      if(!binding||!await this.feishu.isOwnerOnlyGroup(m.chatId,m.senderId)){this.store.state(row.id,'ignored');return;}
+      if(!binding||!await this.feishu.isOwnerOnlyGroup(m.chatId,m.senderId)){this.log('input.ignored',{messageId:m.id,reason:binding?'group-not-owner-only':'group-not-bound'});this.store.state(row.id,'ignored');return;}
     }
     const text=m.text.trim(),[command,...args]=text.split(/\s+/);
     // Delegated bots can submit plain prompts in one explicitly allowed group;

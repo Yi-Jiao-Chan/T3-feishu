@@ -317,6 +317,14 @@ export class FeishuGateway implements FeishuPort {
       const dispatcher = new lark.EventDispatcher(quiet).register({
         'im.message.receive_v1': async (payload: unknown) => {
           const message = decodeMessage(payload, this.appId, botId, this.allowBotMessages);
+          const event = eventParts(payload, this.appId)?.event;
+          const rawMessage = object(event?.message);
+          this.diagnostic('feishu.message_event', {
+            decoded: !!message, appMatches: !!event,
+            messageId: identifier(rawMessage?.message_id), chatId: identifier(rawMessage?.chat_id),
+            messageType: identifier(rawMessage?.message_type), chatType: identifier(rawMessage?.chat_type),
+            senderType: identifier(object(event?.sender)?.sender_type), mentioned: message?.mentioned,
+          });
           if (message && !lifetime.signal.aborted) await onMessage(message);
         },
         'card.action.trigger': async (payload: unknown) => {
