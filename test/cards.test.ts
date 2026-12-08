@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { card } from '../src/cards.js';
+import { answeredCard, card } from '../src/cards.js';
 
 function render(...args: Parameters<typeof card>): any {
   return JSON.parse(card(...args).content);
@@ -68,4 +68,17 @@ test('collapses details and completed progress while running progress stays expa
   assert.equal(doc.body.elements[2].elements[0].content, 'request &lt;id&gt;');
   assert.equal(render('执行进度','正在运行').body.elements[0].expanded, true);
   assert.equal(render('执行进度','本轮已结束。').body.elements[0].expanded, false);
+});
+
+test('answered cards preserve each question and answer without interactive controls', () => {
+  const message=answeredCard({id:'request',questions:[
+    {id:'one',text:'请选择 Alpha 或 Beta',options:['Alpha','Beta'],multiple:false},
+    {id:'many',text:'Pick several',options:['A','B'],multiple:true},
+    {id:'open',text:'Explain',options:[],multiple:false},
+  ],answers:{one:['Alpha'],many:['A','B'],open:['<at id="all">\nplain text']}});
+  const doc=JSON.parse(message.content);
+  assert.equal(doc.config.width_mode,'default');
+  assert.equal(doc.body.elements[0].content,'已回答');
+  assert.equal(doc.body.elements[1].content,'请选择 Alpha 或 Beta\n\n你的回答：Alpha\n\nPick several\n\n你的回答：A、B\n\nExplain\n\n你的回答：&lt;at id="all"&gt;\nplain text');
+  assert(doc.body.elements.every((element:any)=>element.tag==='markdown'));
 });

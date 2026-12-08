@@ -116,6 +116,9 @@ class T3Stub implements T3Port {
     const snapshot = this.active.get(threadId);
     assert(snapshot);
     snapshot.requests = snapshot.requests.filter(value => value.id !== request.id);
+    if(request.kind==='question'&&response.answers){
+      (snapshot.answeredRequests??=[]).push({id:request.id,questions:structuredClone(request.questions),answers:structuredClone(response.answers)});
+    }
   }
   async fork(parent: string, child: string, commandId: string) {
     this.forks.push({ parent, child, commandId });
@@ -255,9 +258,40 @@ test('native single/multi-select form submits intact answers once, including aft
     answers:{single:['Beta'],multi:['First, with comma','Second'],open:['  text, with，commas\nand newline  ']},
   }]);
   assert(app.feishu.updates.some(update=>update.id===sent.id));
+  assert(sent.message.content.includes('已回答'));
+  assert(sent.message.content.includes('你的回答：Beta'));
+  assert(sent.message.content.includes('Pick one'));
+  assert(!sent.message.content.includes('form_action_type'));
+  await app.restart();
+  await app.bridge.tick();
+  assert(sent.message.content.includes('你的回答：Beta'));
   await app.bridge.acceptClick({...click,id:'cb_stale_choices'});
   await app.bridge.tick();
   assert.equal(app.t3.responses.length,1,'stale buttons must not resume a different request');
+});
+
+test('restores answered questions from T3 history after restart without posting unrelated old questions',async t=>{
+  const app=fixture(t);
+  const snapshot=app.t3.active.get('main')!;
+  snapshot.requests.push(structuredClone(questionRequest));
+  await app.bridge.tick();
+  const sent=findSent(app.feishu,questionRequest.title)!;assert(sent);
+  // Simulate a Mac-side answer while an older bridge closes the original card.
+  snapshot.requests=[];
+  await app.bridge.tick();
+  assert(sent.message.content.includes('请求已结束'));
+  snapshot.answeredRequests=[
+    {id:questionRequest.id,questions:questionRequest.questions,answers:{single:['Alpha'],multi:['Second'],open:['From Mac']}},
+    {id:'unrelated-old-request',questions:questionRequest.questions,answers:{single:['Beta']}},
+  ];
+  const before=app.feishu.sent.size;
+  await app.restart();await app.bridge.tick();
+  assert.equal(app.feishu.sent.size,before);
+  assert(sent.message.content.includes('Pick one'));
+  assert(sent.message.content.includes('你的回答：Alpha'));
+  assert(sent.message.content.includes('From Mac'));
+  assert(!sent.message.content.includes('form_action_type'));
+  assert.equal(app.t3.responses.length,0,'history synchronization never submits an answer');
 });
 
 test('rejects missing, unknown or wrongly shaped select values without consuming the request', async t => {

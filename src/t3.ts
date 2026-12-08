@@ -2,6 +2,7 @@ import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
 import {
   UncertainWriteError,
+  type AnsweredRequest,
   type Attachment,
   type ChatMessage,
   type CotDocument,
@@ -102,6 +103,35 @@ function localMessageRows(items: Json[], threadId: string): Json[] {
   });
 }
 
+function questionsFor(item: Json): PendingRequest['questions'] {
+  return rows(item.questions).flatMap(question => {
+    const questionId = string(question.id);
+    return questionId ? [{
+      id: questionId, text: string(question.question), multiple: question.multiSelect === true,
+      options: rows(question.options).map(option => string(option.label)).filter(Boolean),
+    }] : [];
+  });
+}
+
+function answeredRequest(item: Json): AnsweredRequest | undefined {
+  if (item.type !== 'user_input_request' || item.status !== 'completed') return;
+  const id = string(item.requestId), answer = record(item.questionAnswer);
+  if (!id || answer.requestId !== id) return;
+  const questions = questionsFor(item), rawAnswers = record(answer.answers);
+  const answers: Record<string, string[]> = Object.create(null) as Record<string, string[]>;
+  for (const question of questions) {
+    const supplied = rawAnswers[question.id];
+    const values = typeof supplied === 'string' ? [supplied] : Array.isArray(supplied) ? supplied : [];
+    const raw = rows(item.questions).find(row => row.id === question.id);
+    const options = rows(raw?.options);
+    answers[question.id] = values.filter((value): value is string => typeof value === 'string').map(value => {
+      const option = options.find(row => row.value === value) ?? options.find(row => row.label === value);
+      return string(option?.label) || value;
+    });
+  }
+  return questions.length ? {id, questions, answers} : undefined;
+}
+
 function toRequest(request: Json, item: Json): PendingRequest | undefined {
   const id = string(request.id);
   if (!id || request.status !== 'pending' || record(request.responseCapability).type === 'not_resumable') return;
@@ -110,15 +140,7 @@ function toRequest(request: Json, item: Json): PendingRequest | undefined {
     return {
       id, runId, kind: 'question', title: 'T3 需要你回答',
       decisions: [],
-      questions: rows(item.questions).flatMap(question => {
-        const questionId = string(question.id);
-        return questionId ? [{
-          id: questionId,
-          text: string(question.question),
-          multiple: question.multiSelect === true,
-          options: rows(question.options).map(option => string(option.label)).filter(Boolean),
-        }] : [];
-      }),
+      questions: questionsFor(item),
       raw: item,
     };
   }
@@ -588,8 +610,9 @@ export class T3Client implements T3Port {
     const requestItems = new Map(turnItems.map(item => [item.requestId, item]));
     const requests = rows(projection.runtimeRequests).flatMap(request =>
       toRequest(request, requestItems.get(request.id) ?? {}) ?? []);
+    const answeredRequests = [...toolsById.values()].flatMap(item => answeredRequest(item) ?? []);
     return {
-      thread, sequence, activeRunId, requests, reasoning, cotRuns,
+      thread, sequence, activeRunId, requests, reasoning, cotRuns, answeredRequests,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
     };

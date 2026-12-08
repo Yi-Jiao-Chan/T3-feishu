@@ -60,11 +60,15 @@ export interface PendingRequest {
   id: string; runId?: string; kind: 'approval' | 'question'; title: string;
   questions: Question[]; decisions: string[]; raw: Json;
 }
+export interface AnsweredRequest {
+  id: string; questions: Question[]; answers: Record<string, string[]>;
+}
 export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
   activeRunId?: string; sequence: number; progress: string[];
   reasoning?: Reasoning[];
   cotRuns?: CotDocument[];
+  answeredRequests?: AnsweredRequest[];
 }
 export interface Submission {
   commandId: string; messageId: string; text: string; attachments: Attachment[];

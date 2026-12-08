@@ -3,7 +3,7 @@ import { relative, isAbsolute, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
-import { card, errorCode, splitText } from './cards.js';
+import { answeredCard, card, errorCode, splitText } from './cards.js';
 import { CotDelivery } from './cot-delivery.js';
 import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Submission, type Attachment, type Target } from './types.js';
 
@@ -354,7 +354,15 @@ export class Bridge {
         [{label:'提交回答',token:this.store.action(binding.thread_id,binding.chat_id,request.id,{question:true})}];
       this.store.stage(`request:${binding.thread_id}:${request.id}`,target,card(request.kind==='approval'?'需要审批':'需要回答',request.title,buttons,request.kind==='question'?request.questions:undefined,{details:`请求 ID：\`${request.id}\``}));
     }
-    for(const id of old.filter(id=>!pendingIds.includes(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
+    const answeredIds=new Set<string>();
+    for(const request of snapshot.answeredRequests??[]){
+      if(pendingIds.includes(request.id))continue;
+      const key=`request:${binding.thread_id}:${request.id}`;
+      // Only update cards this bridge already created; never broadcast old questions.
+      if(!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
+      this.store.stage(key,target,answeredCard(request));answeredIds.add(request.id);
+    }
+    for(const id of old.filter(id=>!pendingIds.includes(id)&&!answeredIds.has(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
   }
   async flush():Promise<void>{

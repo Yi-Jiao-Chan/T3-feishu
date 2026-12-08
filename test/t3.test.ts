@@ -90,6 +90,17 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15') {
             { id:'command-1', threadId:'thread', type: 'command_execution', status: 'running', runId: 'r', input: token },
             { id: 'thought', threadId: 'thread', type: 'reasoning', status: 'completed', runId: 'r', text: 'visible preview', textOmitted: true, streaming: false, startedAt: time, updatedAt: time },
             { id: 'foreign-thought', threadId: 'child', type: 'reasoning', text: 'not local', streaming: true },
+            { id:'answered-item',threadId:'thread',type:'user_input_request',status:'completed',requestId:'answered',questions:[
+              {id:'single',question:'Alpha or Beta?',options:[{label:'Alpha',value:'1'},{label:'Beta',value:'2'}]},
+              {id:'many',question:'Pick several',multiSelect:true,options:[{label:'First, with comma',value:'a'},{label:'Second',value:'b'}]},
+              {id:'open',question:'Explain',options:[]},
+            ],questionAnswer:{requestId:'answered',answers:{single:'1',many:['a','b'],open:'literal, text'}}},
+            { id:'foreign-answer',threadId:'child',type:'user_input_request',status:'completed',requestId:'foreign',questions:[
+              {id:'q',question:'Do not expose',options:[]},
+            ],questionAnswer:{requestId:'foreign',answers:{q:'private'}}},
+            { id:'cancelled-question',threadId:'thread',type:'user_input_request',status:'cancelled',requestId:'cancelled',questions:[
+              {id:'q',question:'Unanswered',options:[]},
+            ]},
           ],
         },
       });
@@ -227,6 +238,16 @@ test('connects with a scoped ticket, normalizes history, and invalidates per-thr
   await client.snapshot('thread');
   assert.equal(paths.filter(path => path.includes('/history?')).length, 2);
   assert.equal(requests.filter(r=>r.tag==='orchestration.getTurnItem').length,1);
+});
+
+test('reads completed question answers from T3 and maps native option values back to labels',async t=>{
+  const {client}=await mock(t);
+  const snapshot=await client.snapshot('thread');
+  assert.deepEqual(snapshot.answeredRequests?.map(r=>({id:r.id,questions:r.questions.map(q=>q.text),answers:{...r.answers}})),[{
+    id:'answered',questions:['Alpha or Beta?','Pick several','Explain'],
+    answers:{single:['Alpha'],many:['First, with comma','Second'],open:['literal, text']},
+  }]);
+  assert(!snapshot.requests.some(r=>r.id==='answered'));
 });
 
 test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {

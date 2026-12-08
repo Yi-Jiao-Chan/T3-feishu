@@ -1,4 +1,4 @@
-import type { Json, PlatformMessage, PendingRequest } from './types.js';
+import type { AnsweredRequest, Json, PlatformMessage, PendingRequest } from './types.js';
 
 type CardOptions = { details?: string; source?: string; complete?: boolean };
 type CardButton = { label: string; token: string };
@@ -18,7 +18,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   const input = title === 'Mac / T3 输入';
   const progress = title === '执行进度';
   const thinking = title === '思考过程';
-  const interaction = title === '需要审批' || title === '需要回答';
+  const interaction = title === '需要审批' || title === '需要回答' || title === '已回答';
   const elements: Json[] = [];
   const body = text || '（无文字内容）';
   if (thinking) {
@@ -66,6 +66,12 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});
   }
   return {type:'interactive',content:JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'8px',elements}})};
+}
+export function answeredCard(request: AnsweredRequest): PlatformMessage {
+  return card('已回答',request.questions.map(question=>{
+    const answer=request.answers[question.id];
+    return `${question.text}\n\n你的回答：${answer?.length?answer.join('、'):'未填写'}`;
+  }).join('\n\n'));
 }
 export function splitText(text: string, limit = 6000): string[] {
   const chars = Array.from(text || '（无文字内容）'), parts:string[]=[];
