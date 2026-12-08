@@ -31,9 +31,9 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     if (options.details) elements.push(panel('详情', options.details));
     if (reply) {
       elements.push({tag:'hr',margin:'0px'});
-      elements.push({tag:'markdown',content:`<font color='grey'>${safe(options.source || title)}</font>`,text_size:'notation',margin:'0px'});
+      elements.push({tag:'markdown',content:`<font color='grey'>${safe(options.source || 'T3')}</font>`,text_size:'notation',margin:'0px'});
     } else if (input) {
-      elements.push(markdown(`> ${options.source || title}`,'notation'));
+      elements.push(markdown(`> ${options.source || 'Mac · T3'}`,'notation'));
     }
   }
   const button = (b: CardButton): Json => ({

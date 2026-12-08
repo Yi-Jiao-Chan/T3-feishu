@@ -294,7 +294,7 @@ export class Bridge {
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
       const parts=splitText(message.text);
-      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'Agy / T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'你的消息 · Mac / T3':`${message.complete?'AI 回复':'正在回复'} · ${provider} · T3`}));
+      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'Agy / T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'Mac · T3':`${provider} · T3`}));
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
         if(Number(this.store.meta(`attachmentRetry:${key}`)??0)>Date.now())continue;
