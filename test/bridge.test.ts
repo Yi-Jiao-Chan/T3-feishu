@@ -271,7 +271,7 @@ test('renders and updates one Feishu queue card and sends native steer for its a
   snap.steerTargetRunId='active-first';
   snap.queueRuns=[{id:'queued',userMessageId:messageId,status:'queued',position:1,held:false,steerPending:false,freshContext:false}];
   await f.bridge.tick();
-  const key='queue:main:queued';
+  const key=`queue:main:${messageId}`;
   const button=(kind:string)=>{
     const row=f.store.db.prepare('SELECT token FROM actions WHERE request_id=? AND json_extract(payload,\'$.queue.kind\')=? ORDER BY rowid DESC LIMIT 1').get('queued',kind);
     assert(row);
@@ -322,10 +322,12 @@ test('a held Feishu queue item has continue and removal controls, but cannot ste
   await f.bridge.accept(incoming('om_held_input','Wait for stop'));
   await f.bridge.tick();
   const snap=f.t3.active.get('main')!;
-  snap.queueRuns=[{id:'held',userMessageId:f.t3.submissions[0]!.submission.messageId,
+  const messageId=f.t3.submissions[0]!.submission.messageId;
+  const key=`queue:main:${messageId}`;
+  snap.queueRuns=[{id:'held',userMessageId:messageId,
     status:'queued',position:1,held:true,steerPending:false,freshContext:false}];
   await f.bridge.tick();
-  const cardId=f.store.deliveredId('queue:main:held')!;
+  const cardId=f.store.deliveredId(key)!;
   const sent=[...f.feishu.sent.values()].find(item=>item.id===cardId);
   assert.match(sent?.message.content??'',/队列已暂停.*继续执行.*移除/);
   assert(!sent?.message.content.includes('追加引导'));
@@ -339,8 +341,46 @@ test('a held Feishu queue item has continue and removal controls, but cannot ste
   await f.bridge.acceptClick({id:'start-held',token:String(start?.token),messageId:cardId,senderId:owner,appId,chatId:chat});
   await f.bridge.tick();
   assert.deepEqual(operations,[{kind:'start'}]);
-  assert.equal(f.store.deliveredId('queue:main:held'),cardId);
+  assert.equal(f.store.deliveredId(key),cardId);
   assert.match(sent?.message.content??'',/已进入会话/);
+});
+
+test('requeue after an unread steer updates the original card across run IDs and restart',async t=>{
+  const f=fixture(t);
+  await f.bridge.accept(incoming('om_requeued_input','Read my steering message'));
+  await f.bridge.tick();
+  const messageId=f.t3.submissions[0]!.submission.messageId;
+  const snap=f.t3.active.get('main')!;
+  const first={id:'first-queue',userMessageId:messageId,status:'queued',position:1,
+    held:false,steerPending:false,freshContext:false};
+  snap.activeRunId='running';
+  snap.steerTargetRunId='running';
+  snap.queueRuns=[first];
+  await f.bridge.tick();
+  const key=`queue:main:${messageId}`;
+  const cardId=f.store.deliveredId(key)!;
+  assert.equal(typeof cardId,'string');
+  const oldToken=f.store.db.prepare("SELECT token FROM actions WHERE request_id='first-queue' AND json_extract(payload,'$.queue.kind')='steer'").get()?.token;
+  assert.equal(typeof oldToken,'string');
+  const received=f.feishu.sent.size;
+  await f.restart();
+  snap.activeRunId=undefined;
+  snap.steerTargetRunId=undefined;
+  snap.queueRuns=[{...first,id:'requeued',held:true},{...first,status:'cancelled'}];
+  await f.bridge.tick();
+  // T3 can drop the original cancelled run from subsequent snapshots.
+  snap.queueRuns=snap.queueRuns.slice(0,1);
+  await f.bridge.tick();
+  assert.equal(f.store.deliveredId(key),cardId);
+  assert.equal(f.feishu.sent.size,received);
+  const card=[...f.feishu.sent.values()].find(sent=>sent.id===cardId);
+  assert.match(card?.message.content??'',/队列已暂停.*原消息已重新排队.*继续执行/);
+  assert(!card?.message.content.includes('追加引导'));
+  const obsolete={id:'obsolete-steer',token:String(oldToken),messageId:cardId,senderId:owner,appId,chatId:chat};
+  await f.bridge.acceptClick(obsolete);
+  await f.bridge.tick();
+  const inbox=f.store.db.prepare('SELECT state FROM inbox WHERE kind=? AND json_extract(payload,\'$.id\')=?').get('action',obsolete.id);
+  assert.equal(inbox?.state,'ignored');
 });
 
 test('explicit commentary streams in CoT once while final answers remain chat messages', async t => {

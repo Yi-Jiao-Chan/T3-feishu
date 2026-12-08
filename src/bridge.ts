@@ -5,7 +5,7 @@ import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
 import { answeredCard, card, errorCode, splitText } from './cards.js';
 import { CotDelivery } from './cot-delivery.js';
-import { QueueFeedback, queueActions, queueCardKey } from './queue.js';
+import { QueueFeedback, queueActions } from './queue.js';
 import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type Submission, type Attachment, type Target } from './types.js';
 
 const HELP = 'Mac 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
@@ -290,16 +290,17 @@ export class Bridge {
     const click=JSON.parse(row.payload) as CardClick,a=this.store.getAction(click.token);
     if(!a||a.chat_id!==click.chatId||Date.parse(a.expires_at)<Date.now()){this.store.state(row.id,'ignored');return;}
     const action=JSON.parse(a.payload) as {decision?:string;question?:boolean;queue?:QueueAction};
-    const key=action.queue?queueCardKey(a.thread_id,a.request_id):`request:${a.thread_id}:${a.request_id}`;
-    const expected=this.store.deliveredId(key);
-    if(!expected||expected!==click.messageId){this.store.state(row.id,'ignored');return;}
+    if(!action.queue&&this.store.deliveredId(`request:${a.thread_id}:${a.request_id}`)!==click.messageId){
+      this.store.state(row.id,'ignored');return;
+    }
     const snap=await this.t3.snapshot(a.thread_id),req=snap.requests.find(r=>r.id===a.request_id);
     const binding=this.store.binding(a.thread_id);
     if(!binding||binding.chat_id!==click.chatId||!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
     if(action.queue){
       const run=snap.queueRuns?.find(value=>value.id===a.request_id);
       const origin=run&&this.queue.origin(binding,run);
-      if(!run||!origin||(click.senderId!==origin.senderId&&click.senderId!==this.config.feishu.ownerId)){
+      if(!run||!origin||this.queue.deliveredCardId(a.thread_id,run)!==click.messageId||
+        (click.senderId!==origin.senderId&&click.senderId!==this.config.feishu.ownerId)){
         this.store.state(row.id,'ignored');return;
       }
       const wanted=action.queue;

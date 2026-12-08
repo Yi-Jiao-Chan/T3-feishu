@@ -2,7 +2,11 @@ import { card, errorCode } from './cards.js';
 import type { Binding, Store } from './store.js';
 import type { FeishuPort, Incoming, QueueAction, QueueRun, ThreadSnapshot } from './types.js';
 
-export const queueCardKey = (threadId: string, runId: string) => `queue:${threadId}:${runId}`;
+export const queueCardKey = (threadId: string, messageId: string) => `queue:${threadId}:${messageId}`;
+interface QueueCardReceipt {
+  key: string;
+  firstRunId: string;
+}
 interface ReactionReceipt {
   emoji?: string; id?: string; changing?: true; pendingEmoji?: string; retryReadAt?: number;
 }
@@ -32,18 +36,48 @@ export class QueueFeedback {
     if (incoming.chatId === binding.chat_id && incoming.senderType !== 'bot' && /^om_[\w-]+$/.test(incoming.id)) return incoming;
   }
 
+  private receiptKey(threadId: string, messageId: string): string {
+    return 'queueCard:'+queueCardKey(threadId,messageId);
+  }
+
+  private cardReceipt(threadId: string, run: QueueRun): QueueCardReceipt {
+    const saved=this.store.meta(this.receiptKey(threadId,run.userMessageId));
+    if(saved)return JSON.parse(saved) as QueueCardReceipt;
+    // Retain the existing card of a queued run created by versions keyed by run ID.
+    const legacy=queueCardKey(threadId,run.id);
+    const legacyExists=this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(legacy);
+    return {key:legacyExists?legacy:queueCardKey(threadId,run.userMessageId),firstRunId:run.id};
+  }
+
+  deliveredCardId(threadId: string, run: QueueRun): string | undefined {
+    return this.store.deliveredId(this.cardReceipt(threadId,run).key);
+  }
+
   sync(binding: Binding, snapshot: ThreadSnapshot): void {
+    const messages=new Map(snapshot.messages.map(message=>[message.id,message]));
+    const current=new Map<string,QueueRun>();
+    const priority=(run:QueueRun)=>{
+      if(run.status==='cancelled'||run.status==='rolled_back')return 0;
+      if(run.id===messages.get(run.userMessageId)?.runId)return 3;
+      return run.status==='queued'?2:1;
+    };
     for(const run of snapshot.queueRuns??[]){
-      const key=queueCardKey(binding.thread_id,run.id);
+      const previous=current.get(run.userMessageId);
+      if(!previous||priority(run)>=priority(previous))current.set(run.userMessageId,run);
+    }
+    for(const run of current.values()){
+      const receipt=this.cardReceipt(binding.thread_id,run);
+      const key=receipt.key;
       if(run.status!=='queued'&&!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
       const origin=this.origin(binding,run);
       if(!origin)continue;
       const target={chatId:binding.chat_id,rootId:binding.root_id||origin.rootId};
-      const message=snapshot.messages.find(value=>value.id===run.userMessageId);
+      const message=messages.get(run.userMessageId);
       let title:string,detail:string,emoji:string;
       if(run.status==='queued'){
         title=run.steerPending?'正在追加引导':run.held?'队列已暂停':'已排队';
         detail=run.steerPending?'消息已提交给 T3。':run.position>0?`队列第 ${run.position} 条`:'';
+        if(run.id!==receipt.firstRunId&&!run.steerPending)detail=['原消息已重新排队',detail].filter(Boolean).join(' · ');
         emoji='OneSecond';
       }else if(run.status==='cancelled'&&message?.runId&&message.runId!==run.id){
         title='已追加引导';detail='消息已加入执行轮次';
@@ -57,6 +91,8 @@ export class QueueFeedback {
         label,token:this.store.action(binding.thread_id,binding.chat_id,run.id,{queue:action}),
       }));
       this.store.stage(key,target,card(title,detail,buttons,undefined,{statusOnly:true}));
+      const receiptKey=this.receiptKey(binding.thread_id,run.userMessageId);
+      if(!this.store.meta(receiptKey))this.store.setMeta(receiptKey,JSON.stringify(receipt));
       const reactionKey=`queueReaction:${origin.id}`, current=this.reaction(reactionKey);
       if(current?.changing ? (current.retryReadAt??0)<=Date.now() : (current?.emoji??'')!==emoji){
         this.reactions.set(reactionKey,{messageId:origin.id,emoji});
