@@ -7,9 +7,22 @@ function render(...args: Parameters<typeof card>): any {
 }
 
 test('escapes native tags in markdown while retaining generated footer markup', () => {
-  const doc = render('Agy / T3 回复', '**hello** <at id="all">x</at>', [], undefined, {source:'T3 <at>'});
+  const doc = render('T3 回复', '**hello** <at id="all">x</at>', [], undefined, {source:'Codex · T3 <at>'});
   assert.equal(doc.body.elements[0].content, '**hello** &lt;at id="all"&gt;x&lt;/at&gt;');
-  assert.equal(doc.body.elements[2].content, "<font color='grey'>T3 &lt;at&gt;</font>");
+  assert.equal(doc.body.elements[2].content, "<font color='grey'>Codex · T3 &lt;at&gt;</font>");
+  assert.equal(render('Agy / T3 回复', 'legacy').body.elements[2].content, "<font color='grey'>T3</font>");
+});
+
+test('thinking is folded, escapes its content, and reflects completion', () => {
+  const active = render('思考过程', '**plan** <at id="all">');
+  assert.equal(active.config.width_mode, 'default');
+  assert.equal(active.body.elements.length, 1);
+  assert.equal(active.body.elements[0].expanded, false);
+  assert.equal(active.body.elements[0].header.title.content, '思考中');
+  assert.equal(active.body.elements[0].elements[0].content, '**plan** &lt;at id="all"&gt;');
+  const complete = render('思考过程', 'done', [], undefined, {complete:true});
+  assert.equal(complete.body.elements[0].expanded, false);
+  assert.equal(complete.body.elements[0].header.title.content, '思考过程');
 });
 
 test('preserves callback tokens for normal buttons and form submission', () => {

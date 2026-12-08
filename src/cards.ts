@@ -14,13 +14,16 @@ const panel = (title: string, content: string, expanded = false): Json => ({
 });
 
 export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
-  const reply = title === 'Agy / T3 回复' || title === 'T3 正在回复';
+  const reply = title === 'T3 回复' || title === 'Agy / T3 回复' || title === 'T3 正在回复';
   const input = title === 'Mac / T3 输入';
   const progress = title === '执行进度';
+  const thinking = title === '思考过程';
   const interaction = title === '需要审批' || title === '需要回答';
   const elements: Json[] = [];
   const body = text || '（无文字内容）';
-  if (progress) {
+  if (thinking) {
+    elements.push(panel(options.complete ? '思考过程' : '思考中', body));
+  } else if (progress) {
     const complete=options.complete ?? text.includes('本轮已结束');
     const history=panel(complete?'本轮已结束':'执行中',body,!complete);
     Object.assign(history.header as Json,{width:'auto_when_fold',icon_position:'follow_text'});
@@ -54,7 +57,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   } else if (buttons.length) {
     elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});
   }
-  return {type:'interactive',content:JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'8px',elements}})};
+  return {type:'interactive',content:JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'8px',elements}})};
 }
 export function splitText(text: string, limit = 6000): string[] {
   const chars = Array.from(text || '（无文字内容）'), parts:string[]=[];

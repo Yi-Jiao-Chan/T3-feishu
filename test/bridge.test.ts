@@ -228,6 +228,22 @@ test('deduplicates redeliveries by event ID and accepts independent equal text',
   assert.equal(new Set(app.t3.submissions.map(call => call.submission.messageId)).size, 2);
 });
 
+test('syncs visible reasoning and provider labels, retaining the same card after completion and restart', async t => {
+  const f=fixture(t),s=f.t3.active.get('main')!;
+  s.activeRunId='thinking-run';
+  s.reasoning=[{id:'thought',runId:s.activeRunId,text:'visible thinking <at>',createdAt:new Date().toISOString(),complete:false}];
+  await f.bridge.tick();
+  const initial=findSent(f.feishu,'visible thinking &lt;at&gt;');assert(initial);
+  assert.equal(JSON.parse(initial.message.content).body.elements[0].expanded,false);
+  s.reasoning[0]!.text+=' finished';s.reasoning[0]!.complete=true;s.activeRunId=undefined;
+  s.messages.push(message('answer','assistant','finished answer',{providerLabel:'Claude Code'}));
+  await f.bridge.tick();
+  assert.equal(findSent(f.feishu,'visible thinking &lt;at&gt; finished')?.id,initial.id);
+  const answer=findSent(f.feishu,'finished answer');assert(answer?.message.content.includes('Claude Code · T3'));assert(!answer.message.content.includes('Agy'));
+  const count=f.feishu.sent.size;
+  await f.restart();await f.bridge.tick();assert.equal(f.feishu.sent.size,count);
+});
+
 test('reconciles a committed T3 message after ACK loss and a SQLite reopen', async t => {
   const app = fixture(t);
   const input = incoming('om_lost', 'Do this once');

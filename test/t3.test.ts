@@ -70,7 +70,7 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15') {
         snapshotSequence: 13, historyCursor: 'first+/', hasMoreHistory: true,
         projection: {
           thread: { ...mainThread, worktreePath: '/worktree' },
-          runs: [{ id: 'r', status: 'running', ordinal: 3 }],
+          runs: [{ id: 'r', status: 'running', ordinal: 3, modelSelection: {instanceId: 'claude-work'} }],
           messages: [
             { id: 'new', threadId: 'thread', role: 'assistant', text: 'new', streaming: true, runId: 'r', createdAt: '2026-12-08T02:01:00Z', attachments: [committed] },
             { id: 'foreign', threadId: 'child', role: 'assistant', text: 'exclude', createdAt: time },
@@ -88,18 +88,21 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15') {
             ] },
             { type: 'approval_request', requestId: 'stale', prompt: 'Do not echo' },
             { type: 'command_execution', status: 'running', runId: 'r', input: token },
-            { type: 'reasoning', status: 'completed', runId: 'r', text: 'private reasoning' },
+            { id: 'thought', threadId: 'thread', type: 'reasoning', status: 'completed', runId: 'r', text: 'visible preview', textOmitted: true, streaming: false, startedAt: time, updatedAt: time },
+            { id: 'foreign-thought', threadId: 'child', type: 'reasoning', text: 'not local', streaming: true },
           ],
         },
       });
-    } else if (path === '/api/orchestration/threads/thread/history?view=conversation&cursor=first%2B%2F') {
+    } else if (path === '/api/orchestration/threads/thread/history?cursor=first%2B%2F') {
       send({ snapshotSequence: 13, hasMoreHistory: true, nextCursor: 'older', items: [], messages: [
         { id: 'older', threadId: 'thread', role: 'user', text: 'older', createdAt: time },
       ] });
-    } else if (path === '/api/orchestration/threads/thread/history?view=conversation&cursor=older') {
+    } else if (path === '/api/orchestration/threads/thread/history?cursor=older') {
       send({ snapshotSequence: 13, hasMoreHistory: false, nextCursor: null, items: [
         { sourceThreadId: 'thread', visibility: 'local', item: { messageId: 'oldest', type: 'assistant_message', text: 'oldest', startedAt: '2026-12-08T00:00:00Z' } },
         { sourceThreadId: 'thread', visibility: 'inherited', item: { messageId: 'inherited', type: 'assistant_message', text: 'leave out' } },
+        { sourceThreadId: 'thread', visibility: 'local', item: { id: 'old-thought', threadId: 'thread', type: 'reasoning', text: 'older visible thinking', streaming: false, startedAt: time } },
+        { sourceThreadId: 'thread', visibility: 'inherited', item: { id: 'inherited-thought', type: 'reasoning', text: 'leave out' } },
       ] });
     } else {
       res.writeHead(404).end();
@@ -160,7 +163,11 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15') {
           result({ relativeUrl: '/api/assets/mock.signature/shot.png', expiresAt: 2000 });
           break;
         case 'server.getConfig':
-          result({ providers: [{ instanceId: 'agy-personal', driver: 'antigravity', enabled: true, models: [{ slug: 'fallback' }, { slug: 'default', isDefault: true }] }] });
+          result({ providers: [{ instanceId: 'agy-personal', driver: 'antigravity', enabled: true, models: [{ slug: 'fallback' }, { slug: 'default', isDefault: true }] },{instanceId:'claude-work',driver:'claudeAgent',enabled:true}] });
+          break;
+        case 'orchestration.getTurnItem':
+          assert.deepEqual(payload,{threadId:'thread',itemId:'thought'});
+          result({item:{id:'thought',threadId:'thread',type:'reasoning',text:'full visible thinking',runId:'r',streaming:false,startedAt:time,updatedAt:time}});
           break;
         default:
           assert.fail(`unexpected RPC tag ${request.tag}`);
@@ -207,6 +214,8 @@ test('connects with a scoped ticket, normalizes history, and invalidates per-thr
   assert.equal(snapshot.sequence, 13);
   assert.deepEqual(snapshot.messages.map(message => message.id), ['oldest', 'older', 'new']);
   assert.equal(snapshot.messages[2]?.complete, false);
+  assert.equal(snapshot.messages[2]?.providerLabel,'Claude Code');
+  assert.deepEqual(snapshot.reasoning?.map(r=>[r.id,r.text,r.complete]),[['old-thought','older visible thinking',true],['thought','full visible thinking',true]]);
   assert.deepEqual(snapshot.requests.map(request => request.id), ['approval', 'question']);
   assert.deepEqual(snapshot.progress, ['命令进行中']);
   await waitFor(() => changes.includes('thread'));
@@ -215,6 +224,7 @@ test('connects with a scoped ticket, normalizes history, and invalidates per-thr
   assert(requests.some(frame => frame._tag === 'Ack' && frame.requestId === subscription?.id));
   await client.snapshot('thread');
   assert.equal(paths.filter(path => path.includes('/history?')).length, 2);
+  assert.equal(requests.filter(r=>r.tag==='orchestration.getTurnItem').length,1);
 });
 
 test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {

@@ -167,7 +167,10 @@ export class T3Client implements T3Port {
   #shellSequence?: number;
   #watchedThreads = new Map<string, number>();
   #projects = new Map<string, Json>();
-  #history = new Map<string, { cursor: string; messages: Json[] }>();
+  #history = new Map<string, { cursor: string; messages: Json[]; reasoning: Json[] }>();
+  #reasoningBodies = new Map<string, { revision: string; item: Json }>();
+  #providerLabels = new Map<string, string>();
+  #catalogReadAt = 0;
 
   constructor(options: Options) {
     this.#options = options;
@@ -466,30 +469,67 @@ export class T3Client implements T3Port {
     });
   }
 
-  async #historyMessages(path: string, threadId: string, snapshot: Json): Promise<Json[]> {
+  async #historyMessages(path: string, threadId: string, snapshot: Json): Promise<{messages: Json[]; reasoning: Json[]}> {
     const first = optional(snapshot.historyCursor);
     if (snapshot.hasMoreHistory !== true || !first) {
       this.#history.delete(threadId);
-      return [];
+      return {messages: [], reasoning: []};
     }
     const cached = this.#history.get(threadId);
-    if (cached?.cursor === first) return cached.messages;
+    if (cached?.cursor === first) return cached;
     const messages = new Map<string, Json>();
+    const reasoning = new Map<string, Json>();
     const seen = new Set<string>();
     let cursor: string | undefined = first;
     while (cursor) {
       if (seen.has(cursor)) throw new T3Error('history', 'server repeated a history cursor');
       seen.add(cursor);
-      const page = await this.#json(`${path}/history?view=conversation&cursor=${encodeURIComponent(cursor)}`, 'history');
+      const page = await this.#json(`${path}/history?cursor=${encodeURIComponent(cursor)}`, 'history');
       for (const message of [...localMessageRows(rows(page.items), threadId), ...rows(page.messages)]) {
         if (string(message.id)) messages.set(string(message.id), message);
+      }
+      for (const row of rows(page.items)) {
+        const item=record(row.item);
+        if(row.sourceThreadId===threadId&&row.visibility==='local'&&item.type==='reasoning'&&string(item.id))reasoning.set(string(item.id),item);
       }
       cursor = page.hasMoreHistory === true ? optional(page.nextCursor) : undefined;
       if (page.hasMoreHistory === true && !cursor) throw new T3Error('history', 'missing next history cursor');
     }
-    const result = [...messages.values()];
-    this.#history.set(threadId, { cursor: first, messages: result });
+    const result = {messages:[...messages.values()],reasoning:[...reasoning.values()]};
+    this.#history.set(threadId, { cursor: first, ...result });
     return result;
+  }
+
+  async #visibleReasoning(threadId: string, items: Json[], createdAt: string) {
+    const visible=new Map<string,Json>();
+    for(const item of items)if(item.type==='reasoning'&&string(item.id)&&(item.threadId===undefined||item.threadId===threadId))visible.set(string(item.id),item);
+    const result=[];
+    for(let item of visible.values()){
+      if(item.textOmitted===true){
+        const id=string(item.id),revision=string(item.updatedAt),cached=this.#reasoningBodies.get(id);
+        if(cached?.revision===revision)item=cached.item;
+        else try{
+          const full=record((await this.#rpc('orchestration.getTurnItem',{threadId,itemId:id})).item);
+          if(full.id===id&&full.type==='reasoning'&&full.threadId===threadId){
+            item=full;
+            if(full.streaming!==true){this.#reasoningBodies.set(id,{revision,item:full});if(this.#reasoningBodies.size>512)this.#reasoningBodies.delete(this.#reasoningBodies.keys().next().value!);}
+          }
+        }catch{/* Keep the visible preview and retry the full body next poll. */}
+      }
+      const text=string(item.text)+(item.textOmitted===true?'\n\n（思考内容暂未完整加载，稍后重试）':'');
+      if(text)result.push({id:string(item.id),runId:optional(item.runId),text,createdAt:string(item.startedAt)||string(item.updatedAt)||createdAt,complete:item.streaming!==true});
+    }
+    return result;
+  }
+
+  async #loadProviderLabels(): Promise<void> {
+    if(Date.now()-this.#catalogReadAt<60000)return;
+    try{
+      const config=await this.#rpc('server.getConfig',{});
+      const names:Record<string,string>={antigravity:'Agy',claudeAgent:'Claude Code',codex:'Codex'};
+      this.#providerLabels=new Map(rows(config.providers).map(p=>[string(p.instanceId),names[string(p.driver)]||string(p.displayName)||string(p.name)||string(p.driver)||string(p.instanceId)]));
+      this.#catalogReadAt=Date.now();
+    }catch{/* A catalog read failure must not stop conversation synchronization. */}
   }
 
   async snapshot(threadId: string): Promise<ThreadSnapshot> {
@@ -506,25 +546,33 @@ export class T3Client implements T3Port {
     if (!this.#projects.has(projectId)) await this.#shell();
     const thread = toThread(rawThread, this.#projects.get(projectId) ?? {});
     const history = await this.#historyMessages(path, threadId, data);
+    await this.#loadProviderLabels();
+    const runProviders=new Map(rows(projection.runs).map(run=>[string(run.id),string(record(run.modelSelection).instanceId)||string(run.providerInstanceId)]));
     const messages = new Map<string, ChatMessage>();
     for (const row of [
-      ...history,
+      ...history.messages,
       ...localMessageRows(rows(projection.visibleTurnItems), threadId),
       ...rows(projection.messages),
     ]) {
       const message = toMessage(row, threadId);
-      if (message) messages.set(message.id, message);
+      if (message) {
+        const instance=message.runId?runProviders.get(message.runId):undefined;
+        if(instance)message.providerLabel=this.#providerLabels.get(instance)||instance;
+        messages.set(message.id, message);
+      }
     }
     const runs = rows(projection.runs)
       .filter(run => activeRunStatuses.has(string(run.status)))
       .sort((left, right) => number(right.ordinal) - number(left.ordinal));
     const activeRunId = optional(runs[0]?.id);
     const turnItems = rows(projection.turnItems);
+    const localItems=rows(projection.visibleTurnItems).filter(row=>row.sourceThreadId===threadId&&row.visibility==='local').map(row=>record(row.item));
+    const reasoning=await this.#visibleReasoning(threadId,[...history.reasoning,...localItems,...turnItems],thread.createdAt);
     const requestItems = new Map(turnItems.map(item => [item.requestId, item]));
     const requests = rows(projection.runtimeRequests).flatMap(request =>
       toRequest(request, requestItems.get(request.id) ?? {}) ?? []);
     return {
-      thread, sequence, activeRunId, requests,
+      thread, sequence, activeRunId, requests, reasoning,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
     };

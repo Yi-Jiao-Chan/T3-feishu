@@ -35,7 +35,9 @@ export interface ThreadInfo {
 export interface ChatMessage {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
   runId?: string; complete: boolean; attachments: Attachment[];
+  providerLabel?: string;
 }
+export interface Reasoning { id: string; runId?: string; text: string; createdAt: string; complete: boolean }
 export interface Question {
   id: string; text: string; options: string[]; multiple: boolean;
 }
@@ -46,6 +48,7 @@ export interface PendingRequest {
 export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
   activeRunId?: string; sequence: number; progress: string[];
+  reasoning?: Reasoning[];
 }
 export interface Submission {
   commandId: string; messageId: string; text: string; attachments: Attachment[];

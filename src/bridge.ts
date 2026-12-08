@@ -286,15 +286,19 @@ export class Bridge {
   private async sync(binding:Binding):Promise<void>{
     const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowed(snapshot.thread))return;
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
-    const provider=snapshot.thread.provider.startsWith('antigravity')?'Agy':snapshot.thread.provider.startsWith('claude')?'Claude Code':snapshot.thread.provider.startsWith('codex')?'Codex':'AI';
     if(!binding.root_id&&snapshot.thread.title&&snapshot.thread.title!==binding.title){
       const group=this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
       if(group?.chat_id===binding.chat_id){try{await this.feishu.renameGroup(binding.chat_id,snapshot.thread.title);this.store.title(binding.thread_id,snapshot.thread.title)}catch(e){this.log('rename.deferred',{kind:errorCode(e)})}}
     }
+    for(const thought of snapshot.reasoning??[]){
+      if(thought.createdAt<binding.cutoff)continue;
+      const parts=splitText(thought.text);
+      for(let i=0;i<parts.length;i++)this.store.stage(`reasoning:${binding.thread_id}:${thought.id}:${i}`,target,card('思考过程',parts[i]!,[],undefined,{complete:thought.complete}));
+    }
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
       const parts=splitText(message.text);
-      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'Agy / T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'Mac · T3':`${provider} · T3`}));
+      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'Mac · T3':message.providerLabel?`${message.providerLabel} · T3`:'T3'}));
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
         if(Number(this.store.meta(`attachmentRetry:${key}`)??0)>Date.now())continue;
