@@ -229,11 +229,11 @@ const questionRequest: PendingRequest = {
 function questionClick(sent: Sent, id: string, form: Record<string,unknown>): CardClick {
   const doc=JSON.parse(sent.message.content);
   const fields=doc.body.elements.find((element:any)=>element.tag==='form').elements;
-  const token=fields.find((element:any)=>element.form_action_type==='submit').value.token;
+  const name=fields.find((element:any)=>element.form_action_type==='submit').name;
   const click=decodeCardClick({
     header:{event_id:id,app_id:appId},
     event:{operator:{open_id:owner},context:{open_chat_id:chat,open_message_id:sent.id},
-      action:{tag:'button',name:'submit',value:{token},form_value:form}},
+      action:{tag:'button',name,form_value:form}},
   },appId);
   assert(click);
   return click;
@@ -276,6 +276,11 @@ test('rejects missing, unknown or wrongly shaped select values without consuming
     await app.bridge.acceptClick(questionClick(sent,`cb_invalid_${index}`,{...valid,...change}));
     await app.bridge.tick();
   }
+  const click=questionClick(sent,'cb_name_binding',valid);
+  assert.equal(await app.bridge.acceptClick({...click,id:'cb_unauthorized',senderId:'ou_unknown'}),false);
+  await app.bridge.acceptClick({...click,id:'cb_wrong_message',messageId:'om_other'});
+  await app.bridge.acceptClick({...click,id:'cb_wrong_chat',chatId:'oc_other'});
+  await app.bridge.tick();
   assert.equal(app.t3.responses.length,0);
   assert.equal(app.t3.active.get('main')!.requests.length,1);
 });

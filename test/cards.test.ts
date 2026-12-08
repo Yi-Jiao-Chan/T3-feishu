@@ -38,10 +38,10 @@ test('preserves callback tokens for normal buttons and form submission', () => {
     {text:{tag:'plain_text',content:'A'},value:'option_0'},
     {text:{tag:'plain_text',content:'B'},value:'option_1'},
   ]);
-  assert.deepEqual(elements[2].value, {token:'answer-token'});
+  assert.equal(elements[2].value, undefined, 'Card 2.0 ignores this legacy field');
   assert.equal(elements[2].form_action_type, 'submit');
-  assert.equal(elements[2].name, 'submit');
-  assert.equal(elements[2].behaviors, undefined);
+  assert.equal(elements[2].name, 'submit_answer-token');
+  assert.deepEqual(elements[2].behaviors, [{type:'callback',value:{token:'answer-token'}}]);
 });
 
 test('choice questions use native selects and only open questions use text inputs', () => {

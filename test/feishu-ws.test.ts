@@ -8,7 +8,7 @@ import { decodeCardClick } from '../src/feishu.js';
 const quiet={loggerLevel:LoggerLevel.error,logger:{error(){},warn(){},info(){},debug(){},trace(){}}};
 const payload={schema:'2.0',header:{app_id:'cli_test',event_id:'click_1',event_type:'card.action.trigger'},event:{
   operator:{open_id:'ou_owner'},context:{open_chat_id:'oc_group',open_message_id:'om_question'},
-  action:{tag:'button',name:'submit',value:{token:'bridge_token'},form_value:{q0:'option_0',q1:['option_0','option_1']}},
+  action:{tag:'button',name:'submit_bridge_token',form_value:{q0:'option_0',q1:['option_0','option_1']}},
 }};
 function frame(type='card',bytes=Buffer.from(JSON.stringify(payload)),seq=0,sum=1){
   return {method:1,service:123,SeqID:42,LogID:67,headers:[

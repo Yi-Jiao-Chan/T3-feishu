@@ -112,6 +112,20 @@ test('shapes callback context, bridge token, form and stable event key', () => {
   assert.equal(decodeCardClick(cardEnvelope, 'cli_other'), undefined);
 });
 
+test('form submissions can carry the action token in the button name without action.value', () => {
+  const action={tag:'button',name:'submit_opaque_bridge_token',form_value:{q0:'option_0'}};
+  const event={...cardEnvelope.event,action};
+  assert.deepEqual(decodeCardClick(event,appId),{
+    ...decodeCardClick(cardEnvelope.event,appId),form:{q0:'option_0'},
+  });
+  assert.equal(decodeCardClick({...event,action:{...action,value:{token:'different'}}},appId),undefined);
+  assert.equal(decodeCardClick({...event,action:{...action,name:'submit_'}},appId),undefined);
+  assert.equal(decodeCardClick({...event,action:{...action,name:'submit_bad/token'}},appId),undefined);
+  assert.equal(decodeCardClick({...event,action:{...action,tag:'select_static'}},appId),undefined);
+  assert.equal(decodeCardClick({...event,action:{...action,form_value:undefined}},appId),undefined);
+  assert.equal(decodeCardClick({...event,app_id:'cli_other'},appId),undefined);
+});
+
 test('bot events require opt-in and never accept the bridge bot itself', () => {
   const event={sender:{sender_type:'bot',sender_id:{open_id:'ou_cli_bot'}},message:rootMessage};
   assert.equal(decodeMessage(event,appId,botId),undefined);
@@ -176,6 +190,25 @@ test('closes a socket that cannot connect before the startup deadline', async ()
   });
   await assert.rejects(gateway.start(async () => {}, async () => {}), /Feishu long connection failed/);
   assert.equal(closed, 1);
+});
+
+test('card callbacks show receipt or rejection instead of silently acknowledging dropped forms', async () => {
+  let options:Parameters<WSClient['start']>[0]|undefined;
+  let accepted=true,calls=0;
+  const gateway=new FeishuGateway(config,{
+    api:{request:async()=>({code:0,bot:{open_id:botId}})},
+    createSocket:callbacks=>({start:async value=>{options=value;callbacks.onReady()},close(){}}),
+  });
+  await gateway.start(async()=>{},async()=>{calls++;return accepted});
+  try{
+    const dispatch=(action:unknown)=>options!.eventDispatcher.invoke({...cardEnvelope,event:{...cardEnvelope.event,action}},{needCheck:false});
+    const action={tag:'button',name:'submit_opaque_bridge_token',form_value:{q0:'option_0'}};
+    assert.deepEqual(await dispatch(action),{toast:{type:'info',content:'已收到提交，正在处理。'}});
+    accepted=false;
+    assert.deepEqual(await dispatch(action),{toast:{type:'error',content:'未能接收提交：你没有操作权限。'}});
+    assert.deepEqual(await dispatch({...action,name:'submit'}),{toast:{type:'error',content:'未能接收提交，请等待卡片更新后重试。'}});
+    assert.equal(calls,2,'malformed forms never reach the bridge');
+  }finally{await gateway.close()}
 });
 
 type ApiRequest = Parameters<Client['request']>[0];

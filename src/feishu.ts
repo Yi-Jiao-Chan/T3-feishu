@@ -226,11 +226,17 @@ export function decodeCardClick(payload: unknown, appId: string): CardClick | un
   const senderId = identifier(object(event?.operator)?.open_id);
   const chatId = identifier(context?.open_chat_id ?? event?.open_chat_id);
   const messageId = identifier(context?.open_message_id ?? event?.open_message_id);
-  const token = identifier(object(action?.value)?.token);
+  const form = object(action?.form_value);
+  const valueToken = identifier(object(action?.value)?.token);
+  const buttonName = string(action?.name);
+  const nameToken = action?.tag === 'button' && form && buttonName.startsWith('submit_')
+    ? identifier(buttonName.slice('submit_'.length)) : '';
+  if (valueToken && nameToken && valueToken !== nameToken) return undefined;
+  const token = valueToken || nameToken;
   if (!senderId || !chatId || !messageId || !token) return undefined;
   const dedupe = eventId || createHash('sha256')
     .update(JSON.stringify([appId, string(event?.token) || token, senderId, messageId])).digest('hex');
-  return { id: `card:${dedupe}`, appId, senderId, chatId, messageId, token, form: object(action?.form_value) };
+  return { id: `card:${dedupe}`, appId, senderId, chatId, messageId, token, form };
 }
 
 function integer(value: unknown): number | undefined {
@@ -294,7 +300,7 @@ export class FeishuGateway implements FeishuPort {
     }), this.diagnostic));
   }
 
-  async start(onMessage: (message: Incoming) => Promise<void>, onClick: (click: CardClick) => Promise<void>) {
+  async start(onMessage: (message: Incoming) => Promise<void>, onClick: (click: CardClick) => Promise<boolean | void>) {
     if (this.stopConnection) throw new Error('Feishu long connection already started');
     const lifetime = new AbortController();
     let socket: ReturnType<typeof this.createSocket> | undefined;
@@ -319,10 +325,15 @@ export class FeishuGateway implements FeishuPort {
             decoded: !!click, actionTag: string(object(event?.action)?.tag),
             hasOperator: !!object(event?.operator), hasContext: !!object(event?.context),
             hasValue: !!object(object(event?.action)?.value), hasForm: !!object(object(event?.action)?.form_value),
+            hasName: !!string(object(event?.action)?.name),
           });
           // The bridge resolves this promise after persistence. The SDK then
           // acknowledges the callback while the queued work runs separately.
-          if (click && !lifetime.signal.aborted) await onClick(click);
+          if (!click || lifetime.signal.aborted) return {toast:{type:'error',content:'未能接收提交，请等待卡片更新后重试。'}};
+          const accepted = await onClick(click);
+          return {toast:accepted === false
+            ? {type:'error',content:'未能接收提交：你没有操作权限。'}
+            : {type:'info',content:'已收到提交，正在处理。'}};
         },
       });
       await new Promise<void>((resolve, reject) => {

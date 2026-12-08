@@ -56,8 +56,11 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
           placeholder:{tag:'plain_text',content:'输入回答'},max_length:1000,rows:1,auto_resize:true,max_rows:4});
       }
     });
+    // Card 2.0 drops the legacy top-level value on form buttons. Match
+    // FeiRelay's callback behavior and retain the token in the form button name.
     fields.push({tag:'button',text:{tag:'plain_text',content:buttons[0].label},type:'text',size:'small',
-      name:'submit',form_action_type:'submit',value:{token:buttons[0].token}});
+      name:`submit_${buttons[0].token}`,form_action_type:'submit',
+      behaviors:[{type:'callback',value:{token:buttons[0].token}}]});
     elements.push({tag:'form',name:'answers',elements:fields});
   } else if (buttons.length) {
     elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});

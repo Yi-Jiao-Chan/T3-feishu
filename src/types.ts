@@ -24,7 +24,7 @@ export interface CotDocument {
   status: 'inProgress' | 'completed' | 'failed' | 'interrupted'; items: CotItem[];
 }
 export interface FeishuPort {
-  start(onMessage: (message: Incoming) => Promise<void>, onClick: (click: CardClick) => Promise<void>): Promise<void>;
+  start(onMessage: (message: Incoming) => Promise<void>, onClick: (click: CardClick) => Promise<boolean | void>): Promise<void>;
   close(): Promise<void>;
   botId(): Promise<string>;
   createGroup(ownerId: string, title: string, uuid: string): Promise<string>;

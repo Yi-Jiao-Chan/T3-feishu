@@ -58,10 +58,11 @@ export class Bridge {
     this.store.accept('message',stableId('in',message.appId,message.id),message);
     // Only durable intake here. Platform ACK must not wait for T3 or Feishu I/O.
   }
-  async acceptClick(click:CardClick): Promise<void> {
-    if(click.appId!==this.config.feishu.appId || !this.config.feishu.allowedUsers.includes(click.senderId)) {this.log('card.ignored',{reason:'unauthorized'});return;}
+  async acceptClick(click:CardClick): Promise<boolean> {
+    if(click.appId!==this.config.feishu.appId || !this.config.feishu.allowedUsers.includes(click.senderId)) {this.log('card.ignored',{reason:'unauthorized'});return false;}
     const accepted=this.store.accept('action',stableId('click',click.appId,click.id),click);
     this.log('card.received',{accepted,messageId:click.messageId});
+    return true;
   }
   private authorized(event:Incoming|CardClick):boolean{
     if(event.appId!==this.config.feishu.appId)return false;
