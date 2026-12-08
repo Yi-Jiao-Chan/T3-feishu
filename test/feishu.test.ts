@@ -112,6 +112,22 @@ test('shapes callback context, bridge token, form and stable event key', () => {
   assert.equal(decodeCardClick(cardEnvelope, 'cli_other'), undefined);
 });
 
+test('bot events require opt-in and never accept the bridge bot itself', () => {
+  const event={sender:{sender_type:'bot',sender_id:{open_id:'ou_cli_bot'}},message:rootMessage};
+  assert.equal(decodeMessage(event,appId,botId),undefined);
+  assert.equal(decodeMessage(event,appId,botId,true)?.senderType,'bot');
+  assert.equal(decodeMessage({...event,sender:{sender_type:'bot',sender_id:{open_id:botId}}},appId,botId,true),undefined);
+});
+
+test('accepts CLI markdown posts and the native attachment zone key', () => {
+  const event=messageEnvelope({...rootMessage,message_type:'post',content:JSON.stringify({
+    zh_cn:{content:[[{tag:'md',text:'test **input**'}]]},files:[{key:'file_v3_cli',name:'example.txt'}],
+  })});
+  const result=decodeMessage(event,appId,botId);
+  assert.equal(result?.text,'test **input**');
+  assert.equal(result?.resources[0]?.key,'file_v3_cli');
+});
+
 test('registers the SDK long connection handlers and acknowledges only after persistence', async () => {
   let resolvePersistence!: () => void;
   const persistence = new Promise<void>(resolve => { resolvePersistence = resolve; });

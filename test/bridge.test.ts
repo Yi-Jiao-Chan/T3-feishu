@@ -50,6 +50,25 @@ const approval: PendingRequest = {
   title: '允许运行验证命令吗？', questions: [], decisions: ['accept', 'decline'], raw: {},
 };
 
+test('bot allowlist binds identity, group, mention and expiry; commands remain human-only', async t => {
+  const f=fixture(t);
+  f.bridge.config.feishu.allowedBots=[{openId:'ou_cli_bot',chatId:chat,expiresAt:new Date(Date.now()+60000).toISOString()}];
+  const base={...incoming('bot-input','only reply OK','ou_cli_bot'),senderType:'bot' as const,isPrivate:false,mentioned:true};
+  await f.bridge.accept({...base,id:'wrong-group',chatId:'oc_other'});
+  await f.bridge.accept({...base,id:'wrong-sender',senderId:'ou_other_bot'});
+  await f.bridge.accept({...base,id:'no-mention',mentioned:false});
+  await f.bridge.accept({...base,id:'private',isPrivate:true});
+  await f.bridge.accept({...base,id:'bind-command',text:'/bind another-thread'});
+  await f.bridge.accept(base);
+  await f.bridge.tick();
+  assert.equal(f.t3.submissions.length,1);
+  assert.equal(f.t3.submissions[0]?.submission.text,'only reply OK');
+  await f.bridge.accept({...base,id:'expired-in-queue'});
+  f.bridge.config.feishu.allowedBots[0]!.expiresAt='2000-01-01T00:00:00Z';
+  await f.bridge.tick();
+  assert.equal(f.t3.submissions.length,1);
+});
+
 class T3Stub implements T3Port {
   readonly active = new Map<string, ThreadSnapshot>([['main', thread('main')]]);
   readonly submissions: { threadId: string; submission: Submission }[] = [];

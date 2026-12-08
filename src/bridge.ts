@@ -39,7 +39,7 @@ export class Bridge {
     await this.feishu.close();await this.t3.close();
   }
   async accept(message:Incoming): Promise<void> {
-    if(message.appId===this.config.feishu.appId && !this.config.feishu.ownerId && message.isPrivate && this.config.feishu.pairingTokenFile){
+    if(message.senderType!=='bot'&&message.appId===this.config.feishu.appId && !this.config.feishu.ownerId && message.isPrivate && this.config.feishu.pairingTokenFile){
       const match=/^\/pair\s+(\S+)\s*$/.exec(message.text);
       if(match){
         const digest=(text:string)=>createHash('sha256').update(text).digest();
@@ -50,7 +50,7 @@ export class Bridge {
         }
       }
     }
-    if(message.appId!==this.config.feishu.appId || !this.config.feishu.allowedUsers.includes(message.senderId)) return;
+    if(!this.authorized(message))return;
     if(!message.id || message.text.length>48000 || message.resources.length>8) return;
     this.store.accept('message',stableId('in',message.appId,message.id),message);
     // Only durable intake here. Platform ACK must not wait for T3 or Feishu I/O.
@@ -58,6 +58,14 @@ export class Bridge {
   async acceptClick(click:CardClick): Promise<void> {
     if(click.appId!==this.config.feishu.appId || !this.config.feishu.allowedUsers.includes(click.senderId)) return;
     this.store.accept('action',stableId('click',click.appId,click.id),click);
+  }
+  private authorized(event:Incoming|CardClick):boolean{
+    if(event.appId!==this.config.feishu.appId)return false;
+    if('senderType' in event&&event.senderType==='bot'){
+      const m=event as Incoming;
+      return !m.isPrivate&&m.mentioned&&!!this.config.feishu.allowedBots?.some(b=>b.openId===m.senderId&&b.chatId===m.chatId&&Date.parse(b.expiresAt)>Date.now());
+    }
+    return this.config.feishu.allowedUsers.includes(event.senderId);
   }
   async tick(): Promise<void> {
     if(this.running || this.stopped)return;
@@ -67,7 +75,7 @@ export class Bridge {
       if(this.config.discovery.enabled&&this.config.feishu.ownerId){try{await this.discover(threads)}catch(e){this.log('discovery.deferred',{kind:errorCode(e)})}}
       for(const row of this.store.pending()) {
         const event=JSON.parse(row.payload) as Incoming|CardClick;
-        if(event.appId!==this.config.feishu.appId||!this.config.feishu.allowedUsers.includes(event.senderId)){this.store.state(row.id,'ignored');continue;}
+        if(!this.authorized(event)){this.store.state(row.id,'ignored');continue;}
         try {
           if(row.kind==='message') await this.handleMessage(row,threads); else await this.handleClick(row);
           const resolved=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state;
@@ -135,6 +143,9 @@ export class Bridge {
       if(!binding||!await this.feishu.isOwnerOnlyGroup(m.chatId,m.senderId)){this.store.state(row.id,'ignored');return;}
     }
     const text=m.text.trim(),[command,...args]=text.split(/\s+/);
+    // Delegated bots can submit plain prompts in one explicitly allowed group;
+    // pairing, commands, binding management and approval callbacks remain human-only.
+    if(m.senderType==='bot'&&(!binding||command?.startsWith('/'))){this.store.state(row.id,'ignored');return;}
     if(command==='/paired'){this.reply(row,target,'已绑定为 T3-feishu 所有者。之后在 Mac 新建的 T3 主会话会自动创建群。发送 /help 查看用法。');this.store.state(row.id,'done');return;}
     if(row.submission){
       const saved=this.store.meta(`operation:${row.id}`),op=saved?JSON.parse(saved) as Mutation:undefined;

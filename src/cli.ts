@@ -74,7 +74,7 @@ async function main():Promise<void>{
     execFileSync('systemctl',['--user','daemon-reload']);execFileSync('systemctl',['--user','enable','--now','t3-feishu.service']);print({installed:true});return;
   }
   const t3=new T3Client({origin:config.t3.origin,tokenFile:config.t3.tokenFile});
-  const feishu=new FeishuGateway({appId:config.feishu.appId,appSecret:readSecret(config.feishu.secretFile),domain:config.feishu.domain});
+  const feishu=new FeishuGateway({appId:config.feishu.appId,appSecret:readSecret(config.feishu.secretFile),domain:config.feishu.domain,allowBotMessages:!!config.feishu.allowedBots?.length});
   if(command==='doctor'){
     let ownerConfigured=!!config.feishu.ownerId;
     const stateFile=join(config.stateDirectory,'bridge.sqlite');

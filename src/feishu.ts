@@ -24,6 +24,7 @@ interface FeishuConfig {
   appId: string;
   appSecret: string;
   domain?: 'feishu' | 'lark';
+  allowBotMessages?: boolean;
 }
 
 type ApiRequest = Parameters<lark.Client['request']>[0];
@@ -93,14 +94,15 @@ function postBody(content: Json): Json | undefined {
   return Array.isArray(content.files) ? content : undefined;
 }
 
-export function decodeMessage(payload: unknown, appId: string, botId: string): Incoming | undefined {
+export function decodeMessage(payload: unknown, appId: string, botId: string, allowBotMessages=false): Incoming | undefined {
   const { event } = eventParts(payload, appId) ?? {};
   const sender = object(event?.sender);
   const senderId = identifier(object(sender?.sender_id)?.open_id);
   const message = object(event?.message);
   const id = identifier(message?.message_id);
   const chatId = identifier(message?.chat_id);
-  if (!senderId || sender?.sender_type !== 'user' || !id || !chatId ||
+  const fromBot=sender?.sender_type==='bot';
+  if (!senderId || senderId===botId || (sender?.sender_type !== 'user' && !(fromBot&&allowBotMessages)) || !id || !chatId ||
       (message?.chat_type !== 'p2p' && message?.chat_type !== 'group')) return undefined;
   const content = parseObject(message.content);
   if (!content) return undefined;
@@ -160,6 +162,7 @@ export function decodeMessage(payload: unknown, appId: string, botId: string): I
           const element = object(raw);
           switch (element?.tag) {
             case 'text':
+            case 'md':
             case 'code_block':
               line += string(element.text);
               break;
@@ -191,7 +194,7 @@ export function decodeMessage(payload: unknown, appId: string, botId: string): I
       for (const files of new Set([body.files, content.files])) {
         for (const raw of Array.isArray(files) ? files : []) {
           const file = object(raw);
-          if (file && file.is_folder !== true) addResource('file', file.file_key, file.file_name);
+          if (file && file.is_folder !== true) addResource('file', file.file_key??file.key, file.file_name??file.name);
         }
       }
       text = lines.join('\n');
@@ -206,6 +209,7 @@ export function decodeMessage(payload: unknown, appId: string, botId: string): I
   return {
     id, appId, senderId, chatId, rootId: identifier(message.root_id) || undefined,
     isPrivate: message.chat_type === 'p2p', mentioned, text, resources: [...resources.values()],
+    ...(fromBot?{senderType:'bot' as const}:{}),
   };
 }
 
@@ -262,11 +266,13 @@ export class FeishuGateway implements FeishuPort {
   private readonly timeoutMs: number;
   private readonly startupTimeoutMs: number;
   private readonly appId: string;
+  private readonly allowBotMessages: boolean;
   private botIdentity?: Promise<string>;
   private stopConnection?: () => void;
 
   constructor(config: FeishuConfig, deps: GatewayDependencies = {}) {
     this.appId = config.appId;
+    this.allowBotMessages = config.allowBotMessages === true;
     this.timeoutMs = deps.timeoutMs ?? API_TIMEOUT_MS;
     this.startupTimeoutMs = deps.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
     const settings = {
@@ -295,7 +301,7 @@ export class FeishuGateway implements FeishuPort {
       if (lifetime.signal.aborted) throw new Error('Feishu long connection closed');
       const dispatcher = new lark.EventDispatcher(quiet).register({
         'im.message.receive_v1': async (payload: unknown) => {
-          const message = decodeMessage(payload, this.appId, botId);
+          const message = decodeMessage(payload, this.appId, botId, this.allowBotMessages);
           if (message && !lifetime.signal.aborted) await onMessage(message);
         },
         'card.action.trigger': async (payload: unknown) => {

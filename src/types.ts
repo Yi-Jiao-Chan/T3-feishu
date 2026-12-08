@@ -4,6 +4,7 @@ export interface Resource { kind: 'image' | 'file'; key: string; name: string }
 export interface Incoming {
   id: string; appId: string; senderId: string; chatId: string; rootId?: string;
   isPrivate: boolean; mentioned: boolean; text: string; resources: Resource[];
+  senderType?: 'user' | 'bot';
 }
 export interface CardClick {
   id: string; appId: string; senderId: string; chatId: string; messageId: string;
