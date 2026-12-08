@@ -2,9 +2,9 @@
 
 在飞书里继续 Mac 客户端正在使用的远端 T3 Code 会话。桥接服务运行在 Linux 上，与 Mac 客户端连接同一个远端 T3 服务。飞书消息和卡片回调通过官方 SDK 长连接接收，无需公网回调地址。
 
-当前支持 T3 Code **0.1.15**、orchestration 协议 **2**、Node.js **22.16.0 或更高版本**。远端 T3 服务需要已经启动。使用 `service install` 时，Linux 需要可用的 systemd 用户服务。Mac 实机端到端验收尚未完成。
+当前支持 T3 Code **0.1.15**、orchestration 协议 **2**、Node.js **22.16.0 或更高版本**。远端 T3 服务需要已经启动。使用 `service install` 时，Linux 需要可用的 systemd 用户服务。
 
-真实联调结果和未覆盖的交互见 [验证记录](VALIDATION.md)。
+Mac 实机和飞书真实接口的验收结果见 [验证记录](VALIDATION.md)。
 
 ## 安装与配置
 
