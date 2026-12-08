@@ -167,6 +167,7 @@ class FeishuStub implements FeishuPort {
   async deleteReaction(messageId:string,reactionId:string) {
     this.reactions.push({messageId,removed:reactionId});
   }
+  async findReaction(_messageId:string,_emoji:string):Promise<string|undefined> { return undefined; }
   async send(target: Target, value: PlatformMessage, uuid: string) {
     this.attempts.push({ target, message: value, uuid });
     const existing = this.sent.get(uuid);

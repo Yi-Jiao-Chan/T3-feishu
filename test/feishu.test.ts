@@ -30,6 +30,24 @@ const cardEnvelope = {
   },
 };
 
+test('retains opaque reaction IDs and reconciles only the current app reaction',async()=>{
+  const calls:{url:string;method:string}[]=[];
+  const id='base64+/id==';
+  const gateway=new FeishuGateway(config,{api:{request:async request=>{
+    calls.push({url:request.url,method:request.method});
+    if(request.method==='POST')return {code:0,data:{reaction_id:id}};
+    if(request.method==='GET')return {code:0,data:{items:[
+      {reaction_id:'somebody_else',operator:{operator_type:'app',operator_id:'cli_other'}},
+      {reaction_id:id,operator:{operator_type:'app',operator_id:appId}},
+    ]}};
+    return {code:0};
+  }}});
+  assert.equal(await gateway.addReaction('om_input','OneSecond'),id);
+  assert.equal(await gateway.findReaction('om_input','OneSecond'),id);
+  await gateway.deleteReaction('om_input',id);
+  assert.equal(calls[2]?.url,'/open-apis/im/v1/messages/om_input/reactions/base64%2B%2Fid%3D%3D');
+});
+
 test('normalizes Feishu text, preserving unrelated mentions and unmatched placeholders', () => {
   const message = {
     ...rootMessage, content: JSON.stringify({ text: '@_user_1 ask @_user_10 @_user_2 and @_all' }),

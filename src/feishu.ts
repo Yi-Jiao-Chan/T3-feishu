@@ -64,6 +64,12 @@ function pathSegment(value: string): string {
   return value;
 }
 
+function reactionId(value: unknown): string {
+  const id=string(value);
+  // Feishu returns opaque base64-style IDs, including padding.
+  return id.length<=256 && /^[a-zA-Z0-9_+/=-]+$/.test(id) ? id : '';
+}
+
 function parseObject(value: unknown): Json | undefined {
   if (typeof value !== 'string' || value.length > MAX_EVENT_CONTENT) return undefined;
   try {
@@ -451,14 +457,39 @@ export class FeishuGateway implements FeishuPort {
       method:'POST',url:`${IM}/messages/${pathSegment(messageId)}/reactions`,
       data:{reaction_type:{emoji_type:emoji}},signal:AbortSignal.timeout(2000),
     });
-    return this.outputId(operation,result,'reaction_id');
+    const id=reactionId(object(result.data)?.reaction_id);
+    if(!id)throw new UncertainWriteError(`Feishu ${operation}`);
+    return id;
   }
 
-  async deleteReaction(messageId: string, reactionId: string): Promise<void> {
+  async deleteReaction(messageId: string, id: string): Promise<void> {
+    if(!reactionId(id))throw new Error('Feishu reaction identifier is invalid');
     await this.json('delete message reaction',{
-      method:'DELETE',url:`${IM}/messages/${pathSegment(messageId)}/reactions/${pathSegment(reactionId)}`,
+      method:'DELETE',url:`${IM}/messages/${pathSegment(messageId)}/reactions/${encodeURIComponent(id)}`,
       signal:AbortSignal.timeout(2000),
     });
+  }
+
+  async findReaction(messageId: string, emoji: string): Promise<string | undefined> {
+    let pageToken: string | undefined;
+    const signal=AbortSignal.timeout(2000);
+    do{
+      const result=await this.json('read message reactions',{
+        method:'GET',url:`${IM}/messages/${pathSegment(messageId)}/reactions`,signal,
+        params:{reaction_type:emoji,page_size:50,page_token:pageToken},
+      });
+      const data=object(result.data);
+      for(const raw of Array.isArray(data?.items)?data.items:[]){
+        const item=object(raw), operator=object(item?.operator);
+        if(operator?.operator_type==='app'&&operator.operator_id===this.appId){
+          const id=reactionId(item?.reaction_id);
+          if(id)return id;
+        }
+      }
+      const next=data?.has_more===true?string(data.page_token):'';
+      if(!next||next===pageToken)return;
+      pageToken=next;
+    }while(!signal.aborted);
   }
 
   async createCot(target: Target, origin?: string): Promise<CotMessage> {

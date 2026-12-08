@@ -3,6 +3,9 @@ import type { Binding, Store } from './store.js';
 import type { FeishuPort, Incoming, QueueAction, QueueRun, ThreadSnapshot } from './types.js';
 
 export const queueCardKey = (threadId: string, runId: string) => `queue:${threadId}:${runId}`;
+interface ReactionReceipt {
+  emoji?: string; id?: string; changing?: true; pendingEmoji?: string; retryReadAt?: number;
+}
 
 export function queueActions(snapshot: ThreadSnapshot, run: QueueRun, origin: Incoming):
     {label: string; action: QueueAction}[] {
@@ -55,7 +58,9 @@ export class QueueFeedback {
       }));
       this.store.stage(key,target,card(title,detail,buttons,undefined,{statusOnly:true}));
       const reactionKey=`queueReaction:${origin.id}`, current=this.reaction(reactionKey);
-      if(!current?.changing&&(current?.emoji??'')!==emoji)this.reactions.set(reactionKey,{messageId:origin.id,emoji});
+      if(current?.changing ? (current.retryReadAt??0)<=Date.now() : (current?.emoji??'')!==emoji){
+        this.reactions.set(reactionKey,{messageId:origin.id,emoji});
+      }
       else this.reactions.delete(reactionKey);
     }
   }
@@ -69,7 +74,7 @@ export class QueueFeedback {
     return replyDelivered?'CheckMark':'OnIt';
   }
 
-  private reaction(key: string): {emoji?: string; id?: string; changing?: true} | undefined {
+  private reaction(key: string): ReactionReceipt | undefined {
     const value=this.store.meta(key);
     return value?JSON.parse(value):undefined;
   }
@@ -79,10 +84,22 @@ export class QueueFeedback {
     for(const [key,{messageId,emoji}] of this.reactions){
       if(Date.now()>=deadline)break;
       this.reactions.delete(key);
-      const previous=this.reaction(key);
-      if(previous?.changing||(previous?.emoji??'')===emoji)continue;
+      let previous=this.reaction(key);
+      if(previous?.changing){
+        this.store.setMeta(key,JSON.stringify({...previous,retryReadAt:Date.now()+30000}));
+        try{
+          const candidates=new Set([previous.pendingEmoji??'OneSecond',previous.emoji]);
+          for(const candidate of candidates){
+            if(!candidate)continue;
+            const id=await this.feishu.findReaction(messageId,candidate);
+            if(id){previous={emoji:candidate,id};this.store.setMeta(key,JSON.stringify(previous));break;}
+          }
+        }catch(error){this.log('reaction.read-deferred',{kind:errorCode(error)});}
+        if(previous.changing)continue;
+      }
+      if((previous?.emoji??'')===emoji)continue;
       // A crash or ambiguous Feishu write must not resend the same reaction.
-      this.store.setMeta(key,JSON.stringify({...previous,changing:true}));
+      this.store.setMeta(key,JSON.stringify({...previous,changing:true,pendingEmoji:emoji,retryReadAt:Date.now()+5000}));
       try{
         if(previous?.id)await this.feishu.deleteReaction(messageId,previous.id);
         const id=emoji?await this.feishu.addReaction(messageId,emoji):undefined;

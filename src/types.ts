@@ -35,6 +35,7 @@ export interface FeishuPort {
   update(messageId: string, message: PlatformMessage): Promise<void>;
   addReaction(messageId: string, emoji: string): Promise<string>;
   deleteReaction(messageId: string, reactionId: string): Promise<void>;
+  findReaction(messageId: string, emoji: string): Promise<string | undefined>;
   download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array>;
   upload(kind: 'image' | 'file', bytes: Uint8Array, name: string): Promise<string>;
   isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean>;
