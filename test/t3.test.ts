@@ -367,6 +367,33 @@ test('does not cache an omitted or mismatched reasoning body and retries the sam
   assert.equal(requests.filter(r=>r.tag==='orchestration.getTurnItem').length,4);
 });
 
+test('hides the Agy goal completion trailer from the mirrored reply and preserves literal examples',async t=>{
+  const trailer='<!-- GOAL_COMPLETE -->';
+  const fenced=['```html',trailer,'```'].join('\n');
+  const message=(id:string,runId:string,role:string,text:string)=>({id,threadId:'thread',runId,role,text,createdAt:time,streaming:false});
+  const {client}=await mock(t,3000,'0.1.15',{
+    providerThreads:[{id:'agy-thread',driver:'antigravity'}],
+    runs:[
+      {id:'goal',userMessageId:'goal-input',providerThreadId:'agy-thread',status:'completed'},
+      {id:'ordinary',userMessageId:'ordinary-input',providerThreadId:'agy-thread',status:'completed'},
+    ],
+    messages:[
+      message('goal-input','goal','user',`/goal Explain ${trailer}`),
+      message('with-trailer','goal','assistant',`T3_FEISHU_GOAL_OK\r\n\r\n${trailer}\n`),
+      message('fenced-example','goal','assistant',fenced),
+      message('trailer-only','goal','assistant',trailer),
+      message('ordinary-input','ordinary','user','Show a comment'),
+      message('ordinary-output','ordinary','assistant',`Example\n${trailer}`),
+    ],
+  });
+  const byId=new Map((await client.snapshot('thread')).messages.map(item=>[item.id,item.text]));
+  assert.equal(byId.get('with-trailer'),'T3_FEISHU_GOAL_OK');
+  assert.equal(byId.get('goal-input'),`/goal Explain ${trailer}`);
+  assert.equal(byId.get('fenced-example'),fenced);
+  assert.equal(byId.get('trailer-only'),'目标已完成');
+  assert.equal(byId.get('ordinary-output'),`Example\n${trailer}`);
+});
+
 test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {
   const { client, requests, uploads } = await mock(t);
   const snapshot = await client.snapshot('thread');

@@ -617,7 +617,8 @@ export class T3Client implements T3Port {
     const thread = toThread(rawThread, this.#projects.get(projectId) ?? {});
     const history = await this.#historyProjection(path, threadId, data);
     await this.#loadProviderLabels();
-    const runProviders=new Map(rows(projection.runs).map(run=>[string(run.id),string(record(run.modelSelection).instanceId)||string(run.providerInstanceId)]));
+    const projectedRuns = rows(projection.runs);
+    const runProviders=new Map(projectedRuns.map(run=>[string(run.id),string(record(run.modelSelection).instanceId)||string(run.providerInstanceId)]));
     const messages = new Map<string, ChatMessage>();
     for (const row of [
       ...history.messages,
@@ -631,7 +632,21 @@ export class T3Client implements T3Port {
         messages.set(message.id, message);
       }
     }
-    const runs = rows(projection.runs)
+    const agyThreads = new Set(rows(projection.providerThreads).filter(value => value.driver === 'antigravity').map(value => value.id));
+    const completedGoalRuns = new Set(projectedRuns.filter(run => {
+      if (run.status !== 'completed' || !agyThreads.has(run.providerThreadId)) return false;
+      const input = messages.get(string(run.userMessageId));
+      return input?.role === 'user' && input.attachments.length === 0 && /^\/goal\s+\S/u.test(input.text.trim());
+    }).map(run => string(run.id)));
+    for (const message of messages.values()) {
+      if (message.role === 'assistant' && message.complete && message.runId && completedGoalRuns.has(message.runId)) {
+        // Agy appends this completion marker as a trailing HTML comment. Feishu card
+        // markdown escapes it, so omit it from the display projection before splitting.
+        const visible = message.text.replace(/(?:^|\r?\n)<!-- GOAL_COMPLETE -->[ \t\r\n]*$/u, '');
+        if (visible !== message.text) message.text = visible.trimEnd() || '目标已完成';
+      }
+    }
+    const runs = projectedRuns
       .filter(run => activeRunStatuses.has(string(run.status)))
       .sort((left, right) => number(right.ordinal) - number(left.ordinal));
     const activeRunId = optional(runs[0]?.id);
@@ -682,7 +697,7 @@ export class T3Client implements T3Port {
       if (items) items.push(cot);
       else itemsByRun.set(runId,[cot]);
     }
-    const cotRuns:CotDocument[]=rows(projection.runs).filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').map(run=>{
+    const cotRuns:CotDocument[]=projectedRuns.filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').map(run=>{
       const runId=string(run.id),createdAt=string(run.requestedAt)||string(run.startedAt)||thread.createdAt;
       const items=itemsByRun.get(runId)??[];
       items.sort((a,b)=>a.timestamp-b.timestamp);
