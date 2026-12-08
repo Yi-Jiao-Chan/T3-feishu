@@ -6,9 +6,23 @@ import { Store, stableId, type Binding, type Inbox } from './store.js';
 import { answeredCard, card, errorCode, splitText } from './cards.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type Submission, type Attachment, type Target } from './types.js';
+import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type Submission, type Attachment, type Target, type ChatMessage } from './types.js';
 
-const HELP = 'Mac 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
+const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
+
+function managedGroupName(thread:ThreadInfo):string {
+  const title=thread.title.trim().replace(/^(?:(?:📌\s*)?🤖\s*)+/u,'')||'T3 会话';
+  return `${thread.settled?'':'📌 '}🤖 ${title}`;
+}
+
+function contextWindowText(window:ChatMessage['contextWindow']):string|undefined {
+  if(!window)return;
+  const {usedTokens,maxTokens}=window;
+  const format=(value:number)=>value.toLocaleString('en-US');
+  if(usedTokens!==undefined&&maxTokens!==undefined)return `上下文 ${format(usedTokens)} / ${format(maxTokens)} tokens`;
+  if(maxTokens!==undefined)return `上下文窗口 ${format(maxTokens)} tokens`;
+  if(usedTokens!==undefined)return `上下文已用 ${format(usedTokens)} tokens`;
+}
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
@@ -68,7 +82,7 @@ export class Bridge {
     // Only durable intake here. Platform ACK must not wait for T3 or Feishu I/O.
   }
   async acceptClick(click:CardClick): Promise<boolean> {
-    if(click.appId!==this.config.feishu.appId || !this.config.feishu.allowedUsers.includes(click.senderId)) {this.log('card.ignored',{reason:'unauthorized'});return false;}
+    if(!this.authorized(click)) {this.log('card.ignored',{reason:'unauthorized'});return false;}
     const accepted=this.store.accept('action',stableId('click',click.appId,click.id),click);
     this.log('card.received',{accepted,messageId:click.messageId});
     return true;
@@ -79,7 +93,14 @@ export class Bridge {
       const m=event as Incoming;
       return !m.isPrivate&&m.mentioned&&!!this.config.feishu.allowedBots?.some(b=>b.openId===m.senderId&&b.chatId===m.chatId&&Date.parse(b.expiresAt)>Date.now());
     }
-    return this.config.feishu.allowedUsers.includes(event.senderId);
+    if(this.config.feishu.allowedUsers.includes(event.senderId))return true;
+    if('resources' in event){
+      return !event.isPrivate&&event.mentioned&&!event.text.trimStart().startsWith('/')&&
+        this.store.isAllowedGroupMember(event.chatId,event.senderId);
+    }
+    const action=this.store.getAction(event.token);
+    return !!action&&action.chat_id===event.chatId&&this.store.isAllowedGroupMember(event.chatId,event.senderId)&&
+      (JSON.parse(action.payload) as {queue?:QueueAction}).queue?.kind==='steer';
   }
   async tick(): Promise<void> {
     if(this.running || this.stopped)return;
@@ -136,14 +157,14 @@ export class Bridge {
       // Platform group creation has a bounded idempotency window. Never blindly recreate an old unknown group.
       if(group.state==='needs-review')continue;
       if(group.state==='unknown' && Date.now()-Date.parse(group.created_at)>50*60000){this.store.groupState(thread.id,'needs-review');continue;}
+      const name=managedGroupName(snap.thread);
       let chatId=group.chat_id;
       if(!chatId){
         this.store.groupState(thread.id,'creating');
-        try{chatId=await this.feishu.createGroup(this.config.feishu.ownerId,thread.title||'T3 会话',group.nonce);this.store.groupState(thread.id,'created',chatId)}
+        try{chatId=await this.feishu.createGroup(this.config.feishu.ownerId,name,group.nonce);this.store.groupState(thread.id,'created',chatId)}
         catch(e){this.store.groupState(thread.id,'unknown');throw e}
       }
-      this.store.bind(thread.id,{chatId},thread.title,thread.createdAt);
-      this.store.stage(`welcome:${thread.id}`,{chatId},card('T3 会话已连接','可在这里继续同一个远端会话。发送 `/help` 查看用法。'));
+      this.store.bind(thread.id,{chatId},group.chat_id||group.state==='unknown' ? snap.thread.title : name,thread.createdAt);
       }catch(e){this.store.setMeta(`discoverRetry:${thread.id}`,String(Date.now()+30000));this.log('discovery.thread.deferred',{kind:errorCode(e)});}
     }
   }
@@ -160,6 +181,16 @@ export class Bridge {
     // Delegated bots can submit plain prompts in one explicitly allowed group;
     // pairing, commands, binding management and approval callbacks remain human-only.
     if(m.senderType==='bot'&&(!binding||command?.startsWith('/'))){this.store.state(row.id,'ignored');return;}
+    if(command==='/allow'){
+      if(m.senderType==='bot'||m.senderId!==this.config.feishu.ownerId||m.isPrivate){this.store.state(row.id,'ignored');return;}
+      if(text==='/allow'&&m.mentioned&&m.allowTarget&&/^ou_[\w-]+$/.test(m.allowTarget)&&m.allowTarget!==m.senderId&&!m.resources.length){
+        this.store.allowGroupMember(m.chatId,m.allowTarget);
+        this.reply(row,target,'已授权该成员在本群及其话题中 @ 机器人提交任务，并为自己的排队消息追加引导。');
+      }else{
+        this.reply(row,target,'请在群里发送 `@机器人 /allow @成员`，每次授权一人。');
+      }
+      this.store.state(row.id,'done');return;
+    }
     if(command==='/paired'){this.reply(row,target,'已绑定为 T3-feishu 所有者。之后在 Mac 新建的 T3 主会话会自动创建群。发送 /help 查看用法。');this.store.state(row.id,'done');return;}
     if(row.submission){
       const saved=this.store.meta(`operation:${row.id}`),op=saved?JSON.parse(saved) as Mutation:undefined;
@@ -189,7 +220,10 @@ export class Bridge {
       const id=stableId('new',row.id);
       await this.operation(row,{kind:'create',project,id,title:args.slice(1).join(' ')||'飞书任务',target,createdAt:new Date().toISOString()});return;
     }
-    if(!binding){this.reply(row,target,'此处还未绑定 T3 会话。发送 /sessions 选择会话，再用 /bind <ID> 绑定。');this.store.state(row.id,'done');return;}
+    if(!binding){
+      if(this.config.feishu.allowedUsers.includes(m.senderId))this.reply(row,target,'此处还未绑定 T3 会话。发送 /sessions 选择会话，再用 /bind <ID> 绑定。');
+      this.store.state(row.id,'done');return;
+    }
     const snap=await this.t3.snapshot(binding.thread_id);
     if(!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
     if(command==='/status'){this.reply(row,target,`${snap.thread.title}\n${snap.activeRunId?'执行中':'空闲'} · 待处理请求 ${snap.requests.length}${heldQueueNote(snap)}`);this.store.state(row.id,'done');return;}
@@ -359,9 +393,11 @@ export class Bridge {
         for(const item of items)if(item.messageId&&stagedIds.has(item.messageId))commentary.add(item.messageId);
       }
     }
-    if(!binding.root_id&&snapshot.thread.title&&snapshot.thread.title!==binding.title){
-      const group=this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
-      if(group?.chat_id===binding.chat_id){try{await this.feishu.renameGroup(binding.chat_id,snapshot.thread.title);this.store.title(binding.thread_id,snapshot.thread.title)}catch(e){this.log('rename.deferred',{kind:errorCode(e)})}}
+    const group=this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
+    const managedGroup=!binding.root_id&&group?.chat_id===binding.chat_id;
+    const groupName=managedGroupName(snapshot.thread);
+    if(managedGroup&&groupName!==binding.title){
+      try{await this.feishu.renameGroup(binding.chat_id,groupName);this.store.title(binding.thread_id,groupName)}catch(e){this.log('rename.deferred',{kind:errorCode(e)})}
     }
     for(const thought of snapshot.reasoning??[]){
       if(thought.createdAt<binding.cutoff)continue;
@@ -369,10 +405,40 @@ export class Bridge {
       const parts=splitText(thought.text);
       for(let i=0;i<parts.length;i++)this.store.stage(`reasoning:${binding.thread_id}:${thought.id}:${i}`,target,card('思考过程',parts[i]!,[],undefined,{complete:thought.complete}));
     }
+    const replyRuns=new Map(snapshot.queueRuns?.map(run=>[run.id,run]));
+    const mentionedRuns=new Set<string>();
+    const replyMentionsSince=this.store.meta('replyMentionsSince')!;
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
       const parts=commentary.has(message.id)?[]:splitText(message.text);
-      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'Mac · T3':message.providerLabel?`${message.providerLabel} · T3`:'T3'}),message.role==='assistant'&&message.runId?cotKeys.get(message.runId):undefined);
+      const input=message.role==='user';
+      const run=message.runId?replyRuns.get(message.runId):undefined;
+      let mention:string|undefined;
+      if(!input&&parts.length&&message.complete&&run?.status==='completed'&&!mentionedRuns.has(run.id)){
+        mentionedRuns.add(run.id);
+        if(message.createdAt>=replyMentionsSince){
+          const origin=this.queue.origin(binding,run.userMessageId);
+          mention=origin?.senderId;
+          if(!this.store.isOrigin(run.userMessageId)&&managedGroup)mention=this.config.feishu.ownerId;
+        }
+      }
+      let context=contextWindowText(message.contextWindow);
+      if(!input&&message.runId){
+        const key=`replyContext:${binding.thread_id}:${message.runId}`;
+        const saved=this.store.meta(key);
+        // A provider-thread context snapshot disappears from older runs once
+        // a newer turn starts. Keep the observation with its original run.
+        if(context&&message.complete&&context!==saved)this.store.setMeta(key,context);
+        context??=saved;
+      }
+      const source=input?'用户消息 · T3':[message.providerLabel,message.model,
+        message.effort?`思考强度 ${message.effort}`:undefined,context,'T3'].filter(Boolean).join(' · ');
+      const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
+      const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
+      for(let i=0;i<parts.length;i++){
+        this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,
+          card(label,parts[i]!,[],undefined,{source,mention:i===0?mention:undefined}),cotKey);
+      }
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
         if(Number(this.store.meta(`attachmentRetry:${key}`)??0)>Date.now())continue;

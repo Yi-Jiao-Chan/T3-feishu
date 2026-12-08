@@ -13,9 +13,22 @@ test('escapes native tags in markdown while retaining generated footer markup', 
   assert.equal(render('Agy / T3 回复', 'legacy').body.elements[2].content, "<font color='grey'>T3</font>");
 });
 
+test('uses the same footer layout for user messages and replies and keeps native quote markers',()=>{
+  const text='介绍如下\n\n> 第一段 <at id=all></at>\n>\n> **第二段** A > B\n\n```sh\n> file\n```';
+  const reply=render('T3 回复',text,[],undefined,{source:'Agy · gemini-4-hydrogen · T3',mention:'ou_recipient'});
+  const input=render('用户消息',text);
+  assert.equal(reply.body.elements[0].content,
+    '介绍如下\n\n> 第一段 &lt;at id=all&gt;&lt;/at&gt;\n>\n> **第二段** A &gt; B\n\n```sh\n&gt; file\n```');
+  assert.deepEqual(input.body.elements.map((element:any)=>element.tag),['markdown','hr','markdown']);
+  assert.deepEqual(input.body.elements[1],reply.body.elements[1]);
+  assert.match(input.body.elements[2].content,/用户消息 · T3/);
+  assert.match(reply.body.elements[2].content,/发送给：<\/font><at id="ou_recipient"><\/at>/);
+  assert(!render('T3 回复','hi',[],undefined,{mention:'all'}).body.elements[2].content.includes('<at'));
+});
+
 test('Mac attachment references keep their labels without becoming invalid Feishu image keys', () => {
   const text='只回复 MAC_ATTACH_OK [说明 (1).txt](t3-context://v1/file/file_id) ![截图.png](t3-context://v1/image/image_id) [website](https://example.com) ![native](img_valid)';
-  const doc=render('Mac / T3 输入',text);
+  const doc=render('用户消息',text);
   assert.equal(doc.body.elements[0].content,'只回复 MAC_ATTACH_OK 说明 (1).txt 截图.png [website](https://example.com) ![native](img_valid)');
   const nested=render('需要回答','Question',[],undefined,{details:'![带\\]括号.png](t3-context://v1/image/image_id)'});
   assert.equal(nested.body.elements[2].elements[0].content,'带\\]括号.png');

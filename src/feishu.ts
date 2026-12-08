@@ -123,6 +123,7 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
   let mentioned = false;
   const mentions = new Map<string, string>();
   const namesById = new Map<string, string>();
+  const usersByKey = new Map<string, string>();
   for (const raw of Array.isArray(message.mentions) ? message.mentions : []) {
     const mention = object(raw);
     const key = string(mention?.key);
@@ -136,6 +137,7 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
       const label = name ? `@${name}` : key;
       mentions.set(key, label);
       if (actorId) namesById.set(actorId, label);
+      if (/^ou_[\w-]+$/.test(actorId)) usersByKey.set(key,actorId);
     }
   }
 
@@ -152,11 +154,17 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
   };
 
   let text = '';
+  let allowTarget: string | undefined;
   switch (message.message_type) {
-    case 'text':
+    case 'text': {
+      const raw = string(content.text);
+      const command = raw.replace(/@_user_\d+\b/g,key=>mentions.get(key)===''?'':key).trim();
+      const grant = /^\/allow\s+(@_user_\d+)$/.exec(command);
+      if (mentioned && command!==raw.trim() && grant) allowTarget=usersByKey.get(grant[1]!);
       // Match whole placeholders, so @_user_1 never strips part of @_user_10.
-      text = string(content.text).replace(/@(?:_user_\d+|_all)\b/g, key => mentions.get(key) ?? key);
+      text = allowTarget?'/allow':raw.replace(/@(?:_user_\d+|_all)\b/g, key => mentions.get(key) ?? key);
       break;
+    }
     case 'image':
       addResource('image', content.image_key, content.file_name);
       break;
@@ -222,6 +230,7 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
   return {
     id, appId, senderId, chatId, rootId: identifier(message.root_id) || undefined,
     isPrivate: message.chat_type === 'p2p', mentioned, text, resources: [...resources.values()],
+    ...(allowTarget?{allowTarget}:{}),
     ...(fromBot?{senderType:'bot' as const}:{}),
   };
 }

@@ -225,8 +225,8 @@ test('connects with a scoped ticket, normalizes history, and invalidates per-thr
   client.onChange(threadId => changes.push(threadId));
   await client.connect();
   assert.deepEqual(await client.threads(), [
-    { id: 'thread', title: 'Main', projectId: 'project', provider: 'agy-personal', cwd: '/workspace', parentId: undefined, createdAt: time, archived: false, sideChat: false },
-    { id: 'archived', title: 'Main', projectId: 'project', provider: 'agy-personal', cwd: '/workspace', parentId: undefined, createdAt: time, archived: true, sideChat: false },
+    { id: 'thread', title: 'Main', projectId: 'project', provider: 'agy-personal', cwd: '/workspace', parentId: undefined, createdAt: time, archived: false, sideChat: false, settled:false },
+    { id: 'archived', title: 'Main', projectId: 'project', provider: 'agy-personal', cwd: '/workspace', parentId: undefined, createdAt: time, archived: true, sideChat: false, settled:false },
   ]);
   const snapshot = await client.snapshot('thread');
   assert.equal(snapshot.thread.cwd, '/worktree');
@@ -247,6 +247,29 @@ test('connects with a scoped ticket, normalizes history, and invalidates per-thr
   await client.snapshot('thread');
   assert.equal(paths.filter(path => path.includes('/history?')).length, 2);
   assert.equal(requests.filter(r=>r.tag==='orchestration.getTurnItem').length,1);
+});
+
+test('projects reply settings and the context window of the corresponding run',async t=>{
+  const {client}=await mock(t,3000,'0.1.15',{
+    thread:{...mainThread,settledOverride:'settled',modelSelection:{instanceId:'agy-personal',model:'switch-later'}},
+    runs:[
+      {id:'older',ordinal:1,status:'completed',startedAt:time,providerThreadId:'pt',modelSelection:{instanceId:'agy-personal',model:'old'}},
+      {id:'latest',ordinal:2,status:'completed',startedAt:time,providerThreadId:'pt',modelSelection:{instanceId:'agy-personal',model:'new',options:[{id:'thought_level',value:'low'}]}},
+      {id:'older-other',ordinal:3,status:'completed',startedAt:time,providerThreadId:'other',modelSelection:{instanceId:'claude-work',model:'glm'}},
+    ],
+    attempts:[{runId:'older-other',providerTurnId:'pt-turn'}],
+    providerTurns:[{id:'pt-turn',ordinal:1,tokenUsage:{usedTokens:100,maxTokens:200}}],
+    providerThreads:[{id:'pt',contextUsage:{usedTokens:25,maxTokens:1500}}],
+    messages:['older','latest','older-other'].map(runId=>({id:'r-'+runId,runId,role:'assistant',text:'reply',createdAt:time})),
+  });
+  const snapshot=await client.snapshot('thread');
+  assert.equal(snapshot.thread.settled,true);
+  const selected=snapshot.messages.filter(m=>m.id.startsWith('r-'));
+  assert.deepEqual(selected.map(m=>[m.model,m.effort,m.contextWindow]),[
+    ['old',undefined,undefined],
+    ['new','low',{usedTokens:25,maxTokens:1500}],
+    ['glm',undefined,{usedTokens:100,maxTokens:200}],
+  ]);
 });
 
 test('reads completed question answers from T3 and maps native option values back to labels',async t=>{

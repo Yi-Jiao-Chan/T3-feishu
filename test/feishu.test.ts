@@ -66,6 +66,19 @@ test('normalizes Feishu text, preserving unrelated mentions and unmatched placeh
   assert.equal(decodeMessage(messageEnvelope(message), 'cli_other', botId), undefined);
 });
 
+test('parses /allow only with real structured mentions of the bot and one member',()=>{
+  const mentions=[
+    {key:'@_user_1',id:{open_id:botId}},
+    {key:'@_user_2',id:{open_id:'ou_member'}},
+  ];
+  const parse=(text:string)=>decodeMessage(messageEnvelope({...rootMessage,mentions,content:JSON.stringify({text})}),appId,botId);
+  assert.equal(parse('@_user_1 /allow @_user_2')?.allowTarget,'ou_member');
+  assert.equal(parse('@_user_1 /allow @_user_2')?.text,'/allow');
+  for(const text of ['/allow @_user_2','@_user_1 /allow @fake','@_user_1 /allow @_user_2 @_all','@_user_1 /allow @_user_2 extra']){
+    assert.equal(parse(text)?.allowTarget,undefined);
+  }
+});
+
 test('normalizes localized posts with inline images and separate file attachments', () => {
   const content = {
     zh_cn: { title: 'Summary', content_v2: [

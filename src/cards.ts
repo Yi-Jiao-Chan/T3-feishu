@@ -1,11 +1,29 @@
 import type { AnsweredRequest, Json, PlatformMessage, PendingRequest } from './types.js';
 
-type CardOptions = { details?: string; source?: string; complete?: boolean; statusOnly?: boolean };
+type CardOptions = { details?: string; source?: string; complete?: boolean; statusOnly?: boolean; mention?: string };
 type CardButton = { label: string; token: string };
 
 // Card markdown supports native tags such as <at>; user-provided text must stay text.
 const safe = (text: string): string => text.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-const markdown = (content: string, textSize = 'normal'): Json => ({tag:'markdown',content:safe(content),text_size:textSize,margin:'0px'});
+function safeMarkdown(content:string):string {
+  let fence:{mark:string;width:number;quoteDepth:number}|undefined;
+  return content.split('\n').map(line=>{
+    // Preserve only Markdown's structural quote markers. Feishu tags and
+    // literal comparison operators (including inside fenced code) stay text.
+    const quotes=[...line.matchAll(/ {0,3}>[ \t]?/gy)].slice(0,fence?.quoteDepth);
+    const prefix=quotes.map(match=>match[0]).join('');
+    const body=line.slice(prefix.length);
+    const marker=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body);
+    if(marker){
+      const run=marker[1]!,tail=marker[2]!;
+      if(fence){
+        if(run[0]===fence.mark&&run.length>=fence.width&&!tail.trim())fence=undefined;
+      }else if(run[0]==='~'||!tail.includes('`'))fence={mark:run[0]!,width:run.length,quoteDepth:quotes.length};
+    }
+    return prefix+safe(body);
+  }).join('\n');
+}
+const markdown = (content: string, textSize = 'normal'): Json => ({tag:'markdown',content:safeMarkdown(content),text_size:textSize,margin:'0px'});
 const panel = (title: string, content: string, expanded = false): Json => ({
   tag:'collapsible_panel',expanded,padding:'0px',vertical_spacing:'4px',margin:'0px',
   header:{title:{tag:'plain_text',content:title,text_size:'notation',text_color:'grey'},padding:'0px',
@@ -34,7 +52,7 @@ export function normalizeCardContent(content: string): string {
 
 export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
   const reply = title === 'T3 回复' || title === 'Agy / T3 回复' || title === 'T3 正在回复';
-  const input = title === 'Mac / T3 输入';
+  const input = title === '用户消息';
   const progress = title === '执行进度';
   const thinking = title === '思考过程';
   const interaction = title === '需要审批' || title === '需要回答' || title === '已回答' || title === '审批已处理';
@@ -53,11 +71,11 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     if (!reply && !input) elements.push(markdown(title,'notation'));
     elements.push(markdown(body));
     if (options.details) elements.push(panel('详情', options.details));
-    if (reply) {
+    if (reply || input) {
+      const source=safe(options.source || (input?'用户消息 · T3':'T3')).replace(/[\\`*_\[\]()]/g,'\\$&');
+      const mention=reply&&/^ou_[\w-]+$/.test(options.mention??'')?` · 发送给：</font><at id="${options.mention}"></at>`:'</font>';
       elements.push({tag:'hr',margin:'0px'});
-      elements.push({tag:'markdown',content:`<font color='grey'>${safe(options.source || 'T3')}</font>`,text_size:'notation',margin:'0px'});
-    } else if (input) {
-      elements.push(markdown(`> ${options.source || 'Mac · T3'}`,'notation'));
+      elements.push({tag:'markdown',content:`<font color='grey'>${source}${mention}`,text_size:'notation',margin:'0px'});
     }
   }
   const button = (b: CardButton): Json => ({

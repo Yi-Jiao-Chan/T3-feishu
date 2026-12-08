@@ -232,9 +232,11 @@ async function catchup(){
 async function rename(){
   const title=state.title+' · 人工验收';
   await rpc('orchestration.dispatchCommand',{type:'thread.metadata.update',commandId:randomUUID(),threadId:state.threadId,title});
+  const current=await snapshot();
+  const groupName=`${current.thread.settled?'':'📌 '}🤖 ${title}`;
   await until('group title follows thread title',async()=>{
     const r=await f.api.request({method:'GET',url:`/open-apis/im/v1/chats/${state.chatId}`});
-    assert.equal(r.code,0);return r.data?.name===title;
+    assert.equal(r.code,0);return r.data?.name===groupName;
   });
   state.title=title;record('thread-rename-updates-group','PASS',{title,macGui:false});
 }

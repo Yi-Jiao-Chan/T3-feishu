@@ -23,6 +23,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS outbox(key TEXT PRIMARY KEY,chat_id TEXT NOT NULL,root_id TEXT NOT NULL,payload TEXT NOT NULL,hash TEXT NOT NULL,sent_hash TEXT,message_id TEXT,state TEXT NOT NULL DEFAULT 'pending',nonce TEXT NOT NULL,created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS actions(token TEXT PRIMARY KEY,thread_id TEXT NOT NULL,chat_id TEXT NOT NULL,request_id TEXT NOT NULL,payload TEXT NOT NULL,expires_at TEXT NOT NULL,message_id TEXT);
       CREATE TABLE IF NOT EXISTS groups(thread_id TEXT PRIMARY KEY,nonce TEXT NOT NULL,state TEXT NOT NULL,chat_id TEXT,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS group_members(chat_id TEXT NOT NULL,user_id TEXT NOT NULL,PRIMARY KEY(chat_id,user_id));
       CREATE TABLE IF NOT EXISTS attachments(key TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS origins(message_id TEXT PRIMARY KEY,inbox_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cot_streams(key TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT NOT NULL,chat_id TEXT NOT NULL,root_id TEXT NOT NULL,origin_id TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,confirmed TEXT,state TEXT NOT NULL DEFAULT 'ready',phase TEXT,pending TEXT,message_id TEXT,cot_id TEXT,created_at TEXT NOT NULL);
@@ -35,6 +36,7 @@ export class Store {
     this.db.exec("UPDATE inbox SET state='unknown' WHERE state='dispatching'; UPDATE outbox SET state='unknown' WHERE state='sending'; UPDATE groups SET state='unknown' WHERE state='creating'; UPDATE cot_streams SET state='unknown' WHERE state='dispatching'");
     if (!this.meta('discoverySince')) this.setMeta('discoverySince', new Date().toISOString());
     if (!this.meta('nativeCotSince')) this.setMeta('nativeCotSince', new Date().toISOString());
+    if (!this.meta('replyMentionsSince')) this.setMeta('replyMentionsSince', new Date().toISOString());
   }
   close(): void { this.db.close(); }
   meta(key: string): string | undefined { return (this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as {value: string} | undefined)?.value; }
@@ -60,6 +62,12 @@ export class Store {
     } catch (e) { this.db.exec('ROLLBACK'); throw e; }
   }
   isOrigin(messageId: string): boolean { return !!this.db.prepare('SELECT 1 FROM origins WHERE message_id=?').get(messageId); }
+  allowGroupMember(chatId: string, userId: string): void {
+    this.db.prepare('INSERT OR IGNORE INTO group_members(chat_id,user_id) VALUES(?,?)').run(chatId,userId);
+  }
+  isAllowedGroupMember(chatId: string, userId: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM group_members WHERE chat_id=? AND user_id=?').get(chatId,userId);
+  }
   attachment(key: string): string | undefined { return (this.db.prepare('SELECT value FROM attachments WHERE key=?').get(key) as {value: string} | undefined)?.value; }
   cacheAttachment(key: string, value: unknown): void { this.db.prepare('INSERT INTO attachments VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value)); }
   stage(key: string, target: Target, message: PlatformMessage, cotKey?: string): void {

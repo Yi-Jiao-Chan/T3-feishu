@@ -144,6 +144,7 @@ class FeishuStub implements FeishuPort {
   readonly attempts: { target: Target; message: PlatformMessage; uuid: string }[] = [];
   readonly updates: { id: string; message: PlatformMessage }[] = [];
   readonly createdGroups: string[] = [];
+  readonly renamedGroups: {chatId:string;title:string}[] = [];
   readonly cotEvents: CotEvent[] = [];
   readonly reactions: {messageId:string;emoji?:string;removed?:string}[] = [];
   failGroupName?: string;
@@ -158,7 +159,7 @@ class FeishuStub implements FeishuPort {
     if (title === this.failGroupName) throw new Error('This group cannot be created');
     return `oc_group_${this.createdGroups.length}`;
   }
-  async renameGroup() {}
+  async renameGroup(chatId:string,title:string) { this.renamedGroups.push({chatId,title}); }
   async createCot() { return {messageId:'om_native',cotId:'cot_native'}; }
   async appendCot(_message: unknown, events: CotEvent[]) { this.cotEvents.push(...events); }
   async completeCot() {}
@@ -727,15 +728,111 @@ test('isolates a new thread that fails to create a Feishu group', async t => {
   const newThread = thread('unavailable new group', { createdAt: new Date(Date.now() + 1000).toISOString() });
   newThread.messages.push(message('new-thread-input', 'user', 'Start remote thread'));
   app.t3.active.set(newThread.thread.id, newThread);
-  app.feishu.failGroupName = newThread.thread.title;
+  app.feishu.failGroupName = '📌 🤖 '+newThread.thread.title;
   app.t3.active.get('main')!.messages.push(message('existing-reply', 'assistant', 'Existing reply continues'));
   await app.bridge.accept(incoming('om_existing_input', 'Existing group input'));
 
   await app.bridge.tick();
 
-  assert.deepEqual(app.feishu.createdGroups, [newThread.thread.title]);
+  assert.deepEqual(app.feishu.createdGroups, [app.feishu.failGroupName]);
   assert.deepEqual(app.t3.submissions.map(call => [call.threadId, call.submission.text]), [['main', 'Existing group input']]);
   assert(findSent(app.feishu, 'Existing reply continues'));
+});
+
+test('creates silent managed groups and only renames those groups when the thread is settled or reopened',async t=>{
+  const f=fixture(t,{discovery:{enabled:true,projectIds:[],roots:[],providers:[]}});
+  const snap=thread('auto',{title:'🤖 New task',createdAt:oldTimestamp,settled:false});
+  f.store.setMeta('discoverySince',oldTimestamp);
+  snap.messages.push(message('t3-input','user','Hello'));
+  f.t3.active.set('auto',snap);
+  await f.bridge.tick();
+  assert.deepEqual(f.feishu.createdGroups,['📌 🤖 New task']);
+  assert.equal(f.feishu.sent.size,1);
+  assert.match([...f.feishu.sent.values()][0]!.message.content,/用户消息 · T3/);
+  assert(!f.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get('welcome:auto'));
+  snap.thread.settled=true;
+  f.t3.active.get('main')!.thread.title='Rename manually bound thread';
+  await f.bridge.tick();
+  snap.thread.settled=false;
+  snap.thread.title='Updated title';
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.deepEqual(f.feishu.renamedGroups,[
+    {chatId:'oc_group_1',title:'🤖 New task'},
+    {chatId:'oc_group_1',title:'📌 🤖 Updated title'},
+  ]);
+});
+
+test('/allow restricts a real grant to its group and the member can only use their own steer action',async t=>{
+  const f=fixture(t), member='ou_member';
+  f.store.bind('side',{chatId:chat,rootId:'om_side'},'Side',oldTimestamp);
+  f.t3.active.set('side',thread('side'));
+  const grant={...incoming('om_grant','/allow'),isPrivate:false,mentioned:true,allowTarget:member};
+  await f.bridge.accept({...grant,id:'forged-grant',senderId:member});
+  await f.bridge.accept({...grant,id:'private-grant',isPrivate:true});
+  await f.bridge.tick();
+  assert(!f.store.isAllowedGroupMember(chat,member));
+  await f.bridge.accept(grant);
+  await f.bridge.accept(grant);
+  await f.bridge.tick();
+  await f.restart();
+  const prompt={...incoming('om_allowed','Please review',member),isPrivate:false,mentioned:true};
+  await f.bridge.accept({...prompt,id:'cross-group',chatId:'oc_other'});
+  await f.bridge.accept({...prompt,id:'dm',isPrivate:true});
+  await f.bridge.accept({...prompt,id:'no-mention',mentioned:false});
+  await f.bridge.accept({...prompt,id:'try-stop',text:'/stop'});
+  await f.bridge.accept({...prompt,id:'try-allow',text:'/allow',allowTarget:'ou_other'});
+  await f.bridge.accept({...prompt,id:'side-prompt',rootId:'om_side'});
+  await f.bridge.accept(prompt);
+  await f.bridge.tick();
+  assert.deepEqual(f.t3.submissions.map(call=>call.threadId),['side','main']);
+  assert(!f.store.isAllowedGroupMember(chat,'ou_other'));
+  const snap=f.t3.active.get('main')!, messageId=f.t3.submissions[1]!.submission.messageId;
+  snap.queueRuns=[{id:'member-queued',userMessageId:messageId,status:'queued',position:1,held:false,steerPending:false,freshContext:false}];
+  snap.steerTargetRunId='active';
+  snap.requests=[approval];
+  await f.bridge.tick();
+  const token=(kind:string)=>String(f.store.db.prepare("SELECT token FROM actions WHERE request_id='member-queued' AND json_extract(payload,'$.queue.kind')=?").get(kind)?.token);
+  const base={id:'valid-steer',senderId:member,chatId:chat,appId,messageId:f.store.deliveredId(`queue:main:${messageId}`)!};
+  assert.equal(await f.bridge.acceptClick({...base,id:'cancel',token:token('cancel')}),false);
+  assert.equal(await f.bridge.acceptClick({...base,id:'cross-scope',chatId:'oc_other',token:token('steer')}),false);
+  assert.equal(await f.bridge.acceptClick({...base,id:'approve',token:cardToken(findSent(f.feishu,approval.title)!)}),false);
+  const calls:QueueAction[]=[];
+  f.t3.queueAction=async (_threadId,_runId,action)=>{calls.push(action);};
+  assert.equal(await f.bridge.acceptClick({...base,token:token('steer')}),true);
+  await f.bridge.tick();
+  assert.deepEqual(calls,[{kind:'steer',targetRunId:'active'}]);
+});
+
+test('mentions the original Feishu sender once and keeps earlier reply context without notifying on upgrade',async t=>{
+  const f=fixture(t);
+  const cutoff=new Date().toISOString();
+  f.store.setMeta('replyMentionsSince',cutoff);
+  await f.bridge.accept(incoming('om_origin','Prompt'));
+  await f.bridge.tick();
+  const snap=f.t3.active.get('main')!;
+  const input=f.t3.submissions[0]!.submission.messageId;
+  snap.queueRuns=[{id:'completed',userMessageId:input,status:'completed',position:0,held:false,steerPending:false,freshContext:false}];
+  snap.messages.push(
+    message('old-reply','assistant','Historic reply',{runId:'completed',createdAt:oldTimestamp}),
+    message('new-reply','assistant','New reply',{runId:'completed',createdAt:cutoff,model:'test-model',
+      effort:'low',contextWindow:{usedTokens:250,maxTokens:1000}}),
+  );
+  // The earlier card belongs to another run, so it must not affect this run's mention.
+  snap.messages.find(m=>m.id==='old-reply')!.runId='previous';
+  snap.queueRuns.push({...snap.queueRuns[0]!,id:'previous'});
+  snap.messages.push(message('second-reply','assistant','Another item',{runId:'completed',createdAt:cutoff}));
+  await f.bridge.tick();
+  const sent=findSent(f.feishu,'New reply')!;
+  assert.match(sent.message.content,/test-model.*思考强度 low.*上下文 250 \/ 1,000 tokens/);
+  assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
+  assert(!findSent(f.feishu,'Historic reply')?.message.content.includes('<at'));
+  assert(!findSent(f.feishu,'Another item')?.message.content.includes('<at'));
+  delete snap.messages.find(m=>m.id==='new-reply')!.contextWindow;
+  await f.restart();
+  await f.bridge.tick();
+  assert.match(sent.message.content,/上下文 250 \/ 1,000 tokens/);
+  assert.equal(f.feishu.updates.length,0);
 });
 
 test('an oversized attachment leaves later text and approvals deliverable', async t => {

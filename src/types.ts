@@ -5,6 +5,7 @@ export interface Incoming {
   id: string; appId: string; senderId: string; chatId: string; rootId?: string;
   isPrivate: boolean; mentioned: boolean; text: string; resources: Resource[];
   senderType?: 'user' | 'bot';
+  allowTarget?: string;
 }
 export interface CardClick {
   id: string; appId: string; senderId: string; chatId: string; messageId: string;
@@ -51,11 +52,15 @@ export interface Attachment {
 export interface ThreadInfo {
   id: string; projectId: string; title: string; createdAt: string; cwd: string;
   provider: string; parentId?: string; sideChat: boolean; archived: boolean;
+  settled?: boolean;
 }
 export interface ChatMessage {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
   runId?: string; complete: boolean; attachments: Attachment[];
   providerLabel?: string;
+  model?: string;
+  effort?: string;
+  contextWindow?: { usedTokens?: number; maxTokens?: number };
 }
 export interface Reasoning { id: string; runId?: string; text: string; createdAt: string; complete: boolean; detailOmitted?: true }
 export interface Question {

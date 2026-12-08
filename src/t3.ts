@@ -81,6 +81,7 @@ function toThread(value: Json, project: Json): ThreadInfo {
     parentId: optional(lineage.parentThreadId),
     sideChat: lineage.sideChat === true,
     archived: typeof value.archivedAt === 'string',
+    settled: value.settledOverride === 'settled',
   };
 }
 
@@ -90,6 +91,43 @@ function toQueueRuns(runs: Json[]): QueueRun[] {
     position: number(run.queuePosition), held: run.queueHeld === true,
     steerPending: !!run.steerWhenReadyRunId, freshContext: run.freshContext === true,
   })).filter(run => run.id && run.userMessageId);
+}
+
+function runReplyMetadata(projection:Json,runs:Json[]):Map<string,Pick<ChatMessage,'model'|'effort'|'contextWindow'>> {
+  const turns=new Map(rows(projection.providerTurns).map(turn=>[string(turn.id),turn]));
+  const providerThreads=new Map(rows(projection.providerThreads).map(thread=>[string(thread.id),thread]));
+  const turnsByRun=new Map<string,Json>();
+  for(const attempt of rows(projection.attempts)){
+    const turn=turns.get(string(attempt.providerTurnId));
+    const prior=turnsByRun.get(string(attempt.runId));
+    if(turn&&(!prior||number(turn.ordinal)>=number(prior.ordinal)))turnsByRun.set(string(attempt.runId),turn);
+  }
+  const latestRunByProviderThread=new Map<string,Json>();
+  for(const run of runs){
+    const providerThreadId=optional(run.providerThreadId);
+    if(!providerThreadId||!run.startedAt)continue;
+    const prior=latestRunByProviderThread.get(providerThreadId);
+    if(!prior||number(run.ordinal)>number(prior.ordinal))latestRunByProviderThread.set(providerThreadId,run);
+  }
+  return new Map(runs.map(run=>{
+    const turn=turnsByRun.get(string(run.id));
+    const selection=record(run.modelSelection);
+    const providerThreadId=string(run.providerThreadId);
+    let usage=record(turn?.tokenUsage);
+    // Some providers publish only a live context window for the session. It
+    // can describe the latest completed run, not earlier turns.
+    if(!Object.keys(usage).length&&run.status==='completed'&&latestRunByProviderThread.get(providerThreadId)===run){
+      usage=record(providerThreads.get(providerThreadId)?.contextUsage);
+    }
+    const usedTokens=typeof usage.usedTokens==='number'&&Number.isFinite(usage.usedTokens)&&usage.usedTokens>=0?usage.usedTokens:undefined;
+    const maxTokens=number(usage.maxTokens)>0?number(usage.maxTokens):undefined;
+    const effort=rows(selection.options).find(option=>['effort','thought_level','reasoningEffort','reasoning_effort','thinking_level'].includes(string(option.id)));
+    return [string(run.id),{
+      model:optional(selection.model)??optional(turn?.model),
+      effort:optional(effort?.value),
+      contextWindow:usedTokens!==undefined||maxTokens!==undefined?{usedTokens,maxTokens}:undefined,
+    }];
+  }));
 }
 
 function toMessage(value: Json, threadId: string): ChatMessage | undefined {
@@ -633,6 +671,7 @@ export class T3Client implements T3Port {
     await this.#loadProviderLabels();
     const projectedRuns = rows(projection.runs);
     const runProviders=new Map(projectedRuns.map(run=>[string(run.id),string(record(run.modelSelection).instanceId)||string(run.providerInstanceId)]));
+    const replyMetadata=runReplyMetadata(projection,projectedRuns);
     const messages = new Map<string, ChatMessage>();
     for (const row of [
       ...history.messages,
@@ -643,6 +682,7 @@ export class T3Client implements T3Port {
       if (message) {
         const instance=message.runId?runProviders.get(message.runId):undefined;
         if(instance)message.providerLabel=this.#providerLabels.get(instance)||instance;
+        if(message.role==='assistant'&&message.runId)Object.assign(message,replyMetadata.get(message.runId));
         messages.set(message.id, message);
       }
     }
