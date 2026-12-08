@@ -71,6 +71,7 @@ export interface ResolvedApproval {
 export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
   activeRunId?: string; sequence: number; progress: string[];
+  heldQueueCount?: number;
   reasoning?: Reasoning[];
   cotRuns?: CotDocument[];
   answeredRequests?: AnsweredRequest[];

@@ -9,6 +9,11 @@ import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type 
 
 const HELP = 'Mac 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
+function heldQueueNote(snapshot?: ThreadSnapshot): string {
+  const count = snapshot?.heldQueueCount ?? 0;
+  return count ? `\n还有 ${count} 条任务暂停在队列中，可在 Mac T3 恢复。` : '';
+}
+
 export class Bridge {
   private readonly cot: CotDelivery;
   private running = false;
@@ -184,9 +189,9 @@ export class Bridge {
     if(!binding){this.reply(row,target,'此处还未绑定 T3 会话。发送 /sessions 选择会话，再用 /bind <ID> 绑定。');this.store.state(row.id,'done');return;}
     const snap=await this.t3.snapshot(binding.thread_id);
     if(!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
-    if(command==='/status'){this.reply(row,target,`${snap.thread.title}\n${snap.activeRunId?'执行中':'空闲'} · 待处理请求 ${snap.requests.length}`);this.store.state(row.id,'done');return;}
+    if(command==='/status'){this.reply(row,target,`${snap.thread.title}\n${snap.activeRunId?'执行中':'空闲'} · 待处理请求 ${snap.requests.length}${heldQueueNote(snap)}`);this.store.state(row.id,'done');return;}
     if(command==='/stop'){
-      if(!snap.activeRunId){this.reply(row,target,'当前没有执行中的轮次。');this.store.state(row.id,'done');return;}
+      if(!snap.activeRunId){this.reply(row,target,'当前没有执行中的轮次。'+heldQueueNote(snap));this.store.state(row.id,'done');return;}
       await this.operation(row,{kind:'stop',threadId:binding.thread_id,runId:snap.activeRunId});return;
     }
     if(command==='/answer'){
@@ -245,7 +250,17 @@ export class Bridge {
     this.store.state(row.id,'dispatching');
     try{
       if(op.kind==='stop'){
-        if(snapshot?.activeRunId===op.runId)await this.t3.stop(op.threadId,op.runId,stableId('stop',row.id));
+        const requested=snapshot?.activeRunId===op.runId;
+        let latest=snapshot;
+        if(requested){
+          await this.t3.stop(op.threadId,op.runId,stableId('stop',row.id));
+          // A successful dispatch receipt can precede the actual interruption.
+          latest=await this.t3.snapshot(op.threadId).catch(()=>undefined);
+        }
+        const interrupted=latest?.cotRuns?.some(run=>run.runId===op.runId&&run.status==='interrupted');
+        const text=interrupted?'当前轮已停止。':requested?'停止请求已提交。':'该轮已不在执行中。';
+        const incoming=JSON.parse(row.payload) as Incoming;
+        this.reply(row,{chatId:incoming.chatId,rootId:incoming.rootId},text+heldQueueNote(latest));
       }else{
         if(!exists){
           if(op.kind==='create')await this.t3.create(op.project,op.id,op.title,this.config.defaults.provider,stableId('create',row.id));

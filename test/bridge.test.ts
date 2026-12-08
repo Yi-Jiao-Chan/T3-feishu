@@ -111,7 +111,7 @@ class T3Stub implements T3Port {
     if (attachment.sizeBytes > maxBytes) throw new Error('Attachment exceeds size limit');
     return Uint8Array.of(1, 2);
   }
-  async stop() { throw new Error('Unexpected T3 stop'); }
+  async stop(_threadId: string, _runId: string, _commandId: string) { throw new Error('Unexpected T3 stop'); }
   async respond(threadId: string, request: PendingRequest, response: { decision?: string; answers?: Record<string,string[]> }) {
     this.responses.push({ threadId, requestId: request.id, ...structuredClone(response) });
     const snapshot = this.active.get(threadId);
@@ -210,6 +210,42 @@ function fixture(testContext: TestContext, overrides: Partial<Config> = {}) {
     },
   };
 }
+
+test('reports an interrupted run and its held queue once in the originating Feishu group',async t=>{
+  const f=fixture(t), snap=f.t3.active.get('main')!;
+  snap.activeRunId='stop-target';
+  snap.cotRuns=[{threadId:'main',runId:'stop-target',status:'inProgress',createdAt:new Date().toISOString(),items:[]}];
+  let stopCalls=0;
+  f.t3.stop=async (threadId,runId)=>{
+    assert.equal(threadId,'main');
+    assert.equal(runId,'stop-target');
+    stopCalls++;
+    snap.activeRunId=undefined;
+    snap.cotRuns![0]!.status='interrupted';
+    snap.heldQueueCount=1;
+  };
+  const input=incoming('stop-request','/stop');
+  await f.bridge.accept(input);
+  await f.bridge.tick();
+  await f.restart();
+  await f.bridge.accept(input);
+  await f.bridge.tick();
+  const replies=[...f.feishu.sent.values()].filter(sent=>sent.message.content.includes('当前轮已停止。'));
+  assert.equal(stopCalls,1);
+  assert.equal(replies.length,1);
+  assert.equal(replies[0]?.target.chatId,chat);
+  assert.match(replies[0]?.message.content??'',/还有 1 条任务暂停在队列中/);
+});
+
+test('acknowledges stop submission while the original run remains active',async t=>{
+  const f=fixture(t);
+  f.t3.active.get('main')!.activeRunId='stop-target';
+  f.t3.stop=async()=>{};
+  await f.bridge.accept(incoming('async-stop','/stop'));
+  await f.bridge.tick();
+  const reply=[...f.feishu.sent.values()][0];
+  assert.match(reply?.message.content??'',/停止请求已提交/);
+});
 
 test('explicit commentary streams in CoT once while final answers remain chat messages', async t => {
   const f = fixture(t), snapshot = f.t3.active.get('main')!;

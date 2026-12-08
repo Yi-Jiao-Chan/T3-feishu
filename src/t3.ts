@@ -650,6 +650,7 @@ export class T3Client implements T3Port {
       .filter(run => activeRunStatuses.has(string(run.status)))
       .sort((left, right) => number(right.ordinal) - number(left.ordinal));
     const activeRunId = optional(runs[0]?.id);
+    const heldQueueCount = projectedRuns.filter(run => run.status === 'queued' && run.queueHeld === true).length;
     const turnItems = rows(projection.turnItems);
     const localItems = localTurnItems(rows(projection.visibleTurnItems), threadId);
     const localRequestItems = [...localItems, ...turnItems].filter(item => item.threadId === undefined || item.threadId === threadId);
@@ -716,7 +717,7 @@ export class T3Client implements T3Port {
       return [{id: string(request.id), title: approvalTitle(item, requestTools), decision}];
     });
     return {
-      thread, sequence, activeRunId, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
+      thread, sequence, activeRunId, heldQueueCount, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
     };

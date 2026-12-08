@@ -394,6 +394,15 @@ test('hides the Agy goal completion trailer from the mirrored reply and preserve
   assert.equal(byId.get('ordinary-output'),`Example\n${trailer}`);
 });
 
+test('counts only T3 queued runs explicitly held after stopping', async t=>{
+  const {client}=await mock(t,3000,'0.1.15',{runs:[
+    {id:'paused',status:'queued',queueHeld:true},
+    {id:'regular',status:'queued'},
+    {id:'old',status:'cancelled',queueHeld:true},
+  ]});
+  assert.equal((await client.snapshot('thread')).heldQueueCount,1);
+});
+
 test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {
   const { client, requests, uploads } = await mock(t);
   const snapshot = await client.snapshot('thread');
