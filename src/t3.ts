@@ -735,7 +735,9 @@ export class T3Client implements T3Port {
       const status:CotDocument['status']=run.status==='completed'?'completed':run.status==='failed'?'failed':run.status==='interrupted'||run.status==='cancelled'?'interrupted':'inProgress';
       return {threadId,runId,userMessageId:optional(run.userMessageId),createdAt,status,items};
     });
-    const requestTools = localRequestItems.filter(item => toolLabels.has(string(item.type)));
+    // A tool can appear in both visibleTurnItems and turnItems. Use the
+    // ID-deduplicated projection when matching an approval to its command.
+    const requestTools = [...projectedItems.values()].filter(item => item.type === 'command_execution');
     const requestItems = new Map(localRequestItems.filter(item => string(item.requestId)).map(item => [item.requestId, item]));
     const requests = rows(projection.runtimeRequests).flatMap(request =>
       toRequest(request, requestItems.get(request.id) ?? {}, requestTools) ?? []);

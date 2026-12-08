@@ -263,20 +263,26 @@ test('reads only authoritative resolved approval decisions and matches commands 
   const decisions=['accept','acceptForSession','acceptAlways','decline','cancel'];
   const ids=[...decisions,'missing','unknown','pending','foreign','inherited'];
   const approvalItem=(id:string)=>({id:`item-${id}`,threadId:id==='foreign'?'child':'thread',type:'approval_request',requestId:id,runId:'approval-run',status:'completed',prompt:`Approve ${id}`,nativeItemRef:{driver:'any-harness',nativeId:id}});
+  const exactCommand={id:'exact-command',threadId:'thread',type:'command_execution',runId:'approval-run',input:'pwd',nativeItemRef:{driver:'any-harness',nativeId:'accept'}};
+  const pendingCommand={...exactCommand,id:'pending-command',nativeItemRef:{driver:'any-harness',nativeId:'pending'}};
   const {client}=await mock(t,3000,'0.1.15',{
     runtimeRequests:ids.map(id=>({id,status:id==='pending'?'pending':'resolved',decision:id==='missing'?undefined:id==='unknown'?'unrecognized':decisions.includes(id)?id:'accept',responseCapability:{type:'live'}})),
     turnItems:[
       ...ids.filter(id=>id!=='inherited').map(approvalItem),
-      {id:'exact-command',threadId:'thread',type:'command_execution',runId:'approval-run',input:'pwd',nativeItemRef:{driver:'any-harness',nativeId:'accept'}},
+      exactCommand, pendingCommand,
       {id:'wrong-run',threadId:'thread',type:'command_execution',runId:'another-run',input:'wrong run',nativeItemRef:{driver:'any-harness',nativeId:'accept'}},
       {id:'wrong-driver',threadId:'thread',type:'command_execution',runId:'approval-run',input:'wrong driver',nativeItemRef:{driver:'other-harness',nativeId:'accept'}},
       {id:'foreign-command',threadId:'child',type:'command_execution',runId:'approval-run',input:'private command',nativeItemRef:{driver:'any-harness',nativeId:'accept'}},
     ],
-    visibleTurnItems:[{sourceThreadId:'parent',visibility:'inherited',item:approvalItem('inherited')}],
+    visibleTurnItems:[
+      ...[exactCommand,pendingCommand].map(item=>({sourceThreadId:'thread',visibility:'local',item:{...item}})),
+      {sourceThreadId:'parent',visibility:'inherited',item:approvalItem('inherited')},
+    ],
   });
   const snapshot=await client.snapshot('thread');
   assert.deepEqual(snapshot.resolvedApprovals,decisions.map(decision=>({id:decision,title:`Approve ${decision}`+(decision==='accept'?'\n\n命令：pwd':''),decision})));
   assert.deepEqual(snapshot.requests.map(r=>r.id),['pending']);
+  assert.equal(snapshot.requests[0]?.title,'Approve pending\n\n命令：pwd');
 });
 
 test('loads omitted public tool bodies generically, retains real output and caches settled revisions',async t=>{
