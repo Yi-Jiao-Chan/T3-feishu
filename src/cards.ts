@@ -1,22 +1,60 @@
 import type { Json, PlatformMessage, PendingRequest } from './types.js';
 
-export function card(title: string, text: string, buttons: {label:string;token:string}[] = [], questions?: PendingRequest['questions']): PlatformMessage {
-  const elements: Json[] = [{ tag: 'markdown', content: text || '（无文字内容）' }];
-  const button = (b: {label:string;token:string}, submit = false): Json => ({
-    tag: 'button', text: {tag:'plain_text',content:b.label}, type:'default',
-    ...(submit ? { name:'submit', form_action_type:'submit' } : {}),
+type CardOptions = { details?: string; source?: string; complete?: boolean };
+type CardButton = { label: string; token: string };
+
+// Card markdown supports native tags such as <at>; user-provided text must stay text.
+const safe = (text: string): string => text.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+const markdown = (content: string, textSize = 'normal'): Json => ({tag:'markdown',content:safe(content),text_size:textSize,margin:'0px'});
+const panel = (title: string, content: string, expanded = false): Json => ({
+  tag:'collapsible_panel',expanded,padding:'0px',vertical_spacing:'4px',margin:'0px',
+  header:{title:{tag:'plain_text',content:title,text_size:'notation',text_color:'grey'},padding:'0px',
+    icon:{tag:'standard_icon',token:'down-small-ccm_outlined',size:'16px 16px'},icon_position:'right'},
+  elements:[markdown(content,'notation')],
+});
+
+export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
+  const reply = title === 'Agy / T3 回复' || title === 'T3 正在回复';
+  const input = title === 'Mac / T3 输入';
+  const progress = title === '执行进度';
+  const interaction = title === '需要审批' || title === '需要回答';
+  const elements: Json[] = [];
+  const body = text || '（无文字内容）';
+  if (progress) {
+    const complete=options.complete ?? text.includes('本轮已结束');
+    const history=panel(complete?'本轮已结束':'执行中',body,!complete);
+    Object.assign(history.header as Json,{width:'auto_when_fold',icon_position:'follow_text'});
+    elements.push(history);
+  } else {
+    if (!reply && !input) elements.push(markdown(title,'notation'));
+    elements.push(markdown(body));
+    if (options.details) elements.push(panel('详情', options.details));
+    if (reply) {
+      elements.push({tag:'hr',margin:'0px'});
+      elements.push({tag:'markdown',content:`<font color='grey'>${safe(options.source || title)}</font>`,text_size:'notation',margin:'0px'});
+    } else if (input) {
+      elements.push(markdown(`> ${options.source || title}`,'notation'));
+    }
+  }
+  const button = (b: CardButton): Json => ({
+    tag:'button',text:{tag:'plain_text',content:b.label},type:'text',size:'small',
     behaviors:[{type:'callback',value:{token:b.token}}],
   });
   if (questions?.length && buttons[0]) {
-    elements.push({tag:'form',name:'answers',elements:[
-      ...questions.map((q,i) => ({tag:'input',name:`q${i}`,label:{tag:'plain_text',content:q.text.slice(0,200)},label_position:'top',required:true,
-        placeholder:{tag:'plain_text',content:q.options.length ? `可选：${q.options.join(' / ').slice(0,180)}` : '输入回答'},max_length:4000})),
-      button(buttons[0],true),
-    ]});
+    const fields: Json[] = [];
+    questions.forEach((q,i) => {
+      fields.push(markdown(q.text));
+      if (q.options.length) fields.push(markdown(`可选：${q.options.join(' / ')}`,'notation'));
+      fields.push({tag:'input',name:`q${i}`,input_type:'multiline_text',required:true,
+        placeholder:{tag:'plain_text',content:'输入回答'},max_length:1000});
+    });
+    fields.push({tag:'button',text:{tag:'plain_text',content:buttons[0].label},type:'text',size:'small',
+      name:'submit',form_action_type:'submit',value:{token:buttons[0].token}});
+    elements.push({tag:'form',name:'answers',elements:fields});
   } else if (buttons.length) {
-    elements.push({tag:'column_set',flex_mode:'flow',columns:buttons.map(b => ({tag:'column',width:'weighted',weight:1,elements:[button(b)]}))});
+    elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});
   }
-  return {type:'interactive',content:JSON.stringify({schema:'2.0',config:{update_multi:true},header:{title:{tag:'plain_text',content:title.slice(0,100)},template:'blue'},body:{elements}})};
+  return {type:'interactive',content:JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'8px',elements}})};
 }
 export function splitText(text: string, limit = 6000): string[] {
   const chars = Array.from(text || '（无文字内容）'), parts:string[]=[];

@@ -89,7 +89,7 @@ async function main():Promise<void>{
   const store=new Store(config.stateDirectory),bridge=new Bridge(config,store,t3,feishu,log);
   let shutdown:Promise<void>|undefined;
   const stop=()=>shutdown??=(async()=>{await bridge.stop();store.close();log('stopped')})();
-  process.once('SIGTERM',()=>{void stop().then(()=>process.exit(0))});process.once('SIGINT',()=>{void stop().then(()=>process.exit(0))});
+  process.on('SIGTERM',()=>{void stop().then(()=>process.exit(0))});process.on('SIGINT',()=>{void stop().then(()=>process.exit(0))});
   try{await bridge.start();log('ready',{paired:!!config.feishu.ownerId})}catch(e){await stop();throw e}
 }
 main().catch(error=>{console.error(JSON.stringify({event:'fatal',kind:errorCode(error)}));process.exitCode=1});

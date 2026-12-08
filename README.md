@@ -61,7 +61,7 @@ node dist/cli.js status
 
 所有者自动加入允许名单。其他账号通过 `feishu.allowedUsers` 配置，值也必须是此应用下的 `open_id`。桥仅处理名单内用户的消息和卡片操作。已绑定群要免 @，群里须只有发消息的群主这一位用户和当前应用机器人。手工绑定新群时，先 @ 机器人。
 
-自动化联调可临时配置 `feishu.allowedBots`：每项包含 `openId`、`chatId` 和 ISO 格式的 `expiresAt`。仅接收指定机器人在指定群中明确 @ 本机器人的普通消息；机器人不能配对、执行斜杠命令、改绑定或代人审批，过期即停止接收。默认不配置。平台还须开通 `im:message.group_at_msg.include_bot:readonly` 或 `im:message.group_msg.include_bot:read`，发送机器人的应用也须已加入该群；当前机器人自身发出的消息始终忽略。测试结束后清空该名单并重启服务。
+自动化联调可临时配置 `feishu.allowedBots`：每项包含 `openId`、`chatId` 和 ISO 格式的 `expiresAt`。`openId` 须是接收应用事件中该机器人的 ID，不能直接使用发送应用查到的自身 ID。仅接收指定机器人在指定群中明确 @ 本机器人的普通消息；机器人不能配对、执行斜杠命令、改绑定或代人审批，过期即停止接收。默认不配置。平台还须开通 `im:message.group_at_msg.include_bot:readonly` 或 `im:message.group_msg.include_bot:read`，发送机器人的应用也须已加入该群；当前机器人自身发出的消息始终忽略。测试结束后清空该名单并重启服务。
 
 ## 使用
 

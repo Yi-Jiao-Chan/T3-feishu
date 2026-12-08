@@ -286,6 +286,7 @@ export class Bridge {
   private async sync(binding:Binding):Promise<void>{
     const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowed(snapshot.thread))return;
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
+    const provider=snapshot.thread.provider.startsWith('antigravity')?'Agy':snapshot.thread.provider.startsWith('claude')?'Claude Code':snapshot.thread.provider.startsWith('codex')?'Codex':'AI';
     if(!binding.root_id&&snapshot.thread.title&&snapshot.thread.title!==binding.title){
       const group=this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
       if(group?.chat_id===binding.chat_id){try{await this.feishu.renameGroup(binding.chat_id,snapshot.thread.title);this.store.title(binding.thread_id,snapshot.thread.title)}catch(e){this.log('rename.deferred',{kind:errorCode(e)})}}
@@ -293,7 +294,7 @@ export class Bridge {
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
       const parts=splitText(message.text);
-      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'Agy / T3 回复':'T3 正在回复',parts[i]!));
+      for(let i=0;i<parts.length;i++)this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,card(message.role==='user'?'Mac / T3 输入':message.complete?'Agy / T3 回复':'T3 正在回复',parts[i]!,[],undefined,{source:message.role==='user'?'你的消息 · Mac / T3':`${message.complete?'AI 回复':'正在回复'} · ${provider} · T3`}));
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
         if(Number(this.store.meta(`attachmentRetry:${key}`)??0)>Date.now())continue;
@@ -315,15 +316,19 @@ export class Bridge {
       }
     }
     const priorRun=this.store.meta(`activeRun:${binding.thread_id}`);
-    if(priorRun&&priorRun!==snapshot.activeRunId&&this.store.deliveredId(`progress:${binding.thread_id}:${priorRun}`))this.store.stage(`progress:${binding.thread_id}:${priorRun}`,target,card('执行进度','本轮已结束。'));
-    if(snapshot.activeRunId&&snapshot.progress.length)this.store.stage(`progress:${binding.thread_id}:${snapshot.activeRunId}`,target,card('执行进度',snapshot.progress.slice(-12).join('\n').slice(-6000)));
+    if(priorRun&&priorRun!==snapshot.activeRunId&&this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(`progress:${binding.thread_id}:${priorRun}`))this.store.stage(`progress:${binding.thread_id}:${priorRun}`,target,card('执行进度',this.store.meta(`progressBody:${binding.thread_id}:${priorRun}`)||'本轮已结束。',[],undefined,{complete:true}));
+    if(snapshot.activeRunId&&snapshot.progress.length){
+      const progress=snapshot.progress.slice(-12).join('\n').slice(-6000);
+      this.store.setMeta(`progressBody:${binding.thread_id}:${snapshot.activeRunId}`,progress);
+      this.store.stage(`progress:${binding.thread_id}:${snapshot.activeRunId}`,target,card('执行进度',progress,[],undefined,{complete:false}));
+    }
     this.store.setMeta(`activeRun:${binding.thread_id}`,snapshot.activeRunId??'');
     const pendingIds=snapshot.requests.map(r=>r.id);
     const old=JSON.parse(this.store.meta(`requests:${binding.thread_id}`)??'[]') as string[];
     for(const request of snapshot.requests){
       const buttons=request.kind==='approval'?request.decisions.map(decision=>({label:decisionLabel(decision),token:this.store.action(binding.thread_id,binding.chat_id,request.id,{decision})})):
         [{label:'提交回答',token:this.store.action(binding.thread_id,binding.chat_id,request.id,{question:true})}];
-      this.store.stage(`request:${binding.thread_id}:${request.id}`,target,card(request.kind==='approval'?'需要审批':'需要回答',`${request.title}\n\n请求 \`${request.id}\``,buttons,request.kind==='question'?request.questions:undefined));
+      this.store.stage(`request:${binding.thread_id}:${request.id}`,target,card(request.kind==='approval'?'需要审批':'需要回答',request.title,buttons,request.kind==='question'?request.questions:undefined,{details:`请求 ID：\`${request.id}\``}));
     }
     for(const id of old.filter(id=>!pendingIds.includes(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
