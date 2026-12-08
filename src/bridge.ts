@@ -68,12 +68,19 @@ export class Bridge {
       for(const row of this.store.pending()) {
         const event=JSON.parse(row.payload) as Incoming|CardClick;
         if(event.appId!==this.config.feishu.appId||!this.config.feishu.allowedUsers.includes(event.senderId)){this.store.state(row.id,'ignored');continue;}
-        try {if(row.kind==='message') await this.handleMessage(row,threads); else await this.handleClick(row);}
+        try {
+          if(row.kind==='message') await this.handleMessage(row,threads); else await this.handleClick(row);
+          const resolved=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state;
+          if(row.kind==='message'&&resolved==='done'&&this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(`error:${row.id}`)){
+            const m=event as Incoming;this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},card('输入已确认','已恢复连接并确认处理，请继续在此会话中查看回复。'));
+          }
+        }
         catch(e){
           this.log('input.deferred',{kind:errorCode(e)});
           if(row.kind==='message'){
             const m=JSON.parse(row.payload) as Incoming;
-            this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},card('输入尚未确认','这条输入暂未完成。桥会核对持久收据；请勿重复发送同一任务。可在 T3 查看当前状态。'));
+            const failed=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state==='failed';
+            this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},failed?card('输入未被接受','T3 或飞书拒绝了这次操作，桥已停止自动重试。请在 T3 核对会话和配置后再提交。'):card('输入尚未确认','这条输入暂未完成。桥会核对持久收据；请勿重复发送同一任务。可在 T3 查看当前状态。'));
           }
         }
       }
@@ -151,7 +158,7 @@ export class Bridge {
       this.reply(row,target,'已绑定。此后输入和回复会双向同步，旧历史不会批量重发。');this.store.state(row.id,'done');return;
     }
     if(command==='/new'){
-      if(m.senderId!==this.config.feishu.ownerId||binding){this.reply(row,target,'请在未绑定的群或独立话题中创建。');this.store.state(row.id,'done');return;}
+      if(m.senderId!==this.config.feishu.ownerId||this.store.target(m.chatId,m.rootId)){this.reply(row,target,'请在未绑定的群或独立话题中创建。');this.store.state(row.id,'done');return;}
       const project=args[0]??this.config.defaults.projectId;
       if(!project || (this.config.discovery.projectIds.length&&!this.config.discovery.projectIds.includes(project))){this.reply(row,target,'请使用 /new <允许的项目 ID> [标题]。');this.store.state(row.id,'done');return;}
       const id=stableId('new',row.id);

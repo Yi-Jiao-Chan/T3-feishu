@@ -1,0 +1,102 @@
+# T3-feishu
+
+在飞书里继续 Mac 客户端正在使用的远端 T3 Code 会话。桥接服务运行在 Linux 上，与 Mac 客户端连接同一个远端 T3 服务。飞书消息和卡片回调通过官方 SDK 长连接接收，无需公网回调地址。
+
+当前支持 T3 Code **0.1.15**、orchestration 协议 **2**、Node.js **22.16.0 或更高版本**。远端 T3 服务需要已经启动。使用 `service install` 时，Linux 需要可用的 systemd 用户服务。Mac 实机端到端验收尚未完成。
+
+## 安装与配置
+
+在远端 Linux 的仓库根目录运行：
+
+```sh
+npm ci
+npm run build
+npm run check
+npm test
+```
+
+在飞书开放平台创建企业自建应用，启用机器人，按下文开通权限并设置应用可用范围，发布包含机器人能力的版本。在仓库外保存私有 `.feishu` 文件，权限设为 `0600`。文件每行一个字段，替换下列占位值：
+
+```dotenv
+app_id=<应用的 App ID>
+app_secret=<应用的 App Secret>
+```
+
+`setup` 读取上述文件，用当前 Linux 用户的 `t3` CLI 签发具有 `orchestration:read` 和 `orchestration:operate` 权限的会话 token。默认配置文件是 `~/.config/t3-feishu/config.json`，默认 T3 地址是 `http://127.0.0.1:3773`。用 `--origin` 指定其他地址时，远程地址须使用 HTTPS。以下命令中的路径换成自己的路径：
+
+```sh
+node dist/cli.js setup --credentials /absolute/path/to/private/.feishu
+node dist/cli.js doctor
+node dist/cli.js service install
+systemctl --user status t3-feishu.service
+journalctl --user -u t3-feishu.service -f
+```
+
+`doctor` 检查 T3 版本与连接、会话列表和飞书机器人凭据。事件订阅仍需在飞书开发者后台配置。也可以用 `node dist/cli.js serve` 前台运行，同一个状态目录只运行一个实例。各命令支持 `--config /absolute/path/to/config.json`。手工配置可参考 [config.example.json](config.example.json)，其中的 ID 和路径都是占位值。配置只保存凭据文件的路径，token 和 App Secret 文件须保持为 `0600`。
+
+### 飞书权限与订阅
+
+在「权限管理」为应用身份开通实际使用的权限。免 @ 输入和单独发送附件需要收到群里的普通用户消息。[接收消息](https://open.feishu.cn/document/server-docs/im-v1/message/events/receive.md)
+
+| 能力 | 权限 |
+| --- | --- |
+| 接收发给机器人的私聊消息 | `im:message.p2p_msg:readonly` |
+| 接收群里的普通用户消息（含免 @ 和独立附件） | `im:message.group_msg`，属于敏感权限。仅需接收用户 @ 机器人时可改用 `im:message.group_at_msg:readonly` |
+| 发送、回复和更新机器人发出的卡片 | `im:message:send_as_bot` |
+| 建群，查询群信息、成员及机器人是否在群 | `im:chat:create`、`im:chat:read`、`im:chat.members:read` |
+| 同步自动创建群的群名 | `im:chat:update`。若群内编辑限制要求应用以创建者身份操作，需同时开通 `im:chat:operate_as_owner` |
+| 从收到的消息下载图片和文件 | `im:message:readonly`。[附件下载](https://open.feishu.cn/document/server-docs/im-v1/message/get-2.md) |
+| 上传要发到飞书的图片和文件 | `im:resource:upload`（已有 `im:resource` 时也可使用）。[上传文件](https://open.feishu.cn/document/server-docs/im-v1/file/create.md) |
+
+开通机器人能力后，在「事件与回调」分别将事件和回调的订阅方式设为**使用长连接接收**。事件添加「接收消息」`im.message.receive_v1`，回调添加新版「卡片回传交互」`card.action.trigger`。新版回调和本项目使用的机器人身份查询接口均无独立权限项。若后台要求先检测长连接，保持远端服务运行，再保存订阅并发布应用版本。为要手工绑定的群添加机器人，并确保它可发言。[长连接配置](https://open.feishu.cn/document/ukTMukTMukTM/uYDNxYjL2QTM24iN0EjN/event-subscription-configure-) · [卡片回传交互](https://open.feishu.cn/document/feishu-cards/card-callback-communication) · [获取机器人信息](https://open.feishu.cn/document/client-docs/bot-v3/obtain-bot-info)
+
+### 配对所有者
+
+```sh
+node dist/cli.js pair-code
+node dist/cli.js status
+```
+
+`pair-code` 会输出一条含一次性配对码的 `/pair` 命令。用所有者的飞书账号把整条命令发给机器人私聊。服务收到后，用该账号在**当前飞书应用下**的 `open_id` 保存所有者身份。机器人会回复配对结果，配对成功后 `status` 显示 `paired: true`。已经知道该应用下的 `open_id` 时，也可手工设置 `feishu.ownerId`。
+
+所有者自动加入允许名单。其他账号通过 `feishu.allowedUsers` 配置，值也必须是此应用下的 `open_id`。桥仅处理名单内用户的消息和卡片操作。已绑定群要免 @，群里须只有发消息的群主这一位用户和当前应用机器人。手工绑定新群时，先 @ 机器人。
+
+## 使用
+
+配对后，在 Mac 客户端连接同一个远端 T3，创建主会话并发送第一条用户消息。默认开启的自动发现会为符合 `discovery` 范围的新主会话创建私有飞书群。可以通过 `discovery.projectIds`、`roots` 和 `providers` 限制自动发现的范围。
+
+已有主会话用 `/sessions` 查看，在目标群内由所有者发送 `@机器人 /bind <会话 ID>`。绑定后从此刻起同步，旧历史不批量导入。普通输入进入同一个 T3 会话的队列，飞书可查看回复和可见进度；模型的隐藏推理不转发。
+
+| 命令 | 用法 |
+| --- | --- |
+| `/sessions`、`/bind <会话 ID>` | 查看可绑定会话，由所有者绑定到当前群或话题。 |
+| `/new <项目 ID> [标题]` | 所有者在未绑定的群或独立话题新建会话。配置了 `defaults.projectId` 时可省略项目 ID。 |
+| `/goal <目标>` | 把包含 `/goal` 的原指令交给当前会话的 provider，由 provider 处理目标生命周期。 |
+| `/btw <问题>` | 从当前会话创建 T3 fork 侧聊，并在对应飞书话题里继续。侧聊是可继续的会话，与原生临时提问的语义不同。 |
+| `/stop` | 停止当前会话正在执行的轮次。 |
+| `/answer <请求 ID> <回答>` | 回答待处理问题。多个问题可用 JSON，例如 `{"问题ID":["回答"]}`。 |
+| `/status`、`/help` | 查看当前会话状态或显示帮助。 |
+
+待处理的审批和问答会显示为飞书卡片。可以在卡片上审批或提交回答，也可以回 Mac 处理同一个请求。已处理的请求会更新卡片。
+
+支持文字、富文本、图片和文件输入，支持把 T3 消息附件发回飞书。桥的单附件上限默认是 **10 MiB**，通过 `maxAttachmentBytes` 可调至 **50 MiB**。附件仍受两端的文件类型和大小限制，例如 T3 图片上传上限为 **10 MiB**，飞书文件上传接口的文档上限为 **30 MB**。[飞书文件上传限制](https://open.feishu.cn/document/server-docs/im-v1/file/create.md)
+
+## 重启与凭据续期
+
+SQLite 状态库保存在 `stateDirectory`。它记录会话绑定、已接收事件与待投递操作。重启时沿用该目录，桥复用消息或回调标识、T3 操作 ID 和飞书 UUID 去重，并核对未确认的操作。首次建群或发送消息的结果不明时，桥最多用原 UUID 核对 50 分钟。超时后标为 `needs-review`，暂停自动重试。可在 `status` 的 `outbox` 中查看待核对的消息投递数量，建群状态保存在 SQLite 的 `groups` 表。人工处理前，先在飞书确认群或消息是否已存在。
+
+`setup` 签发的 T3 token 有效期为 **30 天**，到期前需要续期。重新签发相同权限的 token，替换 `t3.tokenFile` 指向的文件。示例使用临时文件，签发成功后再覆盖：
+
+```sh
+t3_token_file=/absolute/path/to/private/t3.token
+t3_next_token_file=$(mktemp "${t3_token_file}.XXXXXX")
+if t3 auth session issue --label t3-feishu \
+  --scope orchestration:read --scope orchestration:operate --ttl 30d --token-only \
+  > "$t3_next_token_file" && test -s "$t3_next_token_file"; then
+  mv -f -- "$t3_next_token_file" "$t3_token_file"
+else
+  rm -f -- "$t3_next_token_file"
+fi
+```
+
+替换后先运行 `node dist/cli.js doctor`，通过后用 `systemctl --user restart t3-feishu.service` 重新建立连接。

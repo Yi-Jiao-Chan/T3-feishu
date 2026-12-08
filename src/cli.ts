@@ -76,7 +76,13 @@ async function main():Promise<void>{
   const t3=new T3Client({origin:config.t3.origin,tokenFile:config.t3.tokenFile});
   const feishu=new FeishuGateway({appId:config.feishu.appId,appSecret:readSecret(config.feishu.secretFile),domain:config.feishu.domain});
   if(command==='doctor'){
-    try{const info=await t3.info();await t3.connect();const threads=await t3.threads();const bot=await feishu.botId();print({t3Version:info.version,versionSupported:info.version===config.t3.expectedVersion,t3Connected:true,threadCount:threads.length,feishuCredentialsValid:!!bot,ownerConfigured:!!config.feishu.ownerId});if(info.version!==config.t3.expectedVersion)process.exitCode=1}
+    let ownerConfigured=!!config.feishu.ownerId;
+    const stateFile=join(config.stateDirectory,'bridge.sqlite');
+    if(!ownerConfigured&&existsSync(stateFile)){
+      const db=new DatabaseSync(stateFile,{readOnly:true});
+      try{ownerConfigured=!!db.prepare("SELECT 1 FROM meta WHERE key='ownerId'").get()}finally{db.close()}
+    }
+    try{const info=await t3.info();await t3.connect();const threads=await t3.threads();const bot=await feishu.botId();print({t3Version:info.version,versionSupported:info.version===config.t3.expectedVersion,t3Connected:true,threadCount:threads.length,feishuCredentialsValid:!!bot,ownerConfigured});if(info.version!==config.t3.expectedVersion)process.exitCode=1}
     finally{await t3.close();await feishu.close()}return;
   }
   if(command!=='serve')throw new Error('Unknown command');

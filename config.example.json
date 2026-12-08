@@ -1,0 +1,27 @@
+{
+  "t3": {
+    "origin": "http://127.0.0.1:3773",
+    "tokenFile": "/absolute/path/to/private/t3.token",
+    "expectedVersion": "0.1.15"
+  },
+  "feishu": {
+    "appId": "<FEISHU_APP_ID>",
+    "secretFile": "/absolute/path/to/private/feishu.secret",
+    "pairingTokenFile": "/absolute/path/to/private/pairing-code",
+    "ownerId": "",
+    "allowedUsers": [],
+    "domain": "feishu"
+  },
+  "stateDirectory": "/absolute/path/to/t3-feishu/state",
+  "discovery": {
+    "enabled": true,
+    "projectIds": [],
+    "roots": ["/absolute/path/to/remote/project"],
+    "providers": []
+  },
+  "defaults": {
+    "provider": "antigravity"
+  },
+  "pollMs": 3000,
+  "maxAttachmentBytes": 10485760
+}
