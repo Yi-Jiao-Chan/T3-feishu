@@ -66,9 +66,11 @@ async function main():Promise<void>{
     if(process.argv[3]==='uninstall'){execFileSync('systemctl',['--user','disable','--now','t3-feishu.service']);if(existsSync(file))unlinkSync(file);execFileSync('systemctl',['--user','daemon-reload']);return;}
     if(process.argv[3]!=='install')throw new Error('Specify service install or uninstall');
     const entry=fileURLToPath(import.meta.url);
-    const quote=(s:string)=>'"'+s.replaceAll('%','%%').replaceAll('\\','\\\\').replaceAll('"','\\"')+'"';
+    const quote=(s:string)=>'"'+s.replaceAll('%','%%').replaceAll('$','$$').replaceAll('\\','\\\\').replaceAll('"','\\"').replaceAll('\n','\\n').replaceAll('\r','\\r')+'"';
+    const workingDirectory=realpathSync(join(dirname(entry),'..'));
+    if(/[\r\n]/.test(workingDirectory))throw new Error('Unsupported service directory');
     mkdirSync(dirname(file),{recursive:true});
-    writeFileSync(file,`[Unit]\nDescription=T3 Code Feishu bridge\nAfter=network-online.target t3code.service\n\n[Service]\nType=simple\nWorkingDirectory=${quote(realpathSync(join(dirname(entry),'..')))}\nExecStart=${quote(process.execPath)} ${quote(entry)} serve --config ${quote(configPath)}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=40\nUMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n`);
+    writeFileSync(file,`[Unit]\nDescription=T3 Code Feishu bridge\nAfter=network-online.target t3code.service\n\n[Service]\nType=simple\nWorkingDirectory=${workingDirectory.replaceAll('%','%%')}\nExecStart=${quote(process.execPath)} ${quote(entry)} serve --config ${quote(configPath)}\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=40\nUMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n`);
     execFileSync('systemctl',['--user','daemon-reload']);execFileSync('systemctl',['--user','enable','--now','t3-feishu.service']);print({installed:true});return;
   }
   const t3=new T3Client({origin:config.t3.origin,tokenFile:config.t3.tokenFile});
