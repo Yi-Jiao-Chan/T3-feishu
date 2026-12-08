@@ -654,7 +654,7 @@ test('syncs visible reasoning and provider labels, retaining the same card after
   s.messages.push(message('answer','assistant','finished answer',{providerLabel:'Claude Code'}));
   await f.bridge.tick();
   assert.equal(findSent(f.feishu,'visible thinking &lt;at&gt; finished')?.id,initial.id);
-  const answer=findSent(f.feishu,'finished answer');assert(answer?.message.content.includes('Claude Code · T3'));assert(!answer.message.content.includes('Agy'));
+  const answer=findSent(f.feishu,'finished answer');assert(answer?.message.content.includes('Claude Code</font>'));assert(!answer.message.content.includes('Agy'));
   const count=f.feishu.sent.size;
   await f.restart();await f.bridge.tick();assert.equal(f.feishu.sent.size,count);
 });
@@ -824,7 +824,7 @@ test('mentions the original Feishu sender once and keeps earlier reply context w
   snap.messages.push(message('second-reply','assistant','Another item',{runId:'completed',createdAt:cutoff}));
   await f.bridge.tick();
   const sent=findSent(f.feishu,'New reply')!;
-  assert.match(sent.message.content,/test-model.*思考强度 low.*上下文 250 \/ 1,000 tokens/);
+  assert.match(sent.message.content,/\*\*test-model\*\* \(Low\) · 上下文 250\/1K \(25%\)/);
   assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
   assert(!findSent(f.feishu,'Historic reply')?.message.content.includes('<at'));
   assert(!findSent(f.feishu,'Another item')?.message.content.includes('<at'));
@@ -836,7 +836,7 @@ test('mentions the original Feishu sender once and keeps earlier reply context w
   delete historical.effort;
   await f.restart();
   await f.bridge.tick();
-  assert.match(sent.message.content,/test-model.*思考强度 low.*上下文 250 \/ 1,000 tokens/);
+  assert.match(sent.message.content,/\*\*test-model\*\* \(Low\) · 上下文 250\/1K \(25%\)/);
   assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
   assert.equal(f.feishu.updates.length,0);
 });

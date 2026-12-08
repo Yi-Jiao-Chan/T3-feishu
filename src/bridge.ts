@@ -18,10 +18,12 @@ function managedGroupName(thread:ThreadInfo):string {
 function contextWindowText(window:ChatMessage['contextWindow']):string|undefined {
   if(!window)return;
   const {usedTokens,maxTokens}=window;
-  const format=(value:number)=>value.toLocaleString('en-US');
-  if(usedTokens!==undefined&&maxTokens!==undefined)return `上下文 ${format(usedTokens)} / ${format(maxTokens)} tokens`;
-  if(maxTokens!==undefined)return `上下文窗口 ${format(maxTokens)} tokens`;
-  if(usedTokens!==undefined)return `上下文已用 ${format(usedTokens)} tokens`;
+  const format=(value:number)=>value.toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2});
+  if(usedTokens!==undefined&&maxTokens!==undefined){
+    return `上下文 ${format(usedTokens)}/${format(maxTokens)} (${Math.round(100*usedTokens/maxTokens)}%)`;
+  }
+  if(maxTokens!==undefined)return `窗口 ${format(maxTokens)}`;
+  if(usedTokens!==undefined)return `上下文 ${format(usedTokens)}`;
 }
 
 type ReplyMetadata = {
@@ -422,7 +424,7 @@ export class Bridge {
       const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
       for(let i=0;i<parts.length;i++){
         this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,
-          card(label,parts[i]!,[],undefined,{source:footer?.source,mention:i===0?footer?.mention:undefined}),cotKey);
+          card(label,parts[i]!,[],undefined,{...footer,mention:i===0?footer?.mention:undefined}),cotKey);
       }
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
@@ -480,12 +482,16 @@ export class Bridge {
     const key=message.runId?`replyMetadata:${binding.thread_id}:${message.runId}`:undefined;
     const stored=key?this.store.meta(key):undefined;
     const saved=(stored?JSON.parse(stored):{}) as ReplyMetadata;
+    const legacyContext=/^上下文 ([\d,]+) \/ ([\d,]+) tokens$/.exec(saved.context??'');
+    const window=message.contextWindow??(legacyContext?{
+      usedTokens:Number(legacyContext[1]!.replaceAll(',','')),maxTokens:Number(legacyContext[2]!.replaceAll(',','')),
+    }:undefined);
     const metadata:ReplyMetadata={
       ...saved,
       providerLabel:message.providerLabel??saved.providerLabel,
       model:message.model??saved.model,
       effort:message.effort??saved.effort,
-      context:contextWindowText(message.contextWindow)??saved.context,
+      context:contextWindowText(window)??saved.context,
     };
     if(!metadata.mentionMessageId&&message.complete&&run?.status==='completed'){
       metadata.mentionMessageId=message.id;
@@ -498,8 +504,8 @@ export class Bridge {
     // Keep the original footer when T3 pages this run out of its live window.
     const encoded=JSON.stringify(metadata);
     if(key&&message.complete&&encoded!==stored)this.store.setMeta(key,encoded);
-    return {source:[metadata.providerLabel,metadata.model,metadata.effort?`思考强度 ${metadata.effort}`:undefined,
-      metadata.context,'T3'].filter(Boolean).join(' · '),
+    const effort=metadata.effort==='xhigh'?'Extra High':metadata.effort?.replace(/^\w/,first=>first.toUpperCase());
+    return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,
       mention:metadata.mentionMessageId===message.id?metadata.mention:undefined};
   }
   async flush():Promise<void>{

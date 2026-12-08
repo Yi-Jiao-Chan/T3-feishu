@@ -293,6 +293,7 @@ export class T3Client implements T3Port {
   #history = new Map<string, { cursor: string; messages: Json[]; items: Json[] }>();
   #itemBodies = new Map<string, { revision: string; item: Json }>();
   #providerLabels = new Map<string, string>();
+  #modelLabels = new Map<string, string>();
   #catalogReadAt = 0;
 
   constructor(options: Options) {
@@ -629,6 +630,8 @@ export class T3Client implements T3Port {
       const config=await this.#rpc('server.getConfig',{});
       const names:Record<string,string>={antigravity:'Agy',claudeAgent:'Claude Code',codex:'Codex'};
       this.#providerLabels=new Map(rows(config.providers).map(p=>[string(p.instanceId),names[string(p.driver)]||string(p.displayName)||string(p.name)||string(p.driver)||string(p.instanceId)]));
+      this.#modelLabels=new Map(rows(config.providers).flatMap(provider=>rows(provider.models).flatMap(model=>
+        string(model.name)&&string(model.slug)?[[JSON.stringify([provider.instanceId,model.slug]),string(model.name)] as const]:[])));
       this.#catalogReadAt=Date.now();
     }catch{/* A catalog read failure must not stop conversation synchronization. */}
   }
@@ -682,7 +685,10 @@ export class T3Client implements T3Port {
       if (message) {
         const instance=message.runId?runProviders.get(message.runId):undefined;
         if(instance)message.providerLabel=this.#providerLabels.get(instance)||instance;
-        if(message.role==='assistant'&&message.runId)Object.assign(message,replyMetadata.get(message.runId));
+        if(message.role==='assistant'&&message.runId){
+          Object.assign(message,replyMetadata.get(message.runId));
+          if(instance&&message.model)message.model=this.#modelLabels.get(JSON.stringify([instance,message.model]))??message.model;
+        }
         messages.set(message.id, message);
       }
     }

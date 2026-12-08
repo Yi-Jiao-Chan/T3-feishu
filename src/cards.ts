@@ -1,11 +1,15 @@
 import type { AnsweredRequest, Json, PlatformMessage, PendingRequest } from './types.js';
 
-type CardOptions = { details?: string; source?: string; complete?: boolean; statusOnly?: boolean; mention?: string };
+type CardOptions = {
+  details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
+  model?: string; effort?: string; context?: string; mention?: string;
+};
 type CardButton = { label: string; token: string };
 
 // Card markdown supports native tags such as <at>; user-provided text must stay text.
 const safe = (text: string): string => text.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
-function safeMarkdown(content:string):string {
+const footerText = (text:string):string => safe(text).replace(/[\\`*_\[\]~]/g,'\\$&');
+function markdownLines(content:string):{text:string;quoted:boolean;simpleQuote?:string}[] {
   let fence:{mark:string;width:number;quoteDepth:number}|undefined;
   return content.split('\n').map(line=>{
     // Preserve only Markdown's structural quote markers. Feishu tags and
@@ -14,16 +18,50 @@ function safeMarkdown(content:string):string {
     const prefix=quotes.map(match=>match[0]).join('');
     const body=line.slice(prefix.length);
     const marker=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body);
+    const simple=quotes.length===1&&!fence&&!marker&&!/^(?: {4}|\t| {0,3}(?:#|\||[-+*]\s|\d+[.)]\s|[-*_]{3,}\s*$))/.test(body)&&!body.includes('`');
     if(marker){
       const run=marker[1]!,tail=marker[2]!;
       if(fence){
         if(run[0]===fence.mark&&run.length>=fence.width&&!tail.trim())fence=undefined;
       }else if(run[0]==='~'||!tail.includes('`'))fence={mark:run[0]!,width:run.length,quoteDepth:quotes.length};
     }
-    return prefix+safe(body);
-  }).join('\n');
+    return {text:prefix+safe(body),quoted:quotes.length>0,simpleQuote:simple?safe(body.trimEnd()):undefined};
+  });
 }
+const safeMarkdown = (content:string):string => markdownLines(content).map(line=>line.text).join('\n');
 const markdown = (content: string, textSize = 'normal'): Json => ({tag:'markdown',content:safeMarkdown(content),text_size:textSize,margin:'0px'});
+
+function messageBody(content:string):Json[] {
+  const lines=markdownLines(content);
+  const parts:Json[]=[];
+  const push=(text:string)=>{
+    if(text.trim())parts.push({tag:'markdown',content:text,text_size:'normal',margin:'0px'});
+  };
+  const range=(start:number,end:number)=>lines.slice(start,end).map(line=>line.text).join('\n').replace(/^\n+|\n+$/g,'');
+  let start=0;
+  for(let i=0;i<lines.length&&parts.length<40;i++){
+    if(!lines[i]!.quoted||(i>0&&lines[i-1]!.text.trim()))continue;
+    let end=i+1;
+    while(lines[end]?.quoted)end++;
+    const quote=lines.slice(i,end);
+    if(!lines[end]?.text.trim()&&quote.every(line=>line.simpleQuote!==undefined)&&quote.some(line=>line.simpleQuote)){
+      push(range(start,i));
+      // Feishu collapses empty quote lines. Preserve paragraph breaks with
+      // trusted markup while keeping the block in one native quote.
+      let text='',paragraph=false;
+      for(const {simpleQuote} of quote){
+        if(!simpleQuote){paragraph=true;continue;}
+        text+=(text?(paragraph?'<br><br>':'<br>'):'')+simpleQuote;
+        paragraph=false;
+      }
+      push('> '+text);
+      start=end;
+    }
+    i=end-1;
+  }
+  push(range(start,lines.length));
+  return parts;
+}
 const panel = (title: string, content: string, expanded = false): Json => ({
   tag:'collapsible_panel',expanded,padding:'0px',vertical_spacing:'4px',margin:'0px',
   header:{title:{tag:'plain_text',content:title,text_size:'notation',text_color:'grey'},padding:'0px',
@@ -69,13 +107,17 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     elements.push(history);
   } else {
     if (!reply && !input) elements.push(markdown(title,'notation'));
-    elements.push(markdown(body));
+    elements.push(...(reply||input?messageBody(body):[markdown(body)]));
     if (options.details) elements.push(panel('详情', options.details));
     if (reply || input) {
-      const source=safe(options.source || (input?'用户消息 · T3':'T3')).replace(/[\\`*_\[\]()]/g,'\\$&');
-      const mention=reply&&/^ou_[\w-]+$/.test(options.mention??'')?` · 发送给：</font><at id="${options.mention}"></at>`:'</font>';
+      const runtime=options.model?`**${footerText(options.model)}**`:undefined;
+      const effort=options.effort?`(${footerText(options.effort)})`:undefined;
+      const source=options.source||(input?'用户消息 · T3':runtime?undefined:'T3');
+      const details=[source&&footerText(source),[runtime,effort].filter(Boolean).join(' '),
+        options.context&&footerText(options.context)].filter(Boolean).join(' · ');
+      const mention=reply&&/^ou_[\w-]+$/.test(options.mention??'')?` · </font><at id="${options.mention}"></at>`:'</font>';
       elements.push({tag:'hr',margin:'0px'});
-      elements.push({tag:'markdown',content:`<font color='grey'>${source}${mention}`,text_size:'notation',margin:'0px'});
+      elements.push({tag:'markdown',content:`<font color='grey'>${details}${mention}`,text_size:'notation',margin:'0px'});
     }
   }
   const button = (b: CardButton): Json => ({

@@ -15,14 +15,19 @@ test('escapes native tags in markdown while retaining generated footer markup', 
 
 test('uses the same footer layout for user messages and replies and keeps native quote markers',()=>{
   const text='介绍如下\n\n> 第一段 <at id=all></at>\n>\n> **第二段** A > B\n\n```sh\n> file\n```';
-  const reply=render('T3 回复',text,[],undefined,{source:'Agy · gemini-4-hydrogen · T3',mention:'ou_recipient'});
+  const reply=render('T3 回复',text,[],undefined,{source:'Agy',model:'4 Hydrogen',effort:'Low',
+    context:'上下文 29.54K/1.05M (3%)',mention:'ou_recipient'});
   const input=render('用户消息',text);
-  assert.equal(reply.body.elements[0].content,
-    '介绍如下\n\n> 第一段 &lt;at id=all&gt;&lt;/at&gt;\n>\n> **第二段** A &gt; B\n\n```sh\n&gt; file\n```');
-  assert.deepEqual(input.body.elements.map((element:any)=>element.tag),['markdown','hr','markdown']);
-  assert.deepEqual(input.body.elements[1],reply.body.elements[1]);
-  assert.match(input.body.elements[2].content,/用户消息 · T3/);
-  assert.match(reply.body.elements[2].content,/发送给：<\/font><at id="ou_recipient"><\/at>/);
+  assert.equal(reply.body.elements[0].content,'介绍如下');
+  assert.equal(reply.body.elements[1].content,'> 第一段 &lt;at id=all&gt;&lt;/at&gt;<br><br>**第二段** A &gt; B');
+  assert.equal(reply.body.elements[2].content,'```sh\n&gt; file\n```');
+  assert.deepEqual(input.body.elements.map((element:any)=>element.tag),['markdown','markdown','markdown','hr','markdown']);
+  assert.deepEqual(input.body.elements.at(-2),reply.body.elements.at(-2));
+  assert.match(input.body.elements.at(-1).content,/用户消息 · T3/);
+  assert.equal(reply.body.elements.at(-1).content,
+    "<font color='grey'>Agy · **4 Hydrogen** (Low) · 上下文 29.54K/1.05M (3%) · </font><at id=\"ou_recipient\"></at>");
+  const complex='> outer\n> > nested\n> ```sh\n> > file\n> ```';
+  assert.equal(render('T3 回复',complex).body.elements[0].content,'> outer\n> > nested\n> ```sh\n> &gt; file\n> ```');
   assert(!render('T3 回复','hi',[],undefined,{mention:'all'}).body.elements[2].content.includes('<at'));
 });
 
