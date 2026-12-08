@@ -3,10 +3,11 @@ import { relative, isAbsolute, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
-import { answeredCard, card, errorCode, splitText } from './cards.js';
+import { answeredCard, card, errorCode, feishuSendBody, splitText } from './cards.js';
+import { markdown, paginateBody } from './message-body.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage } from './types.js';
+import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
 
 const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
 
@@ -389,7 +390,8 @@ export class Bridge {
     }
     const cotKeys=new Map<string,string>();
     const commentary=new Set<string>();
-    const existingMirror=this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?');
+    const existingMirror=this.store.db.prepare('SELECT created_at FROM outbox WHERE key=?');
+    const bodyLayoutSince=this.store.meta('bodyLayoutSince')!;
     for(const run of snapshot.cotRuns??[]){
       if(run.createdAt<binding.cutoff)continue;
       const items=run.items.filter(item=>!item.messageId||!existingMirror.get(`message:${binding.thread_id}:${item.messageId}:0`));
@@ -415,16 +417,22 @@ export class Bridge {
     const replyRuns=new Map(snapshot.queueRuns?.map(run=>[run.id,run]));
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
-      const parts=commentary.has(message.id)?[]:splitText(message.text);
-      const input=message.role==='user';
-      const run=message.runId?replyRuns.get(message.runId):undefined;
-      const footer=input?{source:'用户消息 · T3',mention:undefined}:
-        parts.length?this.replyFooter(binding,message,run,managedGroup):undefined;
-      const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
-      const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
-      for(let i=0;i<parts.length;i++){
-        this.store.stage(`message:${binding.thread_id}:${message.id}:${i}`,target,
-          card(label,parts[i]!,[],undefined,{...footer,mention:i===0?footer?.mention:undefined}),cotKey);
+      if(!commentary.has(message.id)){
+        const key=`message:${binding.thread_id}:${message.id}`;
+        const input=message.role==='user';
+        const run=message.runId?replyRuns.get(message.runId):undefined;
+        const footer=input?{source:'用户消息 · T3',mention:undefined}:this.replyFooter(binding,message,run,managedGroup);
+        const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
+        const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
+        const old=existingMirror.get(`${key}:0`)?.created_at;
+        if(typeof old==='string'&&old<bodyLayoutSince){
+          // Existing outbox indices keep their original 6,000-character boundaries.
+          const parts=splitText(message.text);
+          for(let i=0;i<parts.length;i++)this.store.stage(`${key}:${i}`,target,
+            card(label,parts[i]!,[],undefined,{...footer,mention:i===0?footer.mention:undefined}),cotKey);
+        }else{
+          await this.stageBody(key,target,message.text,Boolean(input||message.complete),label,footer,cotKey);
+        }
       }
       for(const attachment of message.attachments){
         const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
@@ -477,6 +485,46 @@ export class Bridge {
     }
     for(const id of old.filter(id=>!pendingIds.includes(id)&&!answeredIds.has(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
+  }
+  private async stageBody(
+    key:string,target:Target,text:string,complete:boolean,label:string,
+    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'mention'>&{source?:string},cotKey?:string,
+  ):Promise<void>{
+    const build=(elements:Json[],first:boolean)=>card(label,'',[],undefined,{
+      ...footer,mention:first?footer.mention:undefined,bodyElements:elements,
+    });
+    const measure=(elements:Json[],first:boolean)=>Buffer.byteLength(JSON.stringify(
+      feishuSendBody(target,build(elements,first),'00000000-0000-4000-8000-000000000000'),
+    ));
+    const {pages,overflow}=paginateBody(text,measure,complete);
+    const file=overflow&&complete?await this.fullBodyFile(key,text):undefined;
+    if(overflow){
+      const note=file?'正文预览 · 完整内容请见随后发送的 Markdown 附件。':
+        complete?'正文预览 · 完整内容请在 T3 查看。':'正文预览 · 将在本轮结束后同步完整内容。';
+      pages[0]!.push(markdown(note,'notation'));
+    }
+    for(const [index,elements] of pages.entries()){
+      this.store.stage(`${key}:${index}`,target,build(elements,index===0),cotKey,
+        index>0?`${key}:${index-1}`:undefined);
+    }
+    if(file)this.store.stage(`${key}:full-markdown`,target,file,cotKey,`${key}:0`);
+  }
+  private async fullBodyFile(messageKey:string,text:string):Promise<PlatformMessage|undefined>{
+    if(Buffer.byteLength(text)>Math.min(this.config.maxAttachmentBytes,30_000_000))return;
+    const key=stableId('full-markdown',messageKey,text);
+    const cached=this.store.attachment(key);
+    if(cached)return JSON.parse(cached) as PlatformMessage;
+    const retryKey=`attachmentRetry:${key}`;
+    if(Number(this.store.meta(retryKey)??0)>Date.now())return;
+    try{
+      const file_key=await this.feishu.upload('file',Buffer.from(text),'T3-完整正文.md');
+      const file={type:'file',content:JSON.stringify({file_key})} as const;
+      this.store.cacheAttachment(key,file);
+      return file;
+    }catch(e){
+      this.store.setMeta(retryKey,String(Date.now()+300000));
+      this.log('reply.attachment.deferred',{kind:errorCode(e)});
+    }
   }
   private replyFooter(binding:Binding,message:ChatMessage,run:QueueRun|undefined,managedGroup:boolean){
     const key=message.runId?`replyMetadata:${binding.thread_id}:${message.runId}`:undefined;

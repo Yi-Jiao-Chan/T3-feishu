@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answeredCard, card, normalizeCardContent } from '../src/cards.js';
+import { answeredCard, card, feishuSendBody, normalizeCardContent } from '../src/cards.js';
+import { MAX_CARD_REQUEST_BYTES, paginateBody } from '../src/message-body.js';
+import type { Json } from '../src/types.js';
 
 function render(...args: Parameters<typeof card>): any {
   return JSON.parse(card(...args).content);
@@ -109,4 +111,87 @@ test('answered cards preserve each question and answer without interactive contr
   assert.equal(doc.body.elements[0].content,'已回答');
   assert.equal(doc.body.elements[1].content,'请选择 Alpha 或 Beta\n\n你的回答：Alpha\n\nPick several\n\n你的回答：A、B\n\nExplain\n\n你的回答：&lt;at id="all"&gt;\nplain text');
   assert(doc.body.elements.every((element:any)=>element.tag==='markdown'));
+});
+
+const replyTarget={chatId:'oc_test_group'};
+const testUuid='00000000-0000-4000-8000-000000000000';
+const buildReply=(bodyElements:Json[],first:boolean)=>card('T3 回复','',[],undefined,{
+  bodyElements,source:'Agy',model:'Gemini 4 Hydrogen',effort:'Low',mention:first?'ou_example':undefined,
+});
+const requestBytes=(body:Json[],first:boolean)=>Buffer.byteLength(JSON.stringify(feishuSendBody(replyTarget,buildReply(body,first),testUuid)));
+
+test('gives top-level headings and wide tables their own components while retaining compact Markdown',()=>{
+  const source=[
+    '# **结果**','正文\n\n- 第一点\n- 第二点','> 引用第一段\n>\n> 引用第二段','## 详情',
+    '| **编号** | 详情 | 状态 | 备注 |\n| --- | --- | --- | --- |\n| 1 | `a\\|b` | **通过** | <at id=all> |',
+    '| 短 | 表 |\n| --- | --- |\n| a | b |',
+    '~~~ts\nconst first = 1;\n\nconst second = 2;\n~~~',
+  ].join('\n\n');
+  const {pages,overflow}=paginateBody(source,requestBytes,true);
+  assert(!overflow);
+  const parts=pages[0]!;
+  assert.equal(parts[0]?.text_size,'heading-2');
+  assert.equal(parts[0]?.content,'**结果**');
+  assert.equal(parts[1]?.content,'正文\n\n- 第一点\n- 第二点');
+  assert.equal(parts[2]?.content,'> 引用第一段<br><br>引用第二段');
+  assert.equal(parts[3]?.content,'详情');
+  const table=parts[4]!;
+  assert.equal(table.tag,'table');
+  assert.equal(table.row_height,'auto');
+  assert.equal((table.columns as Json[])[0]?.display_name,'编号');
+  assert.deepEqual(table.rows,[{c0:'1',c1:'`a|b`',c2:'**通过**',c3:'&lt;at id=all&gt;'}]);
+  assert.match(String(parts[5]?.content),/\| 短 \| 表 \|/);
+  assert.match(String(parts[5]?.content),/~~~ts\nconst first = 1;\n\nconst second = 2;\n~~~/);
+});
+
+test('degrades image destinations while leaving code, escaped examples and native keys intact',()=>{
+  const source=[
+    '![上传](img_v3_00abc_1) ![外链](https://example.com/a(b).png) ![文件](file:///tmp/x.png) ![坏](img_fake) ![]()',
+    '[附件](t3-context://v1/file/abc) ![本地](t3-context://v1/image/abc) \\![示例](https://example.com/x.png)',
+    '[![链接图片](https://example.com/link.png)][web] ![参考图][image]',
+    '`![内联](https://example.com/x.png)`',
+    '````md\n```\n![例子](t3-context://v1/image/abc)\n```\n````',
+    '[web]: https://example.com/\n[image]: https://example.com/y.png',
+  ].join('\n\n');
+  const {pages}=paginateBody(source,requestBytes,true);
+  const result=JSON.parse(buildReply(pages[0]!,false).content).body.elements[0].content;
+  assert.match(result,/!\[上传\]\(img_v3_00abc_1\) \[外链\]\(https:\/\/example.com\/a%28b%29.png\) 文件 坏 图片/);
+  assert(result.includes('附件 本地 \\![示例](https://example.com/x.png)'));
+  assert(result.includes('[链接图片](https://example.com/)'));
+  assert(result.includes('[参考图](https://example.com/y.png)'));
+  assert(result.includes('`![内联](https://example.com/x.png)`'));
+  assert(result.includes('````md\n```\n![例子](t3-context://v1/image/abc)\n```\n````'));
+});
+
+test('paginates fenced code by complete lines using actual Feishu JSON bytes',()=>{
+  const lines=Array.from({length:170},(_,index)=>`// ${index} ${'🙂"<x>'.repeat(27)}`);
+  const source=['```ts',...lines,'```'].join('\n');
+  const {pages,overflow}=paginateBody(source,requestBytes,true);
+  assert(!overflow);
+  assert(pages.length>1);
+  const rendered=pages.flatMap((elements,index)=>{
+    assert(requestBytes(elements,index===0)<=MAX_CARD_REQUEST_BYTES);
+    const payload=buildReply(elements,index===0);
+    assert.equal(payload.content.includes('<at id='),index===0);
+    const content=String(elements[0]?.content).split('\n');
+    assert.equal(content.shift(),'```ts');
+    assert.equal(content.pop(),'```');
+    return content;
+  });
+  assert.deepEqual(rendered,lines.map(line=>line.replaceAll('<','&lt;').replaceAll('>','&gt;')));
+});
+
+test('repeats a Markdown table header across pages without splitting rows',()=>{
+  const header='| 编号 | 说明 |\n| --- | --- |';
+  const rows=Array.from({length:28},(_,index)=>`| ${index} | ${'🙂\\|'.repeat(220)} |`);
+  const {pages,overflow}=paginateBody([header,...rows].join('\n'),requestBytes,true);
+  assert(!overflow);
+  assert(pages.length>1);
+  const rendered=pages.flatMap((elements,index)=>{
+    assert(requestBytes(elements,index===0)<=MAX_CARD_REQUEST_BYTES);
+    const content=String(elements[0]?.content);
+    assert(content.startsWith(header+'\n'));
+    return content.slice(header.length+1).split('\n');
+  });
+  assert.deepEqual(rendered,rows);
 });

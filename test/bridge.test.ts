@@ -190,7 +190,7 @@ class FeishuStub implements FeishuPort {
     stored.message = value;
   }
   async download(): Promise<Uint8Array> { throw new Error('Unexpected Feishu download'); }
-  async upload() { return 'mock-resource'; }
+  async upload(_kind:'image'|'file',_bytes:Uint8Array,_name:string) { return 'mock-resource'; }
   async isOwnerOnlyGroup() { return true; }
 }
 
@@ -912,4 +912,68 @@ test('recovers a /btw child message with a lost T3 ACK without reforking or repo
   assert.equal(app.t3.submissions.length, 1);
   assert.equal([...app.feishu.sent.values()].filter(value => value.message.content.includes('T3 侧聊')).length, 1);
   assert.deepEqual(findSent(app.feishu, 'Side answer only in its topic')?.target, { chatId: chat, rootId: topic.id });
+});
+
+test('updates the original streamed preview before delivering an exact Markdown attachment once',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const f=fixture(t,{maxAttachmentBytes:200_000});
+  const snap=f.t3.active.get('main')!;
+  const overflow='## 超长正文\r\n\r\n'+ '超'.repeat(21_000);
+  const messages:string[]=[];
+  const calls:{bytes:Uint8Array;name:string}[]=[];
+  f.feishu.upload=async (kind,bytes,name)=>{
+    assert.equal(kind,'file');
+    calls.push({bytes,name});
+    return 'file_markdown_fixture';
+  };
+  const patch=f.feishu.update.bind(f.feishu);
+  f.feishu.update=async (id,body)=>{messages.push('update');await patch(id,body);};
+  const send=f.feishu.send.bind(f.feishu);
+  f.feishu.send=async (target,body,uuid)=>{messages.push(body.type);return send(target,body,uuid);};
+  const streamed=message('overflow','assistant','## 超长正文',{complete:false});
+  snap.messages.push(streamed);
+  await f.bridge.tick();
+  const first=findSent(f.feishu,'超长正文')!;
+  assert(first);
+  assert.equal(calls.length,0);
+  Object.assign(streamed,{text:overflow,complete:true});
+  await f.bridge.tick();
+  assert.deepEqual(messages,['interactive','update','file']);
+  assert.equal(f.feishu.updates[0]?.id,first.id);
+  assert.match(first.message.content,/完整内容请见随后发送的 Markdown 附件/);
+  assert.deepEqual(calls,[{bytes:Buffer.from(overflow),name:'T3-完整正文.md'}]);
+  const file=[...f.feishu.sent.values()].find(value=>value.message.type==='file')!;
+  assert.deepEqual(file.target,first.target);
+  assert.equal(JSON.parse(file.message.content).file_key,'file_markdown_fixture');
+  await f.restart();
+  await f.bridge.tick();
+  assert.deepEqual(messages,['interactive','update','file']);
+  assert.equal(calls.length,1);
+});
+
+test('an oversized individual block still shows a preview when its attachment exceeds the configured limit',async t=>{
+  const f=fixture(t);
+  f.t3.active.get('main')!.messages.push(message('one-line','assistant','开头 '+ '🙂'.repeat(9_000)));
+  await f.bridge.tick();
+  const reply=findSent(f.feishu,'开头')!;
+  assert.equal([...f.feishu.sent.values()].filter(value=>value.message.type==='file').length,0);
+  assert.match(reply.message.content,/完整内容请在 T3 查看/);
+  assert.equal(JSON.parse(reply.message.content).body.elements[0].text.tag,'plain_text');
+});
+
+test('keeps continuation pages behind the first card while Feishu delivery is uncertain',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const f=fixture(t);
+  const code=Array.from({length:175},(_,index)=>`// code line ${index} ${'🙂'.repeat(60)}`);
+  f.t3.active.get('main')!.messages.push(message('paged','assistant',['```ts',...code,'```'].join('\n')));
+  f.feishu.loseNextSendAck=true;
+  await f.bridge.tick();
+  assert.equal(f.feishu.sent.size,1);
+  assert.equal(f.feishu.attempts.length,1);
+  t.mock.timers.tick(5_000);
+  await f.bridge.tick();
+  assert.equal(f.feishu.attempts[0]?.uuid,f.feishu.attempts[1]?.uuid);
+  assert.equal(f.feishu.sent.size,2);
+  const second=[...f.feishu.sent.values()][1]!;
+  assert.match(second.message.content,/code line 174/);
 });

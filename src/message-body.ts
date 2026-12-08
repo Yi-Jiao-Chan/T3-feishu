@@ -1,0 +1,262 @@
+import { fromMarkdown } from 'mdast-util-from-markdown';
+import { gfmTableFromMarkdown } from 'mdast-util-gfm-table';
+import { gfmTable } from 'micromark-extension-gfm-table';
+import type { Nodes, RootContent, Table } from 'mdast';
+import type { Json } from './types.js';
+
+// Card markdown supports native tags such as <at>; user-provided text must stay text.
+export const safe = (text: string): string => text.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+function markdownLines(content:string):{text:string;quoted:boolean;simpleQuote?:string}[] {
+  let fence:{mark:string;width:number;quoteDepth:number}|undefined;
+  return content.split('\n').map(line=>{
+    // Preserve only Markdown's structural quote markers. Feishu tags and
+    // literal comparison operators (including inside fenced code) stay text.
+    const quotes=[...line.matchAll(/ {0,3}>[ \t]?/gy)].slice(0,fence?.quoteDepth);
+    const prefix=quotes.map(match=>match[0]).join('');
+    const body=line.slice(prefix.length);
+    const marker=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body);
+    const simple=quotes.length===1&&!fence&&!marker&&!/^(?: {4}|\t| {0,3}(?:#|\||[-+*]\s|\d+[.)]\s|[-*_]{3,}\s*$))/.test(body)&&!body.includes('`');
+    if(marker){
+      const run=marker[1]!,tail=marker[2]!;
+      if(fence){
+        if(run[0]===fence.mark&&run.length>=fence.width&&!tail.trim())fence=undefined;
+      }else if(run[0]==='~'||!tail.includes('`'))fence={mark:run[0]!,width:run.length,quoteDepth:quotes.length};
+    }
+    return {text:prefix+safe(body),quoted:quotes.length>0,simpleQuote:simple?safe(body.trimEnd()):undefined};
+  });
+}
+export const safeMarkdown = (content:string):string => markdownLines(content).map(line=>line.text).join('\n');
+export const markdown = (content: string, textSize = 'normal'): Json => ({tag:'markdown',content:safeMarkdown(content),text_size:textSize,margin:'0px'});
+
+export function markdownBody(content:string):Json[] {
+  const lines=markdownLines(content);
+  const parts:Json[]=[];
+  const push=(text:string)=>{
+    if(text.trim())parts.push({tag:'markdown',content:text,text_size:'normal',margin:'0px'});
+  };
+  const range=(start:number,end:number)=>lines.slice(start,end).map(line=>line.text).join('\n').replace(/^\n+|\n+$/g,'');
+  let start=0;
+  for(let i=0;i<lines.length&&parts.length<40;i++){
+    if(!lines[i]!.quoted||(i>0&&lines[i-1]!.text.trim()))continue;
+    let end=i+1;
+    while(lines[end]?.quoted)end++;
+    const quote=lines.slice(i,end);
+    if(!lines[end]?.text.trim()&&quote.every(line=>line.simpleQuote!==undefined)&&quote.some(line=>line.simpleQuote)){
+      push(range(start,i));
+      // Feishu collapses empty quote lines. Preserve paragraph breaks with
+      // trusted markup while keeping the block in one native quote.
+      let text='',paragraph=false;
+      for(const {simpleQuote} of quote){
+        if(!simpleQuote){paragraph=true;continue;}
+        text+=(text?(paragraph?'<br><br>':'<br>'):'')+simpleQuote;
+        paragraph=false;
+      }
+      push('> '+text);
+      start=end;
+    }
+    i=end-1;
+  }
+  push(range(start,lines.length));
+  return parts;
+}
+
+type Parsed = ReturnType<typeof fromMarkdown>;
+const tableOptions = {extensions:[gfmTable()],mdastExtensions:[gfmTableFromMarkdown()]};
+const parse = (text:string):Parsed => fromMarkdown(text,tableOptions);
+const raw = (source:string,node:Nodes):string => source.slice(node.position?.start.offset,node.position?.end.offset);
+const inlineSource = (source:string,nodes:Nodes[]) => nodes.length
+  ? source.slice(nodes[0]!.position?.start.offset,nodes.at(-1)!.position?.end.offset)
+  : '';
+
+// The Markdown image widget expects an uploaded image key, not a URL.
+const imageKey = /^img_v\d+_[\w-]+$/i;
+const textLabel = (text:string):string => text.replace(/\s+/g,' ').replace(/[\\`*_\[\]~|]/g,'\\$&');
+function destination(url:string):string {
+  return url.replace(/[\s\x00-\x1f<>()\\\[\]]/g,character=>encodeURIComponent(character).replace(/[()]/g,c=>c==='('? '%28':'%29'));
+}
+function httpsImage(url:string):string|undefined {
+  if(!/^https:\/\//i.test(url))return;
+  try{
+    const parsed=new URL(url);
+    if(parsed.hostname&&!parsed.username&&!parsed.password)return destination(parsed.href);
+  }catch{ /* The alt text remains usable for a malformed image URL. */ }
+}
+
+export function rewriteReferences(source:string,attachmentsOnly=false,tree?:Parsed):string {
+  if(attachmentsOnly&&!source.includes('t3-context://'))return source;
+  const document=tree??parse(source);
+  const definitions=new Map<string,string>();
+  for(const node of document.children){
+    if(node.type==='definition'&&!definitions.has(node.identifier))definitions.set(node.identifier,node.url);
+  }
+  const edits:{start:number;end:number;text:string}[]=[];
+  function visit(node:Nodes,insideLink=false){
+    let wrap=insideLink;
+    const start=node.position?.start.offset,end=node.position?.end.offset;
+    if(start!==undefined&&end!==undefined){
+      if(node.type==='image'||node.type==='imageReference'){
+        const url=node.type==='image'?node.url:definitions.get(node.identifier);
+        if(url!==undefined&&(!attachmentsOnly||url.startsWith('t3-context://'))){
+          const label=textLabel(node.alt?.trim()||'图片');
+          if(node.type==='image'&&imageKey.test(url))return;
+          const external=insideLink?undefined:httpsImage(url);
+          edits.push({start,end,text:imageKey.test(url)?`![${label}](${url})`:external?`[${label}](${external})`:label});
+          return;
+        }
+      }
+      if(node.type==='link'||node.type==='linkReference'){
+        const url=node.type==='link'?node.url:definitions.get(node.identifier);
+        const local=url?.startsWith('t3-context://');
+        wrap ||= !local;
+        // References and definitions may land in different card elements/pages.
+        if(local||(!attachmentsOnly&&node.type==='linkReference'&&url!==undefined)){
+          const labelStart=node.children[0]?.position?.start.offset??start;
+          const labelEnd=node.children.at(-1)?.position?.end.offset??start;
+          edits.push({start,end:labelStart,text:local?'':'['});
+          edits.push({start:labelEnd,end,text:local?'':`](${destination(url!)})`});
+        }
+      }
+    }
+    if('children' in node)for(const child of node.children)visit(child,wrap);
+  }
+  visit(document);
+  if(!edits.length)return source;
+  let offset=0;
+  const fragments=[];
+  for(const edit of edits.sort((a,b)=>a.start-b.start||a.end-b.end)){
+    fragments.push(source.slice(offset,edit.start),edit.text);
+    offset=edit.end;
+  }
+  fragments.push(source.slice(offset));
+  return fragments.join('');
+}
+
+type Block = { units:number; render:(start:number,end:number)=>string|Json };
+const prose = (text:string):Block => ({units:1,render:()=>text});
+
+function plainText(node:Nodes):string {
+  if(node.type==='image'||node.type==='imageReference')return node.alt??'';
+  if('value' in node)return node.value;
+  if('children' in node)return node.children.map(plainText).join('');
+  return ' ';
+}
+
+function tableBlock(source:string,node:Table):Block {
+  const [header,...rows]=node.children;
+  if(!header||!rows.length)return prose(raw(source,node));
+  const cellText = (cell:typeof header.children[number])=>inlineSource(source,cell.children).replaceAll('\\|','|');
+  const headers=header.children.map(cellText);
+  const body=rows.map(row=>row.children.slice(0,headers.length).map(cellText));
+  const native=headers.length<=10&&rows.length<=50&&(headers.length>=4||rows.length>5)
+    && [headers,...body].every(row=>row.every(cell=>cell.length<=320&&!cell.includes('![')));
+  if(!native){
+    const top=source.slice(node.position?.start.offset,rows[0]!.position?.start.offset).trimEnd();
+    return {units:rows.length,render:(start,end)=>[top,...rows.slice(start,end).map(row=>raw(source,row))].join('\n')};
+  }
+  const columns=header.children.map((cell,index)=>({
+    name:`c${index}`,display_name:safe(plainText(cell))||' ',data_type:'lark_md',width:'auto',
+  }));
+  return {units:rows.length,render:(start,end)=>({
+    tag:'table',page_size:Math.min(10,end-start),row_height:'auto',row_max_height:'300px',
+    header_style:{background_style:'grey',text_align:'left',bold:true,lines:2},columns,
+    rows:body.slice(start,end).map(row=>Object.fromEntries(columns.map(({name},index)=>[name,safeMarkdown(row[index]??'')]))),
+  })};
+}
+
+function codeBlock(source:string,node:Extract<RootContent,{type:'code'}>):Block {
+  const first=raw(source,node).split('\n',1)[0]!;
+  const fence=/^(`{3,}|~{3,})/.exec(first);
+  const lines=node.value.split('\n');
+  // Indented code has no original fence. Use one wider than any run inside it.
+  const marker=fence?.[1]??'`'.repeat(lines.reduce((width,line)=>Math.max(width,(/^ *(`+)/.exec(line)?.[1]?.length??0)+1),3));
+  const opening=fence?first:marker;
+  return {units:lines.length,render:(start,end)=>[opening,...lines.slice(start,end),marker].join('\n')};
+}
+
+function parseBody(text:string):{source:string;blocks:Block[]} {
+  // A pathological reply already needs an attachment; limit work spent building its preview.
+  const bounded=text.length>262144?text.slice(0,65536).replace(/\n[^\n]*$/,''):text;
+  let source=bounded.replace(/\r\n?/g,'\n');
+  let document=parse(source);
+  const normalized=rewriteReferences(source,false,document);
+  if(normalized!==source){
+    source=normalized;
+    document=parse(source);
+  }
+  let headings=0;
+  const blocks=document.children.flatMap(node=>{
+    if(node.type==='definition')return [];
+    if(node.type==='table')return [tableBlock(source,node)];
+    if(node.type==='code')return [codeBlock(source,node)];
+    if(node.type==='heading'){
+      const title=inlineSource(source,node.children);
+      if(title&&node.depth<=2&&headings++<6)return [{units:1,render:()=>markdown(title,'heading-2')}];
+      return [title?prose(`**${title}**`):prose(raw(source,node))];
+    }
+    return [prose(raw(source,node))];
+  });
+  return {source,blocks};
+}
+
+export const MAX_CARD_REQUEST_BYTES=29_000;
+const PREVIEW_REQUEST_BYTES=8_000;
+const MAX_PAGES=4;
+export function paginateBody(text:string,measure:(elements:Json[],first:boolean)=>number,complete:boolean):{pages:Json[][];overflow:boolean} {
+  // Each unit is one block, one code line, or one table row. Rendering any
+  // contiguous range reconstructs its enclosing fence or table header.
+  let total=0;
+  const body=parseBody(text);
+  const sections=body.blocks.map(block=>{
+    const start=total;
+    total+=block.units;
+    return {block,start,end:total};
+  });
+  function render(start:number,end:number):Json[] {
+    const elements:Json[]=[];
+    let buffer:string[]=[];
+    const flush=()=>{
+      if(buffer.length)elements.push(...markdownBody(buffer.join('\n\n')));
+      buffer=[];
+    };
+    for(const section of sections){
+      if(section.end<=start)continue;
+      if(section.start>=end)break;
+      const part=section.block.render(Math.max(0,start-section.start),Math.min(end,section.end)-section.start);
+      if(typeof part==='string')buffer.push(part);
+      else{flush();elements.push(part);}
+    }
+    flush();
+    return elements;
+  }
+  function fit(start:number,limit:number,first:boolean){
+    let best:Json[]=[];
+    let low=start+1,high=total;
+    while(low<=high){
+      const end=Math.floor((low+high)/2),candidate=render(start,end);
+      if(candidate.length<=48&&measure(candidate,first)<=limit){
+        best=candidate;
+        low=end+1;
+      }else high=end-1;
+    }
+    return {end:low-1,elements:best};
+  }
+  if(text.length<=262144){
+    const pages:Json[][]=[];
+    let start=0;
+    for(let index=0;index<(complete?MAX_PAGES:1);index++){
+      const page=fit(start,MAX_CARD_REQUEST_BYTES,index===0);
+      if(page.end===total)return {pages:[...pages,page.elements],overflow:false};
+      if(page.end===start)break;
+      pages.push(page.elements);
+      start=page.end;
+    }
+  }
+  const preview=fit(0,complete?PREVIEW_REQUEST_BYTES:MAX_CARD_REQUEST_BYTES-1000,true).elements;
+  if(!preview.length&&body.source.trim()){
+    // A single oversized line cannot be split without breaking its Markdown.
+    // Show an inert excerpt while the attachment carries the exact source.
+    const excerpt=Array.from(body.source.trimStart().slice(0,1400)).slice(0,1000).join('').replace(/[\uD800-\uDBFF]$/u,'');
+    preview.push({tag:'div',text:{tag:'plain_text',content:`${excerpt}…`,text_size:'normal'},margin:'0px'});
+  }
+  return {pages:[preview],overflow:true};
+}

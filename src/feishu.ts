@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { addAbortSignal, Readable } from 'node:stream';
 import * as lark from '@larksuiteoapi/node-sdk';
 import { enableCardFrames, type Diagnostic } from './feishu-ws.js';
-import { normalizeCardContent } from './cards.js';
+import { feishuSendBody, normalizeCardContent } from './cards.js';
 import {
   CotRejectedError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
   type Incoming, type Json, type PlatformMessage,
@@ -442,13 +442,13 @@ export class FeishuGateway implements FeishuPort {
     const operation = target.rootId ? 'reply to message' : 'send message';
     // Also normalize frozen attempts persisted by older bridge versions, keeping
     // their original UUID so recovery cannot create a duplicate message.
-    const data = { msg_type: message.type, content: message.type === 'interactive' ? normalizeCardContent(message.content) : message.content, uuid };
+    const data = feishuSendBody(target,message,uuid);
     const result = await this.json(operation, target.rootId ? {
       method: 'POST', url: `${IM}/messages/${pathSegment(target.rootId)}/reply`,
-      data: { ...data, reply_in_thread: true },
+      data,
     } : {
       method: 'POST', url: `${IM}/messages`, params: { receive_id_type: 'chat_id' },
-      data: { ...data, receive_id: target.chatId },
+      data,
     });
     return this.outputId(operation, result, 'message_id');
   }

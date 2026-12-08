@@ -32,11 +32,13 @@ export class Store {
     for(const column of ['attempt_payload','attempt_hash'])if(!outboxColumns.includes(column))this.db.exec(`ALTER TABLE outbox ADD COLUMN ${column} TEXT`);
     for(const column of ['first_attempt_at','retry_at','attempts'])if(!outboxColumns.includes(column))this.db.exec(`ALTER TABLE outbox ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
     if(!outboxColumns.includes('cot_key'))this.db.exec('ALTER TABLE outbox ADD COLUMN cot_key TEXT');
+    if(!outboxColumns.includes('after_key'))this.db.exec('ALTER TABLE outbox ADD COLUMN after_key TEXT');
     // In-flight effects survive process death as uncertain, never as unsent.
     this.db.exec("UPDATE inbox SET state='unknown' WHERE state='dispatching'; UPDATE outbox SET state='unknown' WHERE state='sending'; UPDATE groups SET state='unknown' WHERE state='creating'; UPDATE cot_streams SET state='unknown' WHERE state='dispatching'");
     if (!this.meta('discoverySince')) this.setMeta('discoverySince', new Date().toISOString());
     if (!this.meta('nativeCotSince')) this.setMeta('nativeCotSince', new Date().toISOString());
     if (!this.meta('replyMentionsSince')) this.setMeta('replyMentionsSince', new Date().toISOString());
+    if (!this.meta('bodyLayoutSince')) this.setMeta('bodyLayoutSince', new Date().toISOString());
   }
   close(): void { this.db.close(); }
   meta(key: string): string | undefined { return (this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as {value: string} | undefined)?.value; }
@@ -70,16 +72,16 @@ export class Store {
   }
   attachment(key: string): string | undefined { return (this.db.prepare('SELECT value FROM attachments WHERE key=?').get(key) as {value: string} | undefined)?.value; }
   cacheAttachment(key: string, value: unknown): void { this.db.prepare('INSERT INTO attachments VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value)); }
-  stage(key: string, target: Target, message: PlatformMessage, cotKey?: string): void {
+  stage(key: string, target: Target, message: PlatformMessage, cotKey?: string, afterKey?: string): void {
     const payload = JSON.stringify(message), hash = stableId(payload);
-    this.db.prepare(`INSERT INTO outbox(key,chat_id,root_id,payload,hash,nonce,created_at) VALUES(?,?,?,?,?,?,?)
+    this.db.prepare(`INSERT INTO outbox(key,chat_id,root_id,payload,hash,nonce,created_at,cot_key,after_key) VALUES(?,?,?,?,?,?,?,?,?)
       ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,hash=excluded.hash,
-      state=CASE WHEN outbox.hash=excluded.hash THEN outbox.state WHEN outbox.message_id IS NOT NULL THEN 'pending' ELSE outbox.state END`).run(key, target.chatId, target.rootId ?? '', payload, hash, randomUUID(), new Date().toISOString());
-    if(cotKey)this.db.prepare('UPDATE outbox SET cot_key=? WHERE key=?').run(cotKey,key);
+      cot_key=COALESCE(excluded.cot_key,outbox.cot_key),after_key=COALESCE(excluded.after_key,outbox.after_key),
+      state=CASE WHEN outbox.hash=excluded.hash THEN outbox.state WHEN outbox.message_id IS NOT NULL THEN 'pending' ELSE outbox.state END`).run(key, target.chatId, target.rootId ?? '', payload, hash, randomUUID(), new Date().toISOString(),cotKey??null,afterKey??null);
   }
   deliveries(): Delivery[] {
     this.db.prepare("UPDATE outbox SET state='needs-review' WHERE state='unknown' AND message_id IS NULL AND first_attempt_at>0 AND first_attempt_at<?").run(Date.now()-50*60000);
-    return this.db.prepare("SELECT * FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? AND NOT EXISTS(SELECT 1 FROM cot_streams c WHERE c.key=outbox.cot_key AND c.state IN ('ready','active','dispatching')) ORDER BY retry_at,created_at LIMIT 50").all(Date.now()) as unknown as Delivery[];
+    return this.db.prepare("SELECT * FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? AND NOT EXISTS(SELECT 1 FROM cot_streams c WHERE c.key=outbox.cot_key AND c.state IN ('ready','active','dispatching')) AND (after_key IS NULL OR EXISTS(SELECT 1 FROM outbox parent WHERE parent.key=outbox.after_key AND parent.state='sent')) ORDER BY retry_at,created_at LIMIT 50").all(Date.now()) as unknown as Delivery[];
   }
   delivering(key: string,payload: string,hash: string): void { this.db.prepare("UPDATE outbox SET state='sending',attempt_payload=?,attempt_hash=?,first_attempt_at=CASE WHEN first_attempt_at=0 THEN ? ELSE first_attempt_at END WHERE key=?").run(payload,hash,Date.now(),key); }
   delivered(key: string, id: string, hash: string): void { this.db.prepare("UPDATE outbox SET message_id=?,sent_hash=?,attempts=0,retry_at=0,state=CASE WHEN hash=? THEN 'sent' ELSE 'pending' END WHERE key=?").run(id, hash, hash, key); }

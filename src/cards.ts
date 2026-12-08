@@ -1,67 +1,14 @@
-import type { AnsweredRequest, Json, PlatformMessage, PendingRequest } from './types.js';
+import { markdown, markdownBody, safe, rewriteReferences } from './message-body.js';
+import type { AnsweredRequest, Json, PlatformMessage, PendingRequest, Target } from './types.js';
 
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
   model?: string; effort?: string; context?: string; mention?: string;
+  bodyElements?: Json[];
 };
 type CardButton = { label: string; token: string };
 
-// Card markdown supports native tags such as <at>; user-provided text must stay text.
-const safe = (text: string): string => text.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const footerText = (text:string):string => safe(text).replace(/[\\`*_\[\]~]/g,'\\$&');
-function markdownLines(content:string):{text:string;quoted:boolean;simpleQuote?:string}[] {
-  let fence:{mark:string;width:number;quoteDepth:number}|undefined;
-  return content.split('\n').map(line=>{
-    // Preserve only Markdown's structural quote markers. Feishu tags and
-    // literal comparison operators (including inside fenced code) stay text.
-    const quotes=[...line.matchAll(/ {0,3}>[ \t]?/gy)].slice(0,fence?.quoteDepth);
-    const prefix=quotes.map(match=>match[0]).join('');
-    const body=line.slice(prefix.length);
-    const marker=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body);
-    const simple=quotes.length===1&&!fence&&!marker&&!/^(?: {4}|\t| {0,3}(?:#|\||[-+*]\s|\d+[.)]\s|[-*_]{3,}\s*$))/.test(body)&&!body.includes('`');
-    if(marker){
-      const run=marker[1]!,tail=marker[2]!;
-      if(fence){
-        if(run[0]===fence.mark&&run.length>=fence.width&&!tail.trim())fence=undefined;
-      }else if(run[0]==='~'||!tail.includes('`'))fence={mark:run[0]!,width:run.length,quoteDepth:quotes.length};
-    }
-    return {text:prefix+safe(body),quoted:quotes.length>0,simpleQuote:simple?safe(body.trimEnd()):undefined};
-  });
-}
-const safeMarkdown = (content:string):string => markdownLines(content).map(line=>line.text).join('\n');
-const markdown = (content: string, textSize = 'normal'): Json => ({tag:'markdown',content:safeMarkdown(content),text_size:textSize,margin:'0px'});
-
-function messageBody(content:string):Json[] {
-  const lines=markdownLines(content);
-  const parts:Json[]=[];
-  const push=(text:string)=>{
-    if(text.trim())parts.push({tag:'markdown',content:text,text_size:'normal',margin:'0px'});
-  };
-  const range=(start:number,end:number)=>lines.slice(start,end).map(line=>line.text).join('\n').replace(/^\n+|\n+$/g,'');
-  let start=0;
-  for(let i=0;i<lines.length&&parts.length<40;i++){
-    if(!lines[i]!.quoted||(i>0&&lines[i-1]!.text.trim()))continue;
-    let end=i+1;
-    while(lines[end]?.quoted)end++;
-    const quote=lines.slice(i,end);
-    if(!lines[end]?.text.trim()&&quote.every(line=>line.simpleQuote!==undefined)&&quote.some(line=>line.simpleQuote)){
-      push(range(start,i));
-      // Feishu collapses empty quote lines. Preserve paragraph breaks with
-      // trusted markup while keeping the block in one native quote.
-      let text='',paragraph=false;
-      for(const {simpleQuote} of quote){
-        if(!simpleQuote){paragraph=true;continue;}
-        text+=(text?(paragraph?'<br><br>':'<br>'):'')+simpleQuote;
-        paragraph=false;
-      }
-      push('> '+text);
-      start=end;
-    }
-    i=end-1;
-  }
-  push(range(start,lines.length));
-  return parts;
-}
 const panel = (title: string, content: string, expanded = false): Json => ({
   tag:'collapsible_panel',expanded,padding:'0px',vertical_spacing:'4px',margin:'0px',
   header:{title:{tag:'plain_text',content:title,text_size:'notation',text_color:'grey'},padding:'0px',
@@ -78,7 +25,7 @@ export function normalizeCardContent(content: string): string {
       if (element.tag === 'markdown' && typeof element.content === 'string') {
         // Mac's composer embeds local attachment references in its Markdown.
         // Feishu treats image URLs as image keys; the actual files are sent separately.
-        const text = element.content.replace(/!?\[((?:\\.|[^\]\\\r\n])*)\]\(t3-context:\/\/[^\s)]+\)/g, '$1');
+        const text = rewriteReferences(element.content, true);
         changed ||= text !== element.content;
         element.content = text;
       }
@@ -86,6 +33,14 @@ export function normalizeCardContent(content: string): string {
     return value;
   });
   return changed ? JSON.stringify(document) : content;
+}
+
+// Share the transport shape with the size check, including the escaped card
+// JSON, UUID, and the group or topic routing fields.
+export function feishuSendBody(target:Target,message:PlatformMessage,uuid:string):Json {
+  const content=message.type==='interactive'?normalizeCardContent(message.content):message.content;
+  const data={msg_type:message.type,content,uuid};
+  return target.rootId?{...data,reply_in_thread:true}:{...data,receive_id:target.chatId};
 }
 
 export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
@@ -107,7 +62,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     elements.push(history);
   } else {
     if (!reply && !input) elements.push(markdown(title,'notation'));
-    elements.push(...(reply||input?messageBody(body):[markdown(body)]));
+    elements.push(...(reply||input?(options.bodyElements?.length ? options.bodyElements : markdownBody(body)):[markdown(body)]));
     if (options.details) elements.push(panel('详情', options.details));
     if (reply || input) {
       const runtime=options.model?`**${footerText(options.model)}**`:undefined;
