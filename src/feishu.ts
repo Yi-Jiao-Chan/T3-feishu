@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { addAbortSignal, Readable } from 'node:stream';
 import * as lark from '@larksuiteoapi/node-sdk';
+import { enableCardFrames, type Diagnostic } from './feishu-ws.js';
 import {
   CotRejectedError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
   type Incoming, type Json, type PlatformMessage,
@@ -34,6 +35,7 @@ interface FeishuConfig {
 type ApiRequest = Parameters<lark.Client['request']>[0];
 
 interface GatewayDependencies {
+  diagnostic?: Diagnostic;
   api?: { request(request: ApiRequest): Promise<unknown> };
   createSocket?: (callbacks: {
     onReady: () => void;
@@ -273,9 +275,11 @@ export class FeishuGateway implements FeishuPort {
   private readonly allowBotMessages: boolean;
   private botIdentity?: Promise<string>;
   private stopConnection?: () => void;
+  private readonly diagnostic: Diagnostic;
 
   constructor(config: FeishuConfig, deps: GatewayDependencies = {}) {
     this.appId = config.appId;
+    this.diagnostic = deps.diagnostic ?? discard;
     this.allowBotMessages = config.allowBotMessages === true;
     this.timeoutMs = deps.timeoutMs ?? API_TIMEOUT_MS;
     this.startupTimeoutMs = deps.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
@@ -285,9 +289,9 @@ export class FeishuGateway implements FeishuPort {
       httpInstance: createHttpClient(this.timeoutMs),
     };
     this.api = deps.api ?? new lark.Client(settings);
-    this.createSocket = deps.createSocket ?? (callbacks => new lark.WSClient({
+    this.createSocket = deps.createSocket ?? (callbacks => enableCardFrames(new lark.WSClient({
       ...settings, ...callbacks, handshakeTimeoutMs: this.timeoutMs, wsConfig: { pingTimeout: 10 },
-    }));
+    }), this.diagnostic));
   }
 
   async start(onMessage: (message: Incoming) => Promise<void>, onClick: (click: CardClick) => Promise<void>) {
@@ -310,6 +314,12 @@ export class FeishuGateway implements FeishuPort {
         },
         'card.action.trigger': async (payload: unknown) => {
           const click = decodeCardClick(payload, this.appId);
+          const event = eventParts(payload, this.appId)?.event;
+          this.diagnostic('feishu.card_callback', {
+            decoded: !!click, actionTag: string(object(event?.action)?.tag),
+            hasOperator: !!object(event?.operator), hasContext: !!object(event?.context),
+            hasValue: !!object(object(event?.action)?.value), hasForm: !!object(object(event?.action)?.form_value),
+          });
           // The bridge resolves this promise after persistence. The SDK then
           // acknowledges the callback while the queued work runs separately.
           if (click && !lifetime.signal.aborted) await onClick(click);
