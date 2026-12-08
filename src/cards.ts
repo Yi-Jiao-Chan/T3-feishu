@@ -47,9 +47,14 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     const fields: Json[] = [];
     questions.forEach((q,i) => {
       fields.push(markdown(q.text));
-      if (q.options.length) fields.push(markdown(`可选：${q.options.join(' / ')}`,'notation'));
-      fields.push({tag:'input',name:`q${i}`,input_type:'multiline_text',required:true,
-        placeholder:{tag:'plain_text',content:'输入回答'},max_length:1000});
+      if (q.options.length) {
+        fields.push({tag:q.multiple?'multi_select_static':'select_static',name:`q${i}`,required:true,width:'fill',
+          placeholder:{tag:'plain_text',content:q.multiple?'请选择答案（可多选）':'请选择一个答案'},
+          options:q.options.map((label,index)=>({text:{tag:'plain_text',content:label},value:`option_${index}`}))});
+      } else {
+        fields.push({tag:'input',name:`q${i}`,input_type:'multiline_text',required:true,width:'fill',
+          placeholder:{tag:'plain_text',content:'输入回答'},max_length:1000,rows:1,auto_resize:true,max_rows:4});
+      }
     });
     fields.push({tag:'button',text:{tag:'plain_text',content:buttons[0].label},type:'text',size:'small',
       name:'submit',form_action_type:'submit',value:{token:buttons[0].token}});

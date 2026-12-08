@@ -280,8 +280,17 @@ export class Bridge {
       const answers:Record<string,string[]>={};
       for(let i=0;i<req.questions.length;i++){
         const q=req.questions[i]!,value=click.form?.[`q${i}`];
-        if(typeof value!=='string'||!value.trim()){this.store.state(row.id,'ignored');return;}
-        answers[q.id]=q.multiple?value.split(/[,，]/).map(s=>s.trim()).filter(Boolean):[value];
+        if(q.options.length){
+          const selected=q.multiple?value:[value];
+          if(!Array.isArray(selected)||!selected.length||!selected.every(v=>typeof v==='string')){this.store.state(row.id,'ignored');return;}
+          const labels=selected.map(v=>q.options.find((_,index)=>v===`option_${index}`));
+          if(labels.some(label=>label===undefined)){this.store.state(row.id,'ignored');return;}
+          // Keep option labels intact, including commas; T3 maps them to native option values.
+          answers[q.id]=[...new Set(labels as string[])];
+        }else{
+          if(typeof value!=='string'||!value.trim()){this.store.state(row.id,'ignored');return;}
+          answers[q.id]=[value];
+        }
       }
       await this.performResponse(row,a.thread_id,req,{answers});
     }

@@ -28,15 +28,38 @@ test('thinking is folded, escapes its content, and reflects completion', () => {
 test('preserves callback tokens for normal buttons and form submission', () => {
   const normal = render('需要审批', 'approve', [{label:'同意',token:'approval-token'}]);
   assert.equal(normal.body.elements[2].columns[0].elements[0].behaviors[0].value.token, 'approval-token');
-  const form = render('需要回答', 'answer', [{label:'提交',token:'answer-token'}], [{text:'选择 <at>',options:['A','B']}]);
+  const form = render('需要回答', 'answer', [{label:'提交',token:'answer-token'}], [{id:'choice',text:'选择 <at>',options:['A','B'],multiple:false}]);
   const elements = form.body.elements[2].elements;
   assert.equal(elements[0].content, '选择 &lt;at&gt;');
-  assert.equal(elements[2].name, 'q0');
-  assert.equal(elements[2].input_type, 'multiline_text');
-  assert.deepEqual(elements[3].value, {token:'answer-token'});
-  assert.equal(elements[3].form_action_type, 'submit');
-  assert.equal(elements[3].name, 'submit');
-  assert.equal(elements[3].behaviors, undefined);
+  assert.equal(elements[1].name, 'q0');
+  assert.equal(elements[1].tag, 'select_static');
+  assert.equal(elements[1].required, true);
+  assert.deepEqual(elements[1].options, [
+    {text:{tag:'plain_text',content:'A'},value:'option_0'},
+    {text:{tag:'plain_text',content:'B'},value:'option_1'},
+  ]);
+  assert.deepEqual(elements[2].value, {token:'answer-token'});
+  assert.equal(elements[2].form_action_type, 'submit');
+  assert.equal(elements[2].name, 'submit');
+  assert.equal(elements[2].behaviors, undefined);
+});
+
+test('choice questions use native selects and only open questions use text inputs', () => {
+  const form = render('需要回答','answer',[{label:'提交',token:'token'}],[
+    {id:'single',text:'Pick one',options:['A, B','<at id="all">'],multiple:false},
+    {id:'multi',text:'Pick several',options:['Alpha','Beta'],multiple:true},
+    {id:'open',text:'Explain',options:[],multiple:false},
+  ]).body.elements.find((element:any)=>element.tag==='form');
+  const fields = form.elements.filter((element:any)=>element.name?.startsWith('q'));
+  assert.deepEqual(fields.map((field:any)=>[field.name,field.tag]),[
+    ['q0','select_static'],['q1','multi_select_static'],['q2','input'],
+  ]);
+  assert.equal(fields[0].options[1].text.tag,'plain_text');
+  assert.equal(fields[0].options[1].text.content,'<at id="all">');
+  assert.equal(fields[1].required,true);
+  assert.equal(fields[1].selected_values,undefined,'do not silently preselect answers');
+  assert.equal(fields[2].input_type,'multiline_text');
+  assert.equal(fields[2].rows,1);
 });
 
 test('collapses details and completed progress while running progress stays expanded', () => {

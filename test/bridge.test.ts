@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Bridge } from '../src/bridge.js';
+import { decodeCardClick } from '../src/feishu.js';
 import type { Config } from '../src/config.js';
 import { Store } from '../src/store.js';
 import {
@@ -73,7 +74,7 @@ class T3Stub implements T3Port {
   readonly active = new Map<string, ThreadSnapshot>([['main', thread('main')]]);
   readonly submissions: { threadId: string; submission: Submission }[] = [];
   readonly forks: { parent: string; child: string; commandId: string }[] = [];
-  readonly responses: { threadId: string; requestId: string; decision?: string }[] = [];
+  readonly responses: { threadId: string; requestId: string; decision?: string; answers?: Record<string,string[]> }[] = [];
   readonly downloaded: string[] = [];
   loseNextSendAck = false;
 
@@ -110,8 +111,8 @@ class T3Stub implements T3Port {
     return Uint8Array.of(1, 2);
   }
   async stop() { throw new Error('Unexpected T3 stop'); }
-  async respond(threadId: string, request: PendingRequest, response: { decision?: string }) {
-    this.responses.push({ threadId, requestId: request.id, decision: response.decision });
+  async respond(threadId: string, request: PendingRequest, response: { decision?: string; answers?: Record<string,string[]> }) {
+    this.responses.push({ threadId, requestId: request.id, ...structuredClone(response) });
     const snapshot = this.active.get(threadId);
     assert(snapshot);
     snapshot.requests = snapshot.requests.filter(value => value.id !== request.id);
@@ -215,6 +216,69 @@ function cardToken(sent: Sent): string {
   assert(token);
   return token;
 }
+
+const questionRequest: PendingRequest = {
+  id:'question-1',runId:'run-1',kind:'question',title:'Choose and explain',decisions:[],raw:{},
+  questions:[
+    {id:'single',text:'Pick one',options:['Alpha','Beta'],multiple:false},
+    {id:'multi',text:'Pick several',options:['First, with comma','Second'],multiple:true},
+    {id:'open',text:'Explain',options:[],multiple:false},
+  ],
+};
+
+function questionClick(sent: Sent, id: string, form: Record<string,unknown>): CardClick {
+  const doc=JSON.parse(sent.message.content);
+  const fields=doc.body.elements.find((element:any)=>element.tag==='form').elements;
+  const token=fields.find((element:any)=>element.form_action_type==='submit').value.token;
+  const click=decodeCardClick({
+    header:{event_id:id,app_id:appId},
+    event:{operator:{open_id:owner},context:{open_chat_id:chat,open_message_id:sent.id},
+      action:{tag:'button',name:'submit',value:{token},form_value:form}},
+  },appId);
+  assert(click);
+  return click;
+}
+
+test('native single/multi-select form submits intact answers once, including after restart', async t => {
+  const app=fixture(t);
+  app.t3.active.get('main')!.requests.push(structuredClone(questionRequest));
+  await app.bridge.tick();
+  const sent=findSent(app.feishu,questionRequest.title)!;
+  assert(sent);
+  const click=questionClick(sent,'cb_choices',{q0:'option_1',q1:['option_0','option_1'],q2:'  text, with，commas\nand newline  '});
+  await app.restart();
+  await app.bridge.acceptClick(click);
+  await app.bridge.acceptClick(click);
+  await app.bridge.tick();
+  assert.deepEqual(app.t3.responses,[{
+    threadId:'main',requestId:questionRequest.id,
+    answers:{single:['Beta'],multi:['First, with comma','Second'],open:['  text, with，commas\nand newline  ']},
+  }]);
+  assert(app.feishu.updates.some(update=>update.id===sent.id));
+  await app.bridge.acceptClick({...click,id:'cb_stale_choices'});
+  await app.bridge.tick();
+  assert.equal(app.t3.responses.length,1,'stale buttons must not resume a different request');
+});
+
+test('rejects missing, unknown or wrongly shaped select values without consuming the request', async t => {
+  const app=fixture(t);
+  app.t3.active.get('main')!.requests.push(structuredClone(questionRequest));
+  await app.bridge.tick();
+  const sent=findSent(app.feishu,questionRequest.title)!;
+  assert(sent);
+  const valid={q0:'option_0',q1:['option_0'],q2:'explanation'};
+  const invalid=[
+    {q0:''},{q0:['option_0']},{q0:'Alpha'},{q0:'option_99'},
+    {q1:'option_0,option_1'},{q1:[]},{q1:['option_0','option_99']},{q1:[0]},
+    {q2:'   '},{q2:['explanation']},
+  ];
+  for(const [index,change] of invalid.entries()){
+    await app.bridge.acceptClick(questionClick(sent,`cb_invalid_${index}`,{...valid,...change}));
+    await app.bridge.tick();
+  }
+  assert.equal(app.t3.responses.length,0);
+  assert.equal(app.t3.active.get('main')!.requests.length,1);
+});
 
 test('deduplicates redeliveries by event ID and accepts independent equal text', async t => {
   const app = fixture(t);
