@@ -73,7 +73,9 @@ async function waitReply(id,marker){
   const original=s.messages.find(m=>m.id===submitted.messageId);assert(original);
   const answer=matches(s);
   const delivery=await until('Feishu output receipt',()=>db.prepare('SELECT * FROM outbox WHERE key=? AND state=?').get(`message:${state.threadId}:${answer.id}:0`,'sent'));
+  assert.equal(delivery.chat_id,state.chatId);
   const read=await f.api.request({method:'GET',url:'/open-apis/im/v1/messages/'+delivery.message_id});assert.equal(read.code,0);
+  const label={antigravity:'Agy',claudeAgent:'Claude Code'}[selection().instanceId];if(label)assert(delivery.payload.includes(label+' · T3'));
   assert(!db.prepare('SELECT 1 FROM outbox WHERE key LIKE ?').get(`message:${state.threadId}:${original.id}:%`),'incoming message was echoed');
   const p=await modelGuard();const run=p.runs?.find(r=>r.id===answer.runId);assert(run?.modelSelection);assert.deepEqual(run.modelSelection,selection());
   return {inputId:id,t3MessageId:original.id,answerId:answer.id,outputId:delivery.message_id,attachments:original.attachments,runId:answer.runId};
@@ -92,9 +94,23 @@ async function setup(){
   await t3.send(state.threadId,{commandId:randomUUID(),messageId:randomUUID(),text:`端到端验收，只回复 ${marker}。不调用工具、不读取或修改文件。`,attachments:[]});
   const binding=await until('automatic group discovery',()=>db.prepare('SELECT * FROM bindings WHERE thread_id=?').get(state.threadId));state.chatId=binding.chat_id;save();
   await until('seed complete',async()=>{const s=await snapshot();return !s.activeRunId&&s.messages.some(m=>m.role==='assistant'&&m.text.includes(marker));},60000);
+  await enableBot();
+  record('server-created-chat-auto-group','PASS',{threadId:state.threadId,chatId:state.chatId,macGui:false});
+}
+async function enableBot(){
+  assert(!state.botAdded&&!state.allowlistAdded);
   const add=await f.api.request({method:'POST',url:`/open-apis/im/v1/chats/${state.chatId}/members`,params:{member_id_type:'app_id',succeed_type:2},data:{id_list:[state.senderApp]}});assert.equal(add.code,0);assert(!add.data?.invalid_id_list?.length);state.botAdded=true;save();
   patchConfig(raw=>{raw.feishu.allowedBots??=[];assert(!raw.feishu.allowedBots.some(b=>b.openId===state.senderId&&b.chatId===state.chatId));raw.feishu.allowedBots.push({openId:state.senderId,chatId:state.chatId,expiresAt:new Date(Date.now()+2*3600000).toISOString()});});state.allowlistAdded=true;save();await systemctl('restart','t3-feishu.service');await sleep(2000);
-  record('server-created-chat-auto-group','PASS',{threadId:state.threadId,chatId:state.chatId,macGui:false});
+}
+async function resumeSetup(){
+  assert(state.threadId&&state.chatId&&arg('--model'));
+  state.selection.model=arg('--model');
+  await rpc('orchestration.dispatchCommand',{type:'thread.model-selection.set',commandId:randomUUID(),threadId:state.threadId,modelSelection:selection()});
+  save();await modelGuard();record('corrected-model-selection','PASS',{...selection(),threadId:state.threadId});
+  const marker='RESUME'+state.id,id=randomUUID();
+  await t3.send(state.threadId,{commandId:randomUUID(),messageId:id,text:`只回复 ${marker}。不调用工具。`,attachments:[]});
+  await until('corrected model seed',async()=>{const s=await snapshot();if(!s.activeRunId&&s.messages.some(m=>m.role==='assistant'&&m.text.includes(marker)))return true;const p=await projection();if(p.runs?.some(r=>r.status==='failed'&&p.messages?.some(m=>m.id===id&&m.runId===r.id)))throw new Error('Provider rejected corrected model; inspect T3');},60000);
+  await enableBot();record('server-created-chat-auto-group','PASS',{threadId:state.threadId,chatId:state.chatId,macGui:false});
 }
 async function messages(){
   const marker='TEXT'+state.id,key='e2e-'+state.id+'-duplicate';
@@ -113,7 +129,10 @@ async function smoke(){
 async function reasoning(){
   const marker='THINK'+state.id;
   const m=await send(`不调用工具，求最小正整数 n：除以 5、7、9 的余数依次为 4、6、8，且能被 11 整除。回答只输出 ${marker} 和 n。`);
-  const evidence=await waitReply(m.message_id,marker),s=await snapshot();
+  await verifyReasoning(await waitReply(m.message_id,marker));
+}
+async function verifyReasoning(evidence){
+  const s=await snapshot();
   const thoughts=(s.reasoning??[]).filter(r=>r.runId===evidence.runId);
   if(!thoughts.length){record('visible-reasoning-roundtrip','NOT_PRODUCED',{...evidence,reason:'This provider run did not expose a reasoning item'});return;}
   const outputs=[];
@@ -125,11 +144,13 @@ async function attachments(){
   writeFileSync(join(directory,'sample.txt'),bytes);writeFileSync(join(directory,'sample.png'),png);
   const img=await cli(['im','images','create','--as','bot','--data','{"image_type":"message"}','--file','image=./sample.png']);
   const file=await cli(['im','files','create','--as','bot','--data','{"file_type":"stream","file_name":"sample.txt"}','--file','file=./sample.txt']);
-  const marker='FILES'+state.id,body={zh_cn:{title:'附件验收',content:[[{tag:'at',user_id:state.bridgeBot},{tag:'text',text:`只回复 ${marker}。不调用工具，无需分析附件。`}],[{tag:'img',image_key:img.image_key}]]},files:[{key:file.file_key}]};
+  const marker='FILES'+state.id,prompt=process.argv.includes('--probe-reasoning')?`不调用工具，无需分析附件。求最小正整数 n：除以 5、7、9 的余数依次为 4、6、8，且能被 11 整除。只输出 ${marker} 和 n。`:`只回复 ${marker}。不调用工具，无需分析附件。`;
+  const body={zh_cn:{title:'附件验收',content:[[{tag:'at',user_id:state.bridgeBot},{tag:'text',text:prompt}],[{tag:'img',image_key:img.image_key}]]},files:[{key:file.file_key}]};
   await modelGuard();const m=await cli(['im','+messages-send','--as','bot','--chat-id',state.chatId,'--msg-type','post','--content',JSON.stringify(body)]);
   const result=await waitReply(m.message_id,marker);assert.equal(result.attachments.length,2);
   for(const attachment of result.attachments){const actual=Buffer.from(await t3.download(state.threadId,attachment,c.maxAttachmentBytes));assert(actual.equals(attachment.mimeType.startsWith('image/')?png:bytes));}
   const {attachments,...evidence}=result;record('image-and-file-original-bytes','PASS',{...evidence,count:2});
+  if(process.argv.includes('--probe-reasoning'))await verifyReasoning(evidence);
   const marker2='OUTFILES'+state.id,uploads=await Promise.all([t3.upload(state.threadId,bytes,'outbound.txt','text/plain'),t3.upload(state.threadId,png,'outbound.png','image/png')]);
   await modelGuard();const id=randomUUID();await t3.send(state.threadId,{commandId:randomUUID(),messageId:id,text:`只回复 ${marker2}，不调用工具，无需分析附件。`,attachments:uploads});
   await until('T3 outbound complete',async()=>{const s=await snapshot();return !s.activeRunId&&s.messages.some(m=>m.role==='assistant'&&m.text.includes(marker2));},60000);
@@ -207,7 +228,7 @@ async function cleanup(){
   const owner=db.prepare("SELECT value FROM meta WHERE key='ownerId'").get()?.value;assert(await f.isOwnerOnlyGroup(state.chatId,owner));record('temporary-access-removed','PASS');
 }
 try{
-  const phases={setup,messages,smoke,reasoning,attachments,verifyOutbound,guards,restart,catchup,rename,question,cleanup};assert(phases[phase],'Unknown phase');await phases[phase]();
+  const phases={setup,resumeSetup,messages,smoke,reasoning,attachments,verifyOutbound,guards,restart,catchup,rename,question,cleanup};assert(phases[phase],'Unknown phase');await phases[phase]();
 }catch(e){record(phase,'FAIL',{reason:e instanceof Error?e.message:'Unknown failure'});process.exitCode=1;
   if(state.threadId&&phase!=='cleanup')try{const s=await snapshot();if(s.activeRunId){await t3.stop(state.threadId,s.activeRunId,randomUUID());record('failed-phase-run-stopped','PASS',{runId:s.activeRunId});}}catch{record('failed-phase-run-stop','FAIL',{reason:'Could not stop the test run; inspect it before continuing'});}
 }

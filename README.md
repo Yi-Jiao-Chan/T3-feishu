@@ -69,7 +69,13 @@ node dist/cli.js status
 
 配对后，在 Mac 客户端连接同一个远端 T3，创建主会话并发送第一条用户消息。默认开启的自动发现会为符合 `discovery` 范围的新主会话创建私有飞书群。可以通过 `discovery.projectIds`、`roots` 和 `providers` 限制自动发现的范围。
 
-已有主会话用 `/sessions` 查看，在目标群内由所有者发送 `@机器人 /bind <会话 ID>`。绑定后从此刻起同步，旧历史不批量导入。普通输入进入同一个 T3 会话的队列，飞书可查看回复和可见进度；模型的隐藏推理不转发。
+同一个飞书机器人可以同时连接不同 Harness 的 T3 会话。桥按 T3 的会话 ID 路由，沿用该会话选择的 provider、模型和选项；无需为每个 Harness 新建飞书应用。`discovery.providers: []` 表示不限 provider，`defaults.provider` 只决定飞书 `/new` 创建会话时的默认实例。新增 Harness 先在 T3 配置好，再从 Mac 创建相应会话即可。
+
+已有主会话用 `/sessions` 查看，在目标群内由所有者发送 `@机器人 /bind <会话 ID>`。绑定后从此刻起同步，旧历史不批量导入。普通输入进入同一个 T3 会话的队列。回答、附件、可见进度、审批和问答均通过 T3 的通用协议处理；回复来源按当轮的 provider 标注。
+
+T3 返回的可见 `reasoning` 内容会显示为默认折叠的“思考过程”卡片，流式更新，结束后保留，长内容分段显示。仅返回预览时，桥会向 T3 补取完整内容。模型或 Harness 没有输出这一字段时，不会生成思考卡片。原生命令能否执行仍取决于该 Harness 的能力。
+
+Claude Code 使用第三方模型端点时，T3 的完整模型 ID 不一定经过 Claude 的家族别名映射。例如全局把 `haiku` 映射到 `glm-5.3-flash[1m]`，在 T3 中选择 `claude-haiku-5-5` 仍可能请求后者。应在 T3 选择实际模型 ID；需要显示在模型列表时，可把它加入 T3 的 `providerInstances.claudeAgent.config.customModels`。端点和凭据仍由 Claude Code 配置管理，飞书桥无需增加 GLM 适配。
 
 | 命令 | 用法 |
 | --- | --- |
