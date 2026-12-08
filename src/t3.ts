@@ -1,5 +1,6 @@
 import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
+import { publicToolText, toolPreview } from './tool-preview.js';
 import {
   UncertainWriteError,
   type AnsweredRequest,
@@ -206,6 +207,7 @@ export class T3Client implements T3Port {
   #projects = new Map<string, Json>();
   #history = new Map<string, { cursor: string; messages: Json[]; reasoning: Json[] }>();
   #reasoningBodies = new Map<string, { revision: string; item: Json }>();
+  #toolBodies = new Map<string, { revision: string; item: Json }>();
   #providerLabels = new Map<string, string>();
   #catalogReadAt = 0;
 
@@ -569,6 +571,25 @@ export class T3Client implements T3Port {
     }catch{/* A catalog read failure must not stop conversation synchronization. */}
   }
 
+  async #toolBody(threadId: string, item: Json): Promise<Json> {
+    if (item.outputOmitted !== true && item.promptOmitted !== true && item.resultOmitted !== true) return item;
+    const key = JSON.stringify([threadId, item.id]), revision = JSON.stringify([item.runId, item.updatedAt, item.status]);
+    const cached = this.#toolBodies.get(key);
+    if (cached?.revision === revision) return cached.item;
+    try {
+      const full = record((await this.#rpc('orchestration.getTurnItem', { threadId, itemId: item.id })).item);
+      if (full.id === item.id && full.threadId === threadId && full.runId === item.runId && full.type === item.type &&
+          full.outputOmitted !== true && full.promptOmitted !== true && full.resultOmitted !== true) {
+        if (['completed', 'failed', 'declined', 'cancelled'].includes(string(full.status))) {
+          this.#toolBodies.set(key, { revision, item: full });
+          if (this.#toolBodies.size > 512) this.#toolBodies.delete(this.#toolBodies.keys().next().value!);
+        }
+        return full;
+      }
+    } catch { /* Keep the preview, disclose missing detail and retry next poll. */ }
+    return item;
+  }
+
   async snapshot(threadId: string): Promise<ThreadSnapshot> {
     const path = `/api/orchestration/threads/${encodeURIComponent(threadId)}`;
     const data = await this.#json(`${path}/bounded`, 'thread snapshot');
@@ -607,14 +628,17 @@ export class T3Client implements T3Port {
     const reasoning=await this.#visibleReasoning(threadId,[...history.reasoning,...localItems,...turnItems],thread.createdAt);
     const toolsById=new Map([...localItems,...turnItems].filter(item=>item.threadId===undefined||item.threadId===threadId).map(item=>[string(item.id),item]));
     const toolLabels:Record<string,string>={command_execution:'命令执行',file_change:'文件修改',file_search:'文件搜索',web_search:'网页搜索',dynamic_tool:'工具调用',subagent:'子任务'};
+    for (const [id, item] of toolsById) if (id && toolLabels[string(item.type)] && string(item.runId)) toolsById.set(id, await this.#toolBody(threadId, item));
+    const credentials = [this.#token()];
     const cotRuns:CotDocument[]=rows(projection.runs).filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').map(run=>{
       const runId=string(run.id),createdAt=string(run.requestedAt)||string(run.startedAt)||thread.createdAt;
       const timestamp=(value:unknown)=>Date.parse(string(value))||Date.parse(createdAt)||Date.now();
       const items:CotItem[]=reasoning.filter(item=>item.runId===runId).map(item=>({id:item.id,kind:'reasoning',text:item.text,complete:item.complete,timestamp:timestamp(item.createdAt)}));
       for(const item of toolsById.values()){
-        const title=toolLabels[string(item.type)];if(!title||item.runId!==runId||!string(item.id))continue;
+        const label=toolLabels[string(item.type)];if(!label||item.runId!==runId||!string(item.id))continue;
+        const title=item.type==='dynamic_tool'&&string(item.toolName)?publicToolText(string(item.toolName),credentials).slice(0,256):label;
         const status:CotItem['status']=item.status==='completed'?'completed':item.status==='failed'?'failed':item.status==='declined'?'declined':item.status==='running'||item.status==='pending'?'inProgress':'unknown';
-        items.push({id:string(item.id),kind:'tool',title,status,timestamp:timestamp(item.startedAt??item.updatedAt)});
+        items.push({id:string(item.id),kind:'tool',title,status,...toolPreview(item,credentials),timestamp:timestamp(item.startedAt??item.updatedAt)});
       }
       items.sort((a,b)=>a.timestamp-b.timestamp);
       const status:CotDocument['status']=run.status==='completed'?'completed':run.status==='failed'?'failed':run.status==='interrupted'||run.status==='cancelled'?'interrupted':'inProgress';

@@ -39,7 +39,11 @@ export class CotDelivery {
 
   private fallback(row: Stream): void {
     const doc=JSON.parse(row.document) as CotDocument;
-    const body=doc.items.map(item=>item.kind==='reasoning'?item.text??'':`${item.title??'工具'} · ${item.status??'unknown'}`).join('\n\n')||'本轮暂无可见步骤。';
+    const body=doc.items.map(item=>item.kind==='reasoning'?item.text??'':[
+      `${item.title??'工具'} · ${item.status??'unknown'}`,
+      item.input?'执行内容：\n'+item.input:'',item.output?'结果：\n'+item.output:'',
+      item.exitCode!==undefined?'退出码：'+item.exitCode:'',
+    ].filter(Boolean).join('\n\n')).join('\n\n')||'本轮暂无可见步骤。';
     for(const [index,text] of splitText(body).entries())this.store.stage(`cot-fallback:${row.key}:${index}`,{chatId:row.chat_id,rootId:row.root_id||undefined},card('执行进度',text,[],undefined,{complete:doc.status!=='inProgress'}));
   }
 

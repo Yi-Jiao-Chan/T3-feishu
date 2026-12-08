@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { CotDocument, CotEvent, CotItem } from './types.js';
+import { toolContent } from './cot-tool-content.js';
+import { clipPreview } from './tool-preview.js';
 
 const batchLimit = 50;
 const eventByteLimit = 4096;
@@ -22,7 +24,7 @@ interface ReasoningCursor {
 }
 
 interface ToolCursor {
-  call?: { segment: number; phase: ToolPhase; title: string };
+  call?: { segment: number; phase: ToolPhase; title: string; input?: string };
   result?: string;
   note?: ReasoningCursor;
 }
@@ -256,14 +258,14 @@ class Planner {
     if (status === 'inProgress' && cursor.result) return true;
     if (status === 'inProgress' && terminal) status = 'unknown';
     if (!cursor.call && (status === 'declined' || status === 'unknown')) {
-      return this.note(item.id, cursor, title + ' · ' + toolLabels[status], item.timestamp);
+      return this.note(item.id, cursor, [title + ' · ' + toolLabels[status], item.input ? '执行内容：\n' + item.input : '', item.output ? '结果：\n' + item.output : ''].filter(Boolean).join('\n\n'), item.timestamp);
     }
 
-    const result = status === 'inProgress' ? undefined : JSON.stringify([status, title]);
+    const result = status === 'inProgress' ? undefined : JSON.stringify([status, title, item.input, item.output, item.exitCode]);
     const moved = cursor.call !== undefined && cursor.call.segment !== this.state.segment;
-    const summary = '工具动作摘要更新：' + title;
+    const summary = '工具动作摘要更新：' + title + (item.input ? '\n\n执行内容：\n' + item.input : '');
     const syncSummary = status === 'inProgress' && cursor.call !== undefined &&
-      (cursor.call.title !== title || cursor.note !== undefined);
+      (cursor.call.title !== title || cursor.call.input !== item.input || cursor.note !== undefined);
     if (moved && (result === undefined || cursor.result === result)) {
       return !syncSummary || this.note(item.id, cursor, summary, item.timestamp);
     }
@@ -272,7 +274,7 @@ class Planner {
     if (!cursor.call || moved) {
       const start = { toolCallId, toolCallName: 'tool', title, icon: 'default' };
       if (!this.emit('TOOL_CALL_START', start, item.timestamp, 2)) return false;
-      cursor.call = { segment: this.state.segment, phase: 'started', title };
+      cursor.call = { segment: this.state.segment, phase: 'started', title, ...(item.input ? { input: item.input } : {}) };
     }
     if (!this.closeTool(item.id, cursor, item.timestamp)) return false;
     if (status === 'inProgress') {
@@ -281,10 +283,17 @@ class Planner {
     if (cursor.result === result) return true;
     const detail = {
       toolCallId, messageId: this.id('tool-result', item.id), role: 'tool',
-      content: (title === cursor.call.title ? '' : '当前动作：' + title + '\n') + toolLabels[status],
+      content: '',
       ...(status === 'completed' ? { status: 'completed', isError: false } : {}),
       ...(status === 'failed' ? { status: 'error', isError: true } : {}),
+      ...(Number.isSafeInteger(item.exitCode) ? { exitCode: item.exitCode } : {}),
     };
+    const prefix = [
+      title === cursor.call.title ? '' : '当前动作：' + title,
+      status === 'completed' && (item.input || item.output) ? '' : toolLabels[status],
+      item.exitCode !== undefined && item.exitCode !== 0 ? '退出码：' + item.exitCode : '',
+    ].filter(Boolean).join('\n');
+    detail.content = toolContent(item, prefix, content => Buffer.byteLength(JSON.stringify(this.wire('TOOL_CALL_RESULT', { ...detail, content }, item.timestamp))) <= eventByteLimit);
     if (!this.emit('TOOL_CALL_RESULT', detail, item.timestamp)) return false;
     cursor.result = result;
     return true;
@@ -295,7 +304,13 @@ class Planner {
     if (call?.segment !== this.state.segment) return true;
     const toolCallId = this.id('tool', itemId);
     if (call.phase === 'started') {
-      if (!this.emit('TOOL_CALL_ARGS', { toolCallId, delta: '{}' }, observed, -1)) return false;
+      let delta = '{}';
+      if (call.input) {
+        let budget = Array.from(call.input).length;
+        do { delta = JSON.stringify({ input: clipPreview(call.input, budget) }); budget = Math.floor(budget / 2); }
+        while (Buffer.byteLength(JSON.stringify(this.wire('TOOL_CALL_ARGS', { toolCallId, delta }, observed))) > eventByteLimit && budget > 0);
+      }
+      if (!this.emit('TOOL_CALL_ARGS', { toolCallId, delta }, observed, -1)) return false;
       call.phase = 'args';
     }
     if (call.phase === 'args') {

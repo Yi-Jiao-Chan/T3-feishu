@@ -117,6 +117,32 @@ test('tool completion records the observed outcome and leaves declined calls unc
   assert.match(result.content!, /执行失败/);
 });
 
+test('native tool arguments and results contain real command/output and survive persisted cursors',()=>{
+  const item={...tool('cmd','inProgress','命令执行'),input:'printf hello'};
+  const first=drain(document([item]));
+  assert.equal(JSON.parse(bodies(first.events,'TOOL_CALL_ARGS')[0]!.delta!).input,'printf hello');
+  const saved=JSON.parse(JSON.stringify(first.state)) as CotState;
+  const done=drain(document([{...item,status:'completed',output:'hello',exitCode:0}],'completed'),saved);
+  const result=bodies(done.events,'TOOL_CALL_RESULT')[0]!;
+  assert.match(result.content!,/printf hello/);assert.match(result.content!,/hello/);assert(result.content!.includes('执行内容：'));assert(result.content!.includes('结果：'));
+  assert.equal((result as any).exitCode,0);assert.equal(result.isError,false);
+  assert(!result.content!.includes('已完成'));assertClock([...first.events,...done.events]);
+  assert.equal(planCot(document([{...item,status:'completed',output:'hello',exitCode:0}],'completed'),done.state,timestamp).events.length,0);
+  const late=drain(document([{...item,status:'completed',output:'real output'}]),saved);
+  const revised=drain(document([{...item,status:'completed',output:'corrected output'}]),late.state);
+  assert.match(bodies(revised.events,'TOOL_CALL_RESULT')[0]!.content!,/corrected output/);
+  const declined=drain(document([{...item,status:'declined',output:'User declined tool execution.'}],'completed'));
+  assert.equal(bodies(declined.events,'TOOL_CALL_START').length,0);assert.match(text(declined.events),/printf hello/);assert.match(text(declined.events),/User declined/);
+});
+
+test('tool previews share the wire budget and close code fences for long escaped Unicode results',()=>{
+  const input='START '+'🧪界"\\\n```'.repeat(700)+' INPUT_END',output='OUTPUT_START '+ '界🧪"\\\n````'.repeat(1000)+' OUTPUT_END';
+  const completed=drain(document([{...tool('large','failed','执行'),input,output,exitCode:2}],'completed'));
+  const result=bodies(completed.events,'TOOL_CALL_RESULT')[0]!;
+  assertClock(completed.events);assert.match(result.content!,/执行内容/);assert.match(result.content!,/结果/);assert.match(result.content!,/省略/);assert.match(result.content!,/OUTPUT_END/);assert.match(result.content!,/退出码：2/);
+  assert.equal(result.status,'error');assert.equal((result as any).exitCode,2);
+});
+
 test('finished, failed and interrupted documents close the current lifecycle once', () => {
   for (const [status, type, terminal] of [
     ['completed', 'RUN_FINISHED', { status: 'done' }],

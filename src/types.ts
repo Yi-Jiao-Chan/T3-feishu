@@ -16,6 +16,7 @@ export interface CotEvent { event_type: string; content: string; timestamp: numb
 export class CotRejectedError extends Error {}
 export interface CotItem {
   id: string; kind: 'reasoning' | 'tool'; text?: string; title?: string;
+  input?: string; output?: string; exitCode?: number;
   status?: 'inProgress' | 'completed' | 'failed' | 'declined' | 'unknown';
   complete?: boolean; timestamp: number;
 }

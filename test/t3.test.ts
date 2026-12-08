@@ -25,7 +25,7 @@ async function waitFor(condition: () => boolean): Promise<void> {
   assert.fail('timed out waiting for mock transport');
 }
 
-async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraProjection: Json = {}) {
+async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraProjection: Json = {}, fullItems: Record<string, Json> = {}) {
   const requests: Json[] = [];
   const paths: string[] = [];
   const uploads: Buffer[] = [];
@@ -178,6 +178,7 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
           result({ providers: [{ instanceId: 'agy-personal', driver: 'antigravity', enabled: true, models: [{ slug: 'fallback' }, { slug: 'default', isDefault: true }] },{instanceId:'claude-work',driver:'claudeAgent',enabled:true}] });
           break;
         case 'orchestration.getTurnItem':
+          if (payload.itemId !== 'thought') { result({ item: fullItems[String(payload.itemId)] }); break; }
           assert.deepEqual(payload,{threadId:'thread',itemId:'thought'});
           result({item:{id:'thought',threadId:'thread',type:'reasoning',text:'full visible thinking',runId:'r',streaming:false,startedAt:time,updatedAt:time}});
           break;
@@ -269,6 +270,43 @@ test('reads only authoritative resolved approval decisions and matches commands 
   const snapshot=await client.snapshot('thread');
   assert.deepEqual(snapshot.resolvedApprovals,decisions.map(decision=>({id:decision,title:`Approve ${decision}`+(decision==='accept'?'\n\n命令：pwd':''),decision})));
   assert.deepEqual(snapshot.requests.map(r=>r.id),['pending']);
+});
+
+test('loads omitted public tool bodies generically, retains real output and caches settled revisions',async t=>{
+  const command={id:'cmd',threadId:'thread',runId:'r',type:'command_execution',status:'completed',input:'pwd',outputOmitted:true,updatedAt:time};
+  const fullItems:Record<string,Json>={cmd:{...command,outputOmitted:false,output:'/workspace\n',exitCode:0}};
+  const {client,requests}=await mock(t,3000,'0.1.15',{
+    turnItems:[command,
+      {id:'read',threadId:'thread',runId:'r',type:'dynamic_tool',status:'completed',toolName:'Read',input:{file_path:'a.ts',api_key:'test-secret-value'},output:{text:'file contents'},nativeItemRef:{secret:'do not publish'}},
+      {id:'patch',threadId:'thread',runId:'r',type:'file_change',status:'completed',fileName:'a.ts',diffStr:'-before\n+after'},
+      {id:'private-tool',threadId:'child',runId:'r',type:'command_execution',status:'completed',input:'private input',outputOmitted:true},
+    ],visibleTurnItems:[{sourceThreadId:'parent',visibility:'inherited',item:{...command,id:'inherited',input:'inherited input'}}],
+  },fullItems);
+  const first=(await client.snapshot('thread')).cotRuns![0]!.items;
+  assert.deepEqual(first.find(i=>i.id==='cmd'),{id:'cmd',kind:'tool',title:'命令执行',status:'completed',input:'pwd',output:'/workspace',exitCode:0,timestamp:Date.parse(time)});
+  assert.equal(first.find(i=>i.id==='read')?.title,'Read');
+  assert.match(first.find(i=>i.id==='read')?.output??'',/file contents/);
+  assert.match(first.find(i=>i.id==='patch')?.output??'',/\+after/);
+  assert(!JSON.stringify(first).includes('test-secret-value'));
+  assert(!JSON.stringify(first).includes('do not publish'));
+  assert(!first.some(i=>i.id==='private-tool'||i.id==='inherited'));
+  await client.snapshot('thread');
+  assert.equal(requests.filter(r=>r.tag==='orchestration.getTurnItem'&&(r.payload as Json).itemId==='cmd').length,1);
+  command.updatedAt='2026-12-08T01:02:00Z';fullItems.cmd={...fullItems.cmd,output:'corrected output'};
+  assert.equal((await client.snapshot('thread')).cotRuns![0]!.items.find(i=>i.id==='cmd')?.output,'corrected output');
+});
+
+test('rejects mismatched full tool identities and retries without losing the visible command',async t=>{
+  const command={id:'cmd',threadId:'thread',runId:'r',type:'command_execution',status:'completed',input:'pwd',outputOmitted:true,updatedAt:time};
+  const fullItems:Record<string,Json>={cmd:{...command,threadId:'other',output:'foreign output'}};
+  const {client}=await mock(t,3000,'0.1.15',{turnItems:[command]},fullItems);
+  for(const mismatch of [{threadId:'other'},{runId:'other'},{type:'dynamic_tool'},{id:'other'}]){
+    fullItems.cmd={...command,outputOmitted:false,output:'foreign output',...mismatch};
+    const item=(await client.snapshot('thread')).cotRuns![0]!.items[0]!;
+    assert.equal(item.input,'pwd');assert.match(item.output??'',/暂未完整加载/);assert(!item.output?.includes('foreign output'));
+  }
+  fullItems.cmd={...command,outputOmitted:false,output:'real output'};
+  assert.equal((await client.snapshot('thread')).cotRuns![0]!.items[0]!.output,'real output');
 });
 
 test('uses real attachment HTTP bodies and submits stable writes with exact run/request IDs', async t => {
