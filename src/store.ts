@@ -47,6 +47,10 @@ export class Store {
     if (!this.meta('replySteerMentionsSince')) this.setMeta('replySteerMentionsSince', new Date().toISOString());
     if (!this.meta('bodyLayoutSince')) this.setMeta('bodyLayoutSince', new Date().toISOString());
     if (!this.meta('subagentTopicsSince')) this.setMeta('subagentTopicsSince', new Date().toISOString());
+    if (!this.meta('desktopSideTopicsSince')) {
+      // Catch side chats opened just before an upgrade without replaying old conversations.
+      this.setMeta('desktopSideTopicsSince', new Date(Date.now()-15*60000).toISOString());
+    }
   }
   close(): void { this.db.close(); }
   meta(key: string): string | undefined { return (this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as {value: string} | undefined)?.value; }
@@ -58,11 +62,11 @@ export class Store {
     this.db.prepare('INSERT INTO bindings(thread_id,chat_id,root_id,title,cutoff,subagent_parent_id) VALUES(?,?,?,?,?,?)')
       .run(threadId, target.chatId, target.rootId ?? '', title, cutoff, subagentParentId??null);
   }
-  subagentTopic(chatId: string, rootId: string): Pick<Delivery, 'key'|'message_id'|'state'>|undefined {
+  managedTopic(chatId: string, rootId: string): Pick<Delivery, 'key'|'message_id'|'state'>|undefined {
     // An accepted send with a lost receipt can expose its topic before we know
     // its message ID. Hold unknown roots until the idempotent send reconciles.
     return this.db.prepare(`SELECT key,message_id,state FROM outbox
-      WHERE chat_id=? AND key LIKE 'subagent:%' AND
+      WHERE chat_id=? AND (key LIKE 'subagent:%' OR key LIKE 'desktop-side:%') AND
         (message_id=? OR (message_id IS NULL AND first_attempt_at>0))
       ORDER BY message_id IS NULL,state='needs-review' LIMIT 1`).get(chatId,rootId) as unknown as Pick<Delivery, 'key'|'message_id'|'state'>|undefined;
   }

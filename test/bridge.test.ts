@@ -82,13 +82,13 @@ class T3Stub implements T3Port {
   readonly responses: { threadId: string; requestId: string; decision?: string; answers?: Record<string,string[]> }[] = [];
   readonly downloaded: string[] = [];
   loseNextSendAck = false;
+  exposeSideChats = false;
 
   async connect() {}
   async close() {}
   async info() { return { version: '0.1.15', environmentId: 'one-environment' }; }
   async threads() {
-    // T3's ordinary shell omits hidden side chats.
-    return [...this.active.values()].map(snapshot => snapshot.thread).filter(value => !value.sideChat);
+    return [...this.active.values()].map(snapshot => snapshot.thread).filter(value => this.exposeSideChats||!value.sideChat);
   }
   async snapshot(threadId: string) {
     const snapshot = this.active.get(threadId);
@@ -1099,6 +1099,48 @@ test('recovers a /btw child message with a lost T3 ACK without reforking or repo
   assert.equal(app.t3.submissions.length, 1);
   assert.equal([...app.feishu.sent.values()].filter(value => value.message.content.includes('T3 侧聊')).length, 1);
   assert.deepEqual(findSent(app.feishu, 'Side answer only in its topic')?.target, { chatId: chat, rootId: topic.id });
+});
+
+test('attaches an existing T3 desktop side chat to its parent group exactly once',async t=>{
+  const f=fixture(t),now=new Date().toISOString();
+  f.t3.exposeSideChats=true;
+  const child=thread('desktop-child',{parentId:'main',sideChat:true,title:'Desktop side question',createdAt:now});
+  child.messages=[
+    message('desktop-question','user','Question from the T3 composer',{attachments:[
+      {id:'side-image',name:'shot.png',mimeType:'image/png',sizeBytes:2,reference:{}},
+    ]}),
+    message('desktop-answer','assistant','Desktop side answer'),
+  ];
+  f.t3.active.set(child.thread.id,child);
+  const old=thread('old-desktop-side',{parentId:'main',sideChat:true,title:'Old desktop side'});
+  old.messages=[message('old-question','user','Historical desktop question',{createdAt:oldTimestamp})];
+  f.t3.active.set(old.thread.id,old);
+  const unrelated=thread('other-side',{parentId:'unbound-parent',sideChat:true,title:'Unbound desktop side',createdAt:now});
+  unrelated.messages=[message('unbound-question','user','Unrelated question')];
+  f.t3.active.set(unrelated.thread.id,unrelated);
+
+  f.feishu.loseNextSendAck=true;
+  await f.bridge.tick();
+  const root=findSent(f.feishu,'Question from the T3 composer')!;
+  assert.deepEqual(root.target,{chatId:chat,rootId:undefined});
+  assert.equal(f.store.binding(child.thread.id),undefined);
+  const reply={...incoming('om_desktop_followup','Follow up on this desktop side chat'),isPrivate:false,rootId:root.id};
+  await f.bridge.accept(reply);
+  await f.restart();
+  await f.bridge.tick();
+  assert.equal(f.t3.submissions.length,0,'an uncertain topic must never route to the main session');
+  f.store.db.prepare("UPDATE outbox SET retry_at=0 WHERE key LIKE 'desktop-side:%'").run();
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.equal(f.store.binding(child.thread.id)?.root_id,root.id);
+  assert.deepEqual(f.t3.submissions.map(call=>call.threadId),[child.thread.id]);
+  assert.deepEqual(findSent(f.feishu,'Desktop side answer')?.target,{chatId:chat,rootId:root.id});
+  assert.deepEqual([...f.feishu.sent.values()].find(sent=>sent.message.type==='image')?.target,{chatId:chat,rootId:root.id});
+  assert.equal([...f.feishu.sent.values()].filter(sent=>sent.message.content.includes('Question from the T3 composer')).length,1);
+  assert(!findSent(f.feishu,'Historical desktop question'));
+  assert(!findSent(f.feishu,'Unrelated question'));
+  assert.equal(f.t3.forks.length,0);
+  assert.equal(f.feishu.createdGroups.length,0);
 });
 
 test('updates the original streamed preview before delivering an exact Markdown attachment once',async t=>{

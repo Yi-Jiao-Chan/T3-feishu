@@ -10,7 +10,7 @@ import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
 import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
 
-const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
+const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊。已绑定会话在 T3 客户端发起的侧聊也会在这里生成话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
 
 function managedGroupName(thread:ThreadInfo):string {
   const title=thread.title.trim().replace(/^(?:(?:📌\s*)?🤖\s*)+/u,'')||'T3 会话';
@@ -62,7 +62,9 @@ type ReplyNotification = { since:number; suppressed?:true };
 const notificationKey=(outboxKey:string)=>`notification:${outboxKey}`;
 const replyMentionTag=/ · <\/font><at id="(ou_[\w-]+)"><\/at>$/;
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
-type SubagentRoute = {threadId:string;parentId:string;title:string;cutoff:string};
+type TopicRoute = {threadId:string;parentId:string;title:string;cutoff:string;rootInputId?:string};
+const desktopSideKey=(threadId:string)=>`desktop-side:${threadId}`;
+const managedTopicKey=(key:string)=>key.startsWith('subagent:')||key.startsWith('desktop-side:');
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
   return count ? `\n还有 ${count} 条任务暂停在队列中。` : '';
@@ -167,6 +169,7 @@ export class Bridge {
           }
         }
       }
+      await this.discoverDesktopSides(threads);
       for(const binding of this.store.bindings()) {
         try {await this.sync(binding)}catch(e){this.log('sync.deferred',{kind:errorCode(e)})}
       }
@@ -186,19 +189,51 @@ export class Bridge {
     return true;
   }
   private allowedBinding(binding:Binding,thread:ThreadInfo):boolean {
-    return this.allowed(thread)&&(!binding.subagent_parent_id||
-      (thread.subagentParentId===binding.subagent_parent_id&&this.store.binding(binding.subagent_parent_id)?.chat_id===binding.chat_id));
+    if(!this.allowed(thread))return false;
+    const subagentParent=binding.subagent_parent_id;
+    if(subagentParent)return thread.subagentParentId===subagentParent&&this.store.binding(subagentParent)?.chat_id===binding.chat_id;
+    const side=binding.root_id?this.topicRoute(desktopSideKey(binding.thread_id)):undefined;
+    return !side||thread.sideChat&&thread.parentId===side.parentId&&this.store.binding(side.parentId)?.chat_id===binding.chat_id;
   }
-  private activateSubagentTopic(key:string,chatId:string,rootId:string):Binding|undefined{
+  private topicRoute(key:string):TopicRoute|undefined{
     const raw=this.store.meta(`route:${key}`);
-    if(!raw)return;
-    const route=JSON.parse(raw) as SubagentRoute;
-    if(this.store.binding(route.parentId)?.chat_id!==chatId)return;
+    return raw?JSON.parse(raw) as TopicRoute:undefined;
+  }
+  private activateTopic(key:string,chatId:string,rootId:string):Binding|undefined{
+    const route=this.topicRoute(key);
+    if(!route||this.store.binding(route.parentId)?.chat_id!==chatId)return;
+    const subagentParent=key.startsWith('subagent:')?route.parentId:null;
     const prior=this.store.binding(route.threadId);
-    if(prior)return prior.chat_id===chatId&&prior.root_id===rootId&&prior.subagent_parent_id===route.parentId?prior:undefined;
+    if(prior)return prior.chat_id===chatId&&prior.root_id===rootId&&prior.subagent_parent_id===subagentParent?prior:undefined;
     if(this.store.target(chatId,rootId))return;
-    this.store.bind(route.threadId,{chatId,rootId},route.title,route.cutoff,route.parentId);
+    this.store.bind(route.threadId,{chatId,rootId},route.title,route.cutoff,subagentParent??undefined);
     return this.store.binding(route.threadId);
+  }
+  private async discoverDesktopSides(threads:ThreadInfo[]):Promise<void>{
+    const since=this.store.meta('desktopSideTopicsSince')!;
+    for(const child of threads){
+      if(!child.sideChat||!child.parentId||child.parentId===child.id||child.createdAt<since||
+        this.store.binding(child.id)||this.store.meta(`feishuSideOrigin:${child.id}`))continue;
+      const parent=this.store.binding(child.parentId);
+      if(!parent||child.createdAt<parent.cutoff||!this.allowed(child))continue;
+      const key=desktopSideKey(child.id);
+      const delivered=this.store.deliveredId(key);
+      if(delivered){this.activateTopic(key,parent.chat_id,delivered);continue;}
+      if(this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
+      try{
+        const snap=await this.t3.snapshot(child.id);
+        if(!snap.thread.sideChat||snap.thread.parentId!==parent.thread_id||!this.allowed(snap.thread))continue;
+        const input=snap.messages.find(message=>message.role==='user'&&message.createdAt>=child.createdAt);
+        if(!input)continue;
+        const body=input.text.trim();
+        const inRoot=Boolean(body&&body.length<=1200);
+        this.store.setMeta(`route:${key}`,JSON.stringify({
+          threadId:child.id,parentId:parent.thread_id,title:child.title,cutoff:child.createdAt,
+          rootInputId:inRoot?input.id:undefined,
+        } satisfies TopicRoute));
+        this.store.stage(key,{chatId:parent.chat_id},card('T3 侧聊',inRoot?body:child.title.slice(0,200)||'在此话题继续侧聊。'));
+      }catch(e){this.log('side.discovery.deferred',{kind:errorCode(e)});}
+    }
   }
   private async discover(threads:ThreadInfo[]):Promise<void> {
     const since=this.store.meta('discoverySince')!;
@@ -228,12 +263,13 @@ export class Bridge {
     const m=JSON.parse(row.payload) as Incoming,target={chatId:m.chatId,rootId:m.rootId};
     let binding=this.store.target(m.chatId,m.rootId);
     if(!binding&&m.rootId){
-      const subagent=this.store.subagentTopic(m.chatId,m.rootId);
-      if(subagent){
-        if(subagent.message_id)binding=this.activateSubagentTopic(subagent.key,m.chatId,m.rootId);
-        else if(subagent.state!=='needs-review')return;
+      const topic=this.store.managedTopic(m.chatId,m.rootId);
+      if(topic){
+        if(topic.message_id)binding=this.activateTopic(topic.key,m.chatId,m.rootId);
+        else if(topic.state!=='needs-review')return;
         if(!binding){
-          this.reply(row,target,subagent.message_id?'此子 Agent 的话题仅同步状态，请在 T3 中操作。':'暂时无法确认该话题的归属，请在 T3 中操作。');
+          const readOnly=topic.message_id&&topic.key.startsWith('subagent:');
+          this.reply(row,target,readOnly?'此子 Agent 的话题仅同步状态，请在 T3 中操作。':'暂时无法确认该话题的归属，请在 T3 中操作。');
           this.store.state(row.id,'done');return;
         }
       }
@@ -368,6 +404,7 @@ export class Bridge {
   }
   private async operation(row:Inbox,op:Mutation):Promise<void>{
     this.store.setMeta(`operation:${row.id}`,JSON.stringify(op));
+    if(op.kind==='side')this.store.setMeta(`feishuSideOrigin:${op.id}`,row.id);
     const snapshot=op.kind==='create'?undefined:await this.t3.snapshot(op.threadId);
     if(snapshot&&!this.allowed(snapshot.thread)){this.store.state(row.id,'ignored');return;}
     const stopping=op.kind==='stop'||op.kind==='stop-subagent';
@@ -522,9 +559,10 @@ export class Bridge {
     }
     const replyRuns=new Map(snapshot.queueRuns?.map(run=>[run.id,run]));
     const steered=steeredReplies(snapshot,replyRuns,commentary,binding.cutoff);
+    const rootInputId=target.rootId?this.topicRoute(desktopSideKey(binding.thread_id))?.rootInputId:undefined;
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
-      if(!commentary.has(message.id)){
+      if(message.id!==rootInputId&&!commentary.has(message.id)){
         const key=`message:${binding.thread_id}:${message.id}`;
         const input=message.role==='user';
         const old=existingMirror.get(`${key}:0`)?.created_at;
@@ -610,8 +648,8 @@ export class Bridge {
       if(interactive){
         this.store.setMeta(`route:${key}`,JSON.stringify({
           threadId:agent.childThreadId!,parentId:binding.thread_id,title:agent.title,cutoff,
-        } satisfies SubagentRoute));
-        if(delivered)this.activateSubagentTopic(key,binding.chat_id,delivered);
+        } satisfies TopicRoute));
+        if(delivered)this.activateTopic(key,binding.chat_id,delivered);
       }
       // A topic root must be a standalone group message, including for
       // delegated agents launched from an existing Feishu topic.
@@ -750,7 +788,7 @@ export class Bridge {
         if(id)await this.feishu.update(id,payload);
         else id=await this.feishu.send({chatId:row.chat_id,rootId:row.root_id||undefined},payload,row.nonce);
         this.store.delivered(row.key,id,wireHash);
-        if(row.key.startsWith('subagent:'))this.activateSubagentTopic(row.key,row.chat_id,id);
+        if(managedTopicKey(row.key))this.activateTopic(row.key,row.chat_id,id);
       }catch(e){
         // A limit on a retry cannot resolve an earlier unknown send.
         if(e instanceof FeishuRateLimitError&&row.state!=='unknown')this.store.rateLimited(row);
