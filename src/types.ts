@@ -23,7 +23,7 @@ export interface CotItem {
   complete?: boolean; timestamp: number;
 }
 export interface CotDocument {
-  threadId: string; runId: string; userMessageId?: string; createdAt: string;
+  threadId: string; runId: string; userMessageId?: string; handoffMessageId?:string; createdAt: string;
   status: 'inProgress' | 'completed' | 'failed' | 'interrupted'; items: CotItem[];
 }
 export interface FeishuPort {
@@ -57,6 +57,7 @@ export interface ThreadInfo {
 export interface ChatMessage {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
   runId?: string; complete: boolean; attachments: Attachment[];
+  sideChatHandoff?:true;
   providerLabel?: string;
   model?: string;
   effort?: string;

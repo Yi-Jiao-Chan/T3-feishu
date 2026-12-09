@@ -130,12 +130,16 @@ function runReplyMetadata(projection:Json,runs:Json[]):Map<string,Pick<ChatMessa
   }));
 }
 
-function toMessage(value: Json, threadId: string): ChatMessage | undefined {
+function toMessage(value:Json,threadId:string,sideChatParents:ReadonlyMap<string,string>):ChatMessage|undefined {
   if (value.threadId !== undefined && value.threadId !== threadId) return;
   if (value.workflowScript === true || value.notification !== undefined) return;
   const id = string(value.id);
   if (!id || (value.role !== 'user' && value.role !== 'assistant')) return;
-  if (value.role === 'user' && value.createdBy !== undefined && value.createdBy !== 'user') return;
+  // A side chat can explicitly send a user-facing input to its parent via
+  // MCP. Keep the lineage check so internal agent and workflow inputs stay hidden.
+  const sideChatHandoff=value.role==='user'&&value.createdBy==='agent'&&value.creationSource==='mcp'&&
+    sideChatParents.get(string(value.senderThreadId))===threadId;
+  if (value.role === 'user' && value.createdBy !== undefined && value.createdBy !== 'user' && !sideChatHandoff) return;
   return {
     id,
     role: value.role,
@@ -143,6 +147,7 @@ function toMessage(value: Json, threadId: string): ChatMessage | undefined {
     createdAt: string(value.createdAt),
     runId: optional(value.runId),
     complete: value.streaming !== true,
+    ...(sideChatHandoff?{sideChatHandoff:true as const}:{}),
     attachments: rows(value.attachments).flatMap(attachment => toAttachment(attachment) ?? []),
   };
 }
@@ -290,6 +295,7 @@ export class T3Client implements T3Port {
   #shellSequence?: number;
   #watchedThreads = new Map<string, number>();
   #projects = new Map<string, Json>();
+  #sideChatParents = new Map<string,string>();
   #history = new Map<string, { cursor: string; messages: Json[]; items: Json[] }>();
   #itemBodies = new Map<string, { revision: string; item: Json }>();
   #providerLabels = new Map<string, string>();
@@ -579,6 +585,10 @@ export class T3Client implements T3Port {
   async #shell(): Promise<Json> {
     const data = await this.#json('/api/orchestration/shell', 'threads');
     this.#projects = new Map(rows(data.projects).map(project => [string(project.id), project]));
+    this.#sideChatParents=new Map([...rows(data.threads),...rows(data.archivedThreads)].flatMap(thread=>{
+      const lineage=record(thread.lineage), id=optional(thread.id), parent=optional(lineage.parentThreadId);
+      return id&&parent&&id!==parent&&!thread.deletedAt&&lineage.sideChat===true&&lineage.relationshipToParent!=='subagent'&&lineage.workflowStep!==true?[[id,parent] as const]:[];
+    }));
     if (this.#shellSequence === undefined) this.#shellSequence = number(data.snapshotSequence);
     return data;
   }
@@ -681,7 +691,7 @@ export class T3Client implements T3Port {
       ...localMessageRows(rows(projection.visibleTurnItems), threadId),
       ...rows(projection.messages),
     ]) {
-      const message = toMessage(row, threadId);
+      const message = toMessage(row,threadId,this.#sideChatParents);
       if (message) {
         const instance=message.runId?runProviders.get(message.runId):undefined;
         if(instance)message.providerLabel=this.#providerLabels.get(instance)||instance;

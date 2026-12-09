@@ -3,6 +3,8 @@ import { card, splitText } from './cards.js';
 import { planCot, closeCotSegment, nextCotSegment, type CotState } from './cot.js';
 import { CotRejectedError, type CotDocument, type CotMessage, type FeishuPort, type Target } from './types.js';
 
+const ORIGIN_WAIT_MS=30_000;
+
 interface Stream {
   key: string; thread_id: string; run_id: string; chat_id: string; root_id: string;
   origin_id: string; document: string; confirmed: string | null; state: string;
@@ -65,13 +67,23 @@ export class CotDelivery {
     for(const [index,text] of splitText(body).entries())this.store.stage(`cot-fallback:${row.key}:${index}`,{chatId:row.chat_id,rootId:row.root_id||undefined},card('执行进度',text,[],undefined,{complete:doc.status!=='inProgress'}));
   }
 
-  private origin(row: Stream, doc: CotDocument): string | undefined {
-    if(row.root_id)return row.root_id;
-    if(row.origin_id)return row.origin_id;
-    if(!doc.userMessageId)return;
-    const source=this.store.db.prepare('SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id WHERE o.message_id=?').get(doc.userMessageId);
-    if(source){const incoming=JSON.parse(String(source.payload));if(incoming.chatId===row.chat_id)return incoming.id;}
-    return this.store.deliveredId(`message:${row.thread_id}:${doc.userMessageId}:0`);
+  private origin(row:Stream,doc:CotDocument):{id?:string;pending?:true}{
+    if(row.root_id||row.origin_id)return {id:row.root_id||row.origin_id};
+    for(const messageId of [doc.userMessageId,doc.handoffMessageId]){
+      if(!messageId)continue;
+      const source=this.store.db.prepare('SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id WHERE o.message_id=?').get(messageId);
+      if(source){
+        const incoming=JSON.parse(String(source.payload));
+        if(incoming.chatId===row.chat_id)return {id:incoming.id};
+      }
+      const mirror=this.store.db.prepare('SELECT chat_id,root_id,message_id,state,created_at FROM outbox WHERE key=?')
+        .get(`message:${row.thread_id}:${messageId}:0`);
+      if(mirror?.chat_id!==row.chat_id||mirror.root_id!==row.root_id)continue;
+      if(typeof mirror.message_id==='string')return {id:mirror.message_id};
+      if(['pending','unknown','sending'].includes(String(mirror.state))&&
+          Date.now()-Date.parse(String(mirror.created_at))<ORIGIN_WAIT_MS)return {pending:true};
+    }
+    return {};
   }
 
   async flush(): Promise<void> {
@@ -86,9 +98,13 @@ export class CotDelivery {
         let origin: string | undefined;
         let perform:()=>Promise<CotMessage|void>;
         if(!row.cot_id){
-          origin=this.origin(row,doc);
-          // Let a Mac input mirror arrive before its native CoT reply.
-          if(doc.userMessageId&&!origin)break;
+          const source=this.origin(row,doc);
+          if(source.pending)break;
+          origin=source.id;
+          // T3 can resume a run with a hidden server input. A missing origin
+          // must not hold its final reply in the outbox indefinitely.
+          if(!origin&&doc.userMessageId&&doc.status!=='inProgress'&&
+              !this.store.db.prepare("SELECT 1 FROM outbox WHERE cot_key=? AND state IN ('pending','unknown') LIMIT 1").get(row.key))break;
           const target={chatId:row.chat_id,rootId:row.root_id||undefined};
           phase='create';pending={target,origin};
           perform=()=>this.feishu.createCot(target,origin);

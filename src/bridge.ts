@@ -442,10 +442,16 @@ export class Bridge {
     const commentary=new Set<string>();
     const existingMirror=this.store.db.prepare('SELECT created_at FROM outbox WHERE key=?');
     const bodyLayoutSince=this.store.meta('bodyLayoutSince')!;
+    const handoffs=new Map<string,string>();
+    for(const message of snapshot.messages){
+      if(message.sideChatHandoff&&message.runId&&message.createdAt>=binding.cutoff&&!handoffs.has(message.runId)){
+        handoffs.set(message.runId,message.id);
+      }
+    }
     for(const run of snapshot.cotRuns??[]){
       if(run.createdAt<binding.cutoff)continue;
       const items=run.items.filter(item=>!item.messageId||!existingMirror.get(`message:${binding.thread_id}:${item.messageId}:0`));
-      const staged=this.cot.stage({...run,items},target);
+      const staged=this.cot.stage({...run,items,handoffMessageId:handoffs.get(run.runId)},target);
       if(staged){
         cotKeys.set(run.runId,staged.key);
         const stagedIds=new Set(staged.messageIds);
@@ -472,7 +478,7 @@ export class Bridge {
         const key=`message:${binding.thread_id}:${message.id}`;
         const input=message.role==='user';
         const run=message.runId?replyRuns.get(message.runId):undefined;
-        const footer=input?{source:'用户消息 · T3',mention:undefined}:this.replyFooter(binding,message,run,managedGroup,run&&steered.get(run.id));
+        const footer=input?{source:message.sideChatHandoff?'侧聊回传 · T3':'用户消息 · T3',mention:undefined}:this.replyFooter(binding,message,run,managedGroup,run&&steered.get(run.id));
         if(footer.mention)footer.mention=this.pendingReplyMention(`${key}:0`,footer.mention,run?.completedAt);
         const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
         const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;

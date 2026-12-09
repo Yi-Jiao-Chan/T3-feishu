@@ -25,7 +25,7 @@ async function waitFor(condition: () => boolean): Promise<void> {
   assert.fail('timed out waiting for mock transport');
 }
 
-async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraProjection: Json = {}, fullItems: Record<string, Json> = {}, historyItems: Json[] = []) {
+async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraProjection: Json = {}, fullItems: Record<string, Json> = {}, historyItems: Json[] = [], shellThreads: Json[] = []) {
   const requests: Json[] = [];
   const paths: string[] = [];
   const uploads: Buffer[] = [];
@@ -62,7 +62,7 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
     } else if (path === '/api/orchestration/shell') {
       send({
         schemaVersion: 3, snapshotSequence: 4, projects: [project],
-        threads: [mainThread, { ...mainThread, id: 'sub', lineage: { relationshipToParent: 'subagent' } }],
+        threads: [mainThread, ...shellThreads, { ...mainThread, id: 'sub', lineage: { relationshipToParent: 'subagent' } }],
         archivedThreads: [{ ...mainThread, id: 'archived', archivedAt: time }],
       });
     } else if (path === '/api/orchestration/threads/thread') {
@@ -539,4 +539,37 @@ test('fails before authentication when the server version is incompatible', asyn
   const { client, ticketCount } = await mock(t, 3000, '0.1.16');
   await assert.rejects(client.connect(), /expected server 0.1.15/);
   assert.equal(ticketCount(), 0);
+});
+
+test('mirrors a direct side-chat handoff from bounded history without exposing internal agent inputs',async t=>{
+  const side={...mainThread,id:'side',lineage:{parentThreadId:'thread',sideChat:true}};
+  const unrelated={...side,id:'other-side',lineage:{parentThreadId:'other',sideChat:true}};
+  const workflow={...side,id:'workflow',lineage:{parentThreadId:'thread',sideChat:true,workflowStep:true}};
+  const base={threadId:'thread',role:'user',runId:'r',createdAt:time,createdBy:'agent',creationSource:'mcp',text:'Delivered to parent'};
+  const local=(id:string,details:Json={})=>({
+    sourceThreadId:'thread',visibility:'local',
+    item:{...base,type:'user_message',messageId:id,senderThreadId:'side',startedAt:time,...details},
+  });
+  const {client}=await mock(t,3000,'0.1.15',{
+    messages:[
+      {...base,id:'current',senderThreadId:'side'},
+      {...base,id:'server-seed',creationSource:'server'},
+      {...base,id:'other-parent',senderThreadId:'other-side'},
+      {...base,id:'workflow',senderThreadId:'workflow'},
+      {...base,id:'subagent',senderThreadId:'sub'},
+      {...base,id:'other-thread',senderThreadId:'side',threadId:'other'},
+    ],
+    visibleTurnItems:[local('current'),{...local('inherited'),visibility:'inherited'}],
+  },{},[
+    local('historical'),
+    local('provider-input',{creationSource:'provider'}),
+    local('workflow-input',{workflowScript:true}),
+    local('notification',{notification:{}}),
+  ],[side,unrelated,workflow]);
+  const snap=await client.snapshot('thread');
+  assert.deepEqual(snap.messages.map(m=>[m.id,m.role,m.sideChatHandoff]),[
+    ['oldest','assistant',undefined],['older','user',undefined],
+    ['historical','user',true],['current','user',true],
+  ]);
+  assert(snap.messages.filter(m=>m.sideChatHandoff).every(m=>m.text==='Delivered to parent'));
 });

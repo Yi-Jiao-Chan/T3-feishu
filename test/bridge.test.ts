@@ -1163,3 +1163,82 @@ test('a rate-limited reply is delivered without a mention after crossing quiet h
   await f.bridge.tick();
   assert(!findSent(f.feishu,'A limited reply body')!.message.content.includes('<at id='));
 });
+
+test('recovers a final reply waiting for a hidden input and anchors CoT to its side-chat handoff',async t=>{
+  const f=fixture(t),snap=f.t3.active.get('main')!;
+  const now=new Date().toISOString();
+  const doc={threadId:'main',runId:'side-run',userMessageId:'hidden-resume',createdAt:now,status:'completed' as const,items:[]};
+  snap.cotRuns=[doc];
+  const order:string[]=[];
+  const send=f.feishu.send.bind(f.feishu);
+  f.feishu.send=async (target,body,uuid)=>{
+    order.push(body.content.includes('Handoff content')?'handoff':'answer');
+    return send(target,body,uuid);
+  };
+  f.feishu.createCot=async (_target,origin)=>{
+    assert.equal(origin,f.store.deliveredId('message:main:handoff:0'));
+    assert(origin);
+    order.push('cot');
+    return {messageId:'om_side_progress',cotId:'cot_side_progress'};
+  };
+  f.feishu.completeCot=async ()=>{order.push('complete');};
+  // This represents a persisted ready stream from the previous bridge.
+  await f.bridge.tick();
+  assert.equal(f.store.db.prepare('SELECT state FROM cot_streams').get()?.state,'ready');
+  snap.messages.push(
+    message('handoff','user','Handoff content',{runId:doc.runId,sideChatHandoff:true}),
+    message('side-result','assistant','Final side result',{runId:doc.runId}),
+  );
+  await f.restart();
+  await f.bridge.tick();
+  assert.deepEqual(order,['handoff','cot','complete','answer']);
+  assert.match(findSent(f.feishu,'Handoff content')!.message.content,/侧聊回传 · T3/);
+  assert.equal(f.t3.submissions.length,0);
+  await f.bridge.tick();
+  assert.equal(order.length,4);
+});
+
+test('a reply reaches the group when T3 never exposes the input used by native CoT',async t=>{
+  const f=fixture(t),snap=f.t3.active.get('main')!;
+  const now=new Date().toISOString();
+  snap.cotRuns=[{threadId:'main',runId:'headless-run',userMessageId:'server-seed',createdAt:now,status:'completed',items:[]}];
+  snap.messages.push(message('headless-result','assistant','Visible result with no anchor',{runId:'headless-run'}));
+  let creates=0;
+  f.feishu.createCot=async (target,origin)=>{
+    assert.deepEqual(target,{chatId:chat,rootId:undefined});
+    assert.equal(origin,undefined);
+    creates++;
+    return {messageId:'om_unanchored',cotId:'cot_unanchored'};
+  };
+  await f.bridge.tick();
+  assert.equal(creates,1);
+  assert.equal(f.store.db.prepare('SELECT state FROM cot_streams').get()?.state,'closed');
+  assert(findSent(f.feishu,'Visible result with no anchor'));
+});
+
+test('waits briefly for a pending CoT input without blocking the final reply indefinitely',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const f=fixture(t),snap=f.t3.active.get('main')!;
+  const runId='late-anchor';
+  snap.cotRuns=[{threadId:'main',runId,userMessageId:'pending-input',createdAt:new Date().toISOString(),status:'completed',items:[]}];
+  snap.messages.push(message('pending-input','user','An undeliverable anchor',{runId}),
+    message('anchored-result','assistant','A result after the anchor timeout',{runId}));
+  const send=f.feishu.send.bind(f.feishu);
+  f.feishu.send=async (target,body,uuid)=>{
+    if(body.content.includes('An undeliverable anchor'))throw new FeishuRateLimitError('limited');
+    return send(target,body,uuid);
+  };
+  let cotCreates=0;
+  f.feishu.createCot=async (_target,origin)=>{
+    assert.equal(origin,undefined);
+    cotCreates++;
+    return {messageId:'om_late_progress',cotId:'cot_late_progress'};
+  };
+  await f.bridge.tick();
+  assert.equal(cotCreates,0);
+  assert(!findSent(f.feishu,'A result after the anchor timeout'));
+  t.mock.timers.tick(30_001);
+  await f.bridge.tick();
+  assert.equal(cotCreates,1);
+  assert(findSent(f.feishu,'A result after the anchor timeout'));
+});
