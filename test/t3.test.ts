@@ -381,6 +381,54 @@ test('projects paged reasoning, tools, explicit commentary and plans without inh
   assert(snapshot.messages.some(message=>message.id==='final' && message.text==='answer'));
 });
 
+test('compacts completed English Agy reasoning while preserving public progress and tool evidence',async t=>{
+  const long='Reviewing the working tree changes across the core implementation and test files to verify the recent bridge task modifications before proceeding.';
+  const mixed=`**实际发现** ${long}`;
+  const snippet=['```sh','go test ./...','','git diff --check','```'].join('\n');
+  const base={threadId:'thread',runId:'agy-run',startedAt:time,updatedAt:time,status:'completed'};
+  const thought=(id:string,text:string,extra:Json={})=>({...base,id,type:'reasoning',text,streaming:false,...extra});
+  const {client}=await mock(t,3000,'0.1.15',{
+    providerThreads:[{id:'agy-thread',driver:'antigravity'},{id:'claude-thread',driver:'claudeAgent'}],
+    runs:[
+      {id:'agy-run',status:'running',providerThreadId:'agy-thread'},
+      {id:'claude-run',status:'completed',providerThreadId:'claude-thread'},
+    ],
+    messages:[
+      {...base,id:'visible',role:'assistant',text:long,createdAt:time},
+      {...base,id:'final-reply',role:'assistant',text:long,createdAt:time},
+    ],
+    turnItems:[
+      thought('verbose',long),
+      thought('streaming-lead','Reviewing the working tree',{status:'running',streaming:true}),
+      thought('bilingual',mixed),
+      thought('brief','Exit code 1.'),
+      thought('snippet',`${long}\n\n${snippet}\n\n验证失败。`),
+      thought('other-harness',long,{runId:'claude-run'}),
+      thought('provider-attempt',long,{providerThreadId:'claude-thread'}),
+      {...base,id:'output',type:'command_execution',status:'failed',input:'go test ./...',output:'FAIL TestBridgeStop',exitCode:1},
+      {...base,id:'plan',type:'proposed_plan',markdown:long},
+      {...base,id:'progress',type:'assistant_message',phase:'commentary',messageId:'visible',text:long},
+      {...base,id:'answer',type:'assistant_message',phase:'final_answer',messageId:'final-reply',text:long},
+    ],
+  });
+  const snapshot=await client.snapshot('thread');
+  const agy=new Map(snapshot.cotRuns!.find(run=>run.runId==='agy-run')!.items.map(item=>[item.id,item]));
+  assert(!agy.has('verbose'));
+  assert(!agy.has('streaming-lead'));
+  assert(!snapshot.reasoning?.some(item=>['verbose','streaming-lead'].includes(item.id)));
+  assert.equal(agy.get('bilingual')?.text,mixed);
+  assert.equal(agy.get('snippet')?.text,`${snippet}\n\n验证失败。`);
+  assert.equal(agy.get('brief')?.text,'Exit code 1.');
+  assert.equal(agy.get('output')?.status,'failed');
+  assert.equal(agy.get('output')?.exitCode,1);
+  assert.equal(agy.get('output')?.output,'FAIL TestBridgeStop');
+  assert.equal(agy.get('progress')?.text,`**执行进展**\n${long}`);
+  assert.equal(agy.get('plan')?.text,`**计划**\n${long}`);
+  assert.equal(snapshot.messages.find(message=>message.id==='final-reply')?.text,long);
+  assert.equal(snapshot.cotRuns!.find(run=>run.runId==='claude-run')!.items[0]?.text,long);
+  assert.equal(agy.get('provider-attempt')?.text,long);
+});
+
 test('does not cache an omitted or mismatched reasoning body and retries the same revision',async t=>{
   const preview={id:'thought',threadId:'thread',runId:'r',type:'reasoning',text:'T3 preview…',textOmitted:true,
     status:'completed',streaming:false,updatedAt:time};

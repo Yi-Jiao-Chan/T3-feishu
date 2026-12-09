@@ -1,4 +1,5 @@
 import { replyPlacements } from './reply-timeline.js';
+import { fromMarkdown } from 'mdast-util-from-markdown';
 import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
 import { clipPreview, publicToolText, toolPreview } from './tool-preview.js';
@@ -198,6 +199,22 @@ function publicProgress(item: Json, message: ChatMessage | undefined, credential
     return text ? `- [${step.status === 'completed' ? 'x' : ' '}] ${text}${step.status === 'running' ? '（进行中）' : ''}` : '';
   });
   return publicToolText([string(item.explanation), ...steps].filter(Boolean).join('\n'), credentials);
+}
+
+function compactAgyReasoning(text: string): string {
+  const blocks = fromMarkdown(text).children;
+  const blockText = (block: typeof blocks[number]) =>
+    text.slice(block.position?.start.offset, block.position?.end.offset);
+  const visible = blocks.filter(block => {
+    if (block.type !== 'paragraph') return true;
+    const prose = block.children.flatMap(node => node.type === 'text' ? [node.value] : []).join(' ');
+    // Filter long plain ASCII prose conservatively. Keep mixed-language text
+    // and structured blocks, including standalone commands and code.
+    return /\p{L}/u.test(blockText(block).replace(/[a-z]/gi, '')) ||
+      (prose.match(/\b[A-Za-z]{2,}\b/g)?.length ?? 0) < 16;
+  });
+  if (visible.length === blocks.length) return text;
+  return visible.map(blockText).join('\n\n');
 }
 
 function questionsFor(item: Json): PendingRequest['questions'] {
@@ -721,6 +738,7 @@ export class T3Client implements T3Port {
     await this.#loadProviderLabels();
     const projectedRuns = rows(projection.runs);
     const runProviders=new Map(projectedRuns.map(run=>[string(run.id),string(record(run.modelSelection).instanceId)||string(run.providerInstanceId)]));
+    const runProviderThreads=new Map(projectedRuns.map(run=>[string(run.id),run.providerThreadId]));
     const replyMetadata=runReplyMetadata(projection,projectedRuns);
     const messages = new Map<string, ChatMessage>();
     for (const row of [
@@ -739,9 +757,10 @@ export class T3Client implements T3Port {
         messages.set(message.id, message);
       }
     }
-    const agyThreads = new Set(rows(projection.providerThreads).filter(value => value.driver === 'antigravity').map(value => value.id));
+    const providerThreads = rows(projection.providerThreads);
+    const providerDrivers = new Map(providerThreads.map(value => [value.id, value.driver]));
     const completedGoalRuns = new Set(projectedRuns.filter(run => {
-      if (run.status !== 'completed' || !agyThreads.has(run.providerThreadId)) return false;
+      if (run.status !== 'completed' || providerDrivers.get(run.providerThreadId) !== 'antigravity') return false;
       const input = messages.get(string(run.userMessageId));
       return input?.role === 'user' && input.attachments.length === 0 && /^\/goal\s+\S/u.test(input.text.trim());
     }).map(run => string(run.id)));
@@ -762,7 +781,7 @@ export class T3Client implements T3Port {
     const localItems = localTurnItems(rows(projection.visibleTurnItems), threadId);
     const localRequestItems = [...localItems, ...turnItems].filter(item => item.threadId === undefined || item.threadId === threadId);
     const active = runs[0];
-    const providerThread = rows(projection.providerThreads).find(value => value.id === active?.providerThreadId);
+    const providerThread = providerThreads.find(value => value.id === active?.providerThreadId);
     const session = rows(projection.providerSessions).find(value => value.id === providerThread?.providerSessionId);
     const turns = record(record(session?.capabilities).turns);
     const hasProviderTurn = active?.status === 'running' && !!active.activeAttemptId &&
@@ -794,13 +813,21 @@ export class T3Client implements T3Port {
       const runId = optional(projected.runId);
       const label = toolLabels.get(string(projected.type));
       if (projected.type !== 'reasoning' && (!runId || !runProviders.has(runId))) continue;
+      const driver = providerDrivers.get(projected.providerThreadId) ?? providerDrivers.get(runProviderThreads.get(runId??''));
+      const compact = projected.type === 'reasoning' && driver === 'antigravity';
+      // Decide on the completed reasoning entry so the leading words of a
+      // long paragraph never reach Feishu as a streaming preview.
+      if (compact && projected.streaming === true) continue;
       const item = projected.type === 'reasoning' || label ? await this.#turnItemBody(threadId, projected) : projected;
       const id = string(item.id), createdAt = string(item.startedAt) || string(item.updatedAt) || thread.createdAt;
       const timestamp = Date.parse(createdAt) || Date.now();
       const detail = bodyOmitted(item) ? {detailOmitted: true as const} : {};
       let cot: CotItem;
       if (item.type === 'reasoning') {
-        const text = [string(item.text), detail.detailOmitted ? '（完整思考暂未加载）' : ''].filter(Boolean).join('\n\n');
+        const sourceText = string(item.text);
+        const visibleText = compact ? compactAgyReasoning(sourceText.trim()) : sourceText;
+        if (compact && (!visibleText || item.streaming === true)) continue;
+        const text = [visibleText, detail.detailOmitted ? '（完整思考暂未加载）' : ''].filter(Boolean).join('\n\n');
         if (!text) continue;
         const complete = item.streaming !== true;
         reasoning.push({id,runId,text,createdAt,complete,...detail});
