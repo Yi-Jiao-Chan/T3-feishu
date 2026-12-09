@@ -30,7 +30,33 @@ function contextWindowText(window:ChatMessage['contextWindow']):string|undefined
 type ReplyMetadata = {
   providerLabel?:string; model?:string; effort?:string; context?:string;
   mention?:string; mentionMessageId?:string;
+  steerMentions?:{inputId:string;messageId:string;recipient?:string}[];
 };
+type SteeredReply = { input:ChatMessage; reply?:ChatMessage };
+
+function steeredReplies(
+  snapshot:ThreadSnapshot,runs:Map<string,QueueRun>,commentary:Set<string>,cutoff:string,
+):Map<string,SteeredReply>{
+  const promoted=new Map(snapshot.promotedSteers?.filter(steer=>steer.status==='completed')
+    .map(steer=>[steer.userMessageId,steer.runId]));
+  const replies=new Map<string,SteeredReply>();
+  if(!promoted.size)return replies;
+  for(const input of snapshot.messages){
+    const runId=promoted.get(input.id);
+    if(input.role!=='user'||!runId||runs.get(runId)?.status!=='completed')continue;
+    const prior=replies.get(runId);
+    if(!prior||input.createdAt>prior.input.createdAt)replies.set(runId,{input});
+  }
+  // Active steering can reopen a completed run under the same run ID.
+  // Only its latest visible reply after the steering input gets the mention.
+  for(const message of snapshot.messages){
+    const entry=message.runId?replies.get(message.runId):undefined;
+    if(!entry||message.role!=='assistant'||!message.complete||message.createdAt<cutoff||
+        message.createdAt<entry.input.createdAt||commentary.has(message.id))continue;
+    if(!entry.reply||message.createdAt>=entry.reply.createdAt)entry.reply=message;
+  }
+  return replies;
+}
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
@@ -415,13 +441,14 @@ export class Bridge {
       for(let i=0;i<parts.length;i++)this.store.stage(`reasoning:${binding.thread_id}:${thought.id}:${i}`,target,card('思考过程',parts[i]!,[],undefined,{complete:thought.complete}));
     }
     const replyRuns=new Map(snapshot.queueRuns?.map(run=>[run.id,run]));
+    const steered=steeredReplies(snapshot,replyRuns,commentary,binding.cutoff);
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
       if(!commentary.has(message.id)){
         const key=`message:${binding.thread_id}:${message.id}`;
         const input=message.role==='user';
         const run=message.runId?replyRuns.get(message.runId):undefined;
-        const footer=input?{source:'用户消息 · T3',mention:undefined}:this.replyFooter(binding,message,run,managedGroup);
+        const footer=input?{source:'用户消息 · T3',mention:undefined}:this.replyFooter(binding,message,run,managedGroup,run&&steered.get(run.id));
         const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
         const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
         const old=existingMirror.get(`${key}:0`)?.created_at;
@@ -526,7 +553,12 @@ export class Bridge {
       this.log('reply.attachment.deferred',{kind:errorCode(e)});
     }
   }
-  private replyFooter(binding:Binding,message:ChatMessage,run:QueueRun|undefined,managedGroup:boolean){
+  private replyRecipient(binding:Binding,inputId:string,managedGroup:boolean):string|undefined{
+    const origin=this.queue.origin(binding,inputId);
+    if(origin)return origin.senderId;
+    if(managedGroup&&!this.store.isOrigin(inputId))return this.config.feishu.ownerId;
+  }
+  private replyFooter(binding:Binding,message:ChatMessage,run:QueueRun|undefined,managedGroup:boolean,steer?:SteeredReply){
     const key=message.runId?`replyMetadata:${binding.thread_id}:${message.runId}`:undefined;
     const stored=key?this.store.meta(key):undefined;
     const saved=(stored?JSON.parse(stored):{}) as ReplyMetadata;
@@ -541,20 +573,27 @@ export class Bridge {
       effort:message.effort??saved.effort,
       context:contextWindowText(window)??saved.context,
     };
-    if(!metadata.mentionMessageId&&message.complete&&run?.status==='completed'){
+    if(steer){
+      if(steer.reply?.id===message.id&&metadata.mentionMessageId!==message.id&&
+          message.createdAt>=this.store.meta('replySteerMentionsSince')!&&
+          !metadata.steerMentions?.some(saved=>saved.inputId===steer.input.id)){
+        metadata.steerMentions=[...(metadata.steerMentions??[]),{
+          inputId:steer.input.id,messageId:message.id,recipient:this.replyRecipient(binding,steer.input.id,managedGroup),
+        }];
+      }
+    }else if(!metadata.mentionMessageId&&!metadata.steerMentions?.length&&message.complete&&run?.status==='completed'){
       metadata.mentionMessageId=message.id;
       if(message.createdAt>=this.store.meta('replyMentionsSince')!){
-        const origin=this.queue.origin(binding,run.userMessageId);
-        metadata.mention=origin?.senderId;
-        if(!this.store.isOrigin(run.userMessageId)&&managedGroup)metadata.mention=this.config.feishu.ownerId;
+        metadata.mention=this.replyRecipient(binding,run.userMessageId,managedGroup);
       }
     }
     // Keep the original footer when T3 pages this run out of its live window.
     const encoded=JSON.stringify(metadata);
     if(key&&message.complete&&encoded!==stored)this.store.setMeta(key,encoded);
     const effort=metadata.effort==='xhigh'?'Extra High':metadata.effort?.replace(/^\w/,first=>first.toUpperCase());
-    return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,
-      mention:metadata.mentionMessageId===message.id?metadata.mention:undefined};
+    const mention=metadata.mentionMessageId===message.id?metadata.mention:
+      metadata.steerMentions?.find(saved=>saved.messageId===message.id)?.recipient;
+    return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,mention};
   }
   async flush():Promise<void>{
     await this.flushCards();

@@ -841,6 +841,78 @@ test('mentions the original Feishu sender once and keeps earlier reply context w
   assert.equal(f.feishu.updates.length,0);
 });
 
+test('mentions the latest steering sender on the final reply when T3 reuses a completed run',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.now()});
+  const f=fixture(t);
+  f.bridge.config.feishu.allowedUsers.push('ou_steering_sender');
+  f.store.group('main');
+  f.store.groupState('main','created',chat);
+  await f.bridge.accept(incoming('om_original_input','Initial prompt'));
+  await f.bridge.tick();
+  const snap=f.t3.active.get('main')!;
+  const run:QueueRun={id:'reopened',userMessageId:f.t3.submissions[0]!.submission.messageId,status:'completed',
+    position:0,held:false,steerPending:false,freshContext:false};
+  snap.queueRuns=[run];
+  snap.messages.push(message('original-result','assistant','Original result',{runId:run.id}));
+  await f.bridge.tick();
+  const original=findSent(f.feishu,'Original result')!;
+  assert(original.message.content.includes('ou_owner'));
+
+  t.mock.timers.tick(1_000);
+  run.status='running';
+  await f.bridge.accept(incoming('om_steering_input','A follow-up','ou_steering_sender'));
+  await f.bridge.tick();
+  const inputId=f.t3.submissions[1]!.submission.messageId;
+  snap.promotedSteers=[{runId:run.id,userMessageId:inputId,status:'completed'}];
+  const interim=message('interim','assistant','An intermediate result',{runId:run.id});
+  t.mock.timers.tick(1_000);
+  const final=message('steering-final','assistant','Final steering result',{runId:run.id,complete:false});
+  snap.messages.push(interim,final);
+  await f.bridge.tick();
+  const sent=findSent(f.feishu,'Final steering result')!;
+  assert(!sent.message.content.includes('<at id='));
+
+  run.status='completed';
+  final.complete=true;
+  await f.bridge.tick();
+  assert(sent.message.content.includes('ou_steering_sender'));
+  assert(original.message.content.includes('ou_owner'));
+  assert(!findSent(f.feishu,'An intermediate result')!.message.content.includes('<at id='));
+  assert.equal(f.feishu.updates.filter(update=>update.id===sent.id).length,1);
+
+  t.mock.timers.tick(1_000);
+  snap.messages.push(message('client-steer','user','Prompt from T3 steering',{runId:run.id}));
+  snap.promotedSteers.push({runId:run.id,userMessageId:'client-steer',status:'completed'});
+  t.mock.timers.tick(1_000);
+  snap.messages.push(message('client-final','assistant','Final T3 steering result',{runId:run.id}));
+  await f.bridge.tick();
+  assert(findSent(f.feishu,'Final T3 steering result')!.message.content.includes('ou_owner'));
+  assert(sent.message.content.includes('ou_steering_sender'));
+
+  const updates=f.feishu.updates.length;
+  snap.queueRuns=[];
+  snap.promotedSteers=[];
+  await f.restart();
+  await f.bridge.tick();
+  assert.equal(f.feishu.updates.length,updates);
+});
+
+test('does not add steering mentions to old replies on upgrade',async t=>{
+  const f=fixture(t);
+  f.store.group('main');
+  f.store.groupState('main','created',chat);
+  const snapshot=f.t3.active.get('main')!;
+  snapshot.queueRuns=[{id:'historic',userMessageId:'start',status:'completed',position:0,
+    held:false,steerPending:false,freshContext:false}];
+  snapshot.promotedSteers=[{runId:'historic',userMessageId:'old-steer',status:'completed'}];
+  snapshot.messages=[
+    message('old-steer','user','Old steering input',{runId:'historic',createdAt:oldTimestamp}),
+    message('old-result','assistant','Historic steering response',{runId:'historic',createdAt:oldTimestamp}),
+  ];
+  await f.bridge.tick();
+  assert(!findSent(f.feishu,'Historic steering response')!.message.content.includes('<at id='));
+});
+
 test('an oversized attachment leaves later text and approvals deliverable', async t => {
   const app = fixture(t);
   const oversized: Attachment = { id: 'large', name: 'large.png', mimeType: 'image/png', sizeBytes: 128, reference: {} };

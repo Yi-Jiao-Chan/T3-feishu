@@ -38,6 +38,7 @@ export class Store {
     if (!this.meta('discoverySince')) this.setMeta('discoverySince', new Date().toISOString());
     if (!this.meta('nativeCotSince')) this.setMeta('nativeCotSince', new Date().toISOString());
     if (!this.meta('replyMentionsSince')) this.setMeta('replyMentionsSince', new Date().toISOString());
+    if (!this.meta('replySteerMentionsSince')) this.setMeta('replySteerMentionsSince', new Date().toISOString());
     if (!this.meta('bodyLayoutSince')) this.setMeta('bodyLayoutSince', new Date().toISOString());
   }
   close(): void { this.db.close(); }
