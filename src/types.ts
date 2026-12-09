@@ -52,6 +52,7 @@ export interface Attachment {
 export interface ThreadInfo {
   id: string; projectId: string; title: string; createdAt: string; cwd: string;
   provider: string; parentId?: string; sideChat: boolean; archived: boolean;
+  subagentParentId?: string;
   settled?: boolean;
 }
 export interface ChatMessage {
@@ -86,6 +87,11 @@ export interface PromotedSteer {
   userMessageId: string; runId: string; status: string;
 }
 export type QueueAction = {kind: 'steer'; targetRunId: string} | {kind: 'start' | 'cancel'};
+export interface Subagent {
+  id: string; childThreadId?: string; title: string; harness?: string; model?: string;
+  status: 'idle' | 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
+  detail?: string; startedAt?: string; completedAt?: string; updatedAt: string;
+}
 export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
   activeRunId?: string; sequence: number; progress: string[];
@@ -97,6 +103,7 @@ export interface ThreadSnapshot {
   cotRuns?: CotDocument[];
   answeredRequests?: AnsweredRequest[];
   resolvedApprovals?: ResolvedApproval[];
+  subagents?: Subagent[];
 }
 export interface Submission {
   commandId: string; messageId: string; text: string; attachments: Attachment[];
@@ -111,6 +118,7 @@ export interface T3Port {
   upload(threadId: string, bytes: Uint8Array, name: string, mimeType: string): Promise<Attachment>;
   download(threadId: string, attachment: Attachment, maxBytes: number): Promise<Uint8Array>;
   stop(threadId: string, runId: string, commandId: string): Promise<void>;
+  stopSubagent(threadId: string, commandId: string): Promise<void>;
   queueAction(threadId: string, runId: string, action: QueueAction, commandId: string): Promise<void>;
   removedQueueRuns(threadId: string, runIds: string[]): Promise<QueueRun[]>;
   respond(threadId: string, request: PendingRequest, response: {decision?: string; answers?: Record<string, string[]>}, commandId: string): Promise<void>;

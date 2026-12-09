@@ -3,14 +3,14 @@ import { relative, isAbsolute, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, feishuSendBody, splitText } from './cards.js';
+import { answeredCard, card, errorCode, feishuSendBody, splitText, subagentCard } from './cards.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
 import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
 
-const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
+const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
 
 function managedGroupName(thread:ThreadInfo):string {
   const title=thread.title.trim().replace(/^(?:(?:📌\s*)?🤖\s*)+/u,'')||'T3 会话';
@@ -62,6 +62,7 @@ type ReplyNotification = { since:number; suppressed?:true };
 const notificationKey=(outboxKey:string)=>`notification:${outboxKey}`;
 const replyMentionTag=/ · <\/font><at id="(ou_[\w-]+)"><\/at>$/;
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
+type SubagentRoute = {threadId:string;parentId:string;title:string;cutoff:string};
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
   return count ? `\n还有 ${count} 条任务暂停在队列中。` : '';
@@ -184,6 +185,21 @@ export class Bridge {
     }
     return true;
   }
+  private allowedBinding(binding:Binding,thread:ThreadInfo):boolean {
+    return this.allowed(thread)&&(!binding.subagent_parent_id||
+      (thread.subagentParentId===binding.subagent_parent_id&&this.store.binding(binding.subagent_parent_id)?.chat_id===binding.chat_id));
+  }
+  private activateSubagentTopic(key:string,chatId:string,rootId:string):Binding|undefined{
+    const raw=this.store.meta(`route:${key}`);
+    if(!raw)return;
+    const route=JSON.parse(raw) as SubagentRoute;
+    if(this.store.binding(route.parentId)?.chat_id!==chatId)return;
+    const prior=this.store.binding(route.threadId);
+    if(prior)return prior.chat_id===chatId&&prior.root_id===rootId&&prior.subagent_parent_id===route.parentId?prior:undefined;
+    if(this.store.target(chatId,rootId))return;
+    this.store.bind(route.threadId,{chatId,rootId},route.title,route.cutoff,route.parentId);
+    return this.store.binding(route.threadId);
+  }
   private async discover(threads:ThreadInfo[]):Promise<void> {
     const since=this.store.meta('discoverySince')!;
     for(const thread of threads){
@@ -211,8 +227,19 @@ export class Bridge {
   private async handleMessage(row:Inbox,threads:ThreadInfo[]):Promise<void> {
     const m=JSON.parse(row.payload) as Incoming,target={chatId:m.chatId,rootId:m.rootId};
     let binding=this.store.target(m.chatId,m.rootId);
-    // Replies outside a mapped side topic continue the main conversation.
-    if(!binding&&m.rootId)binding=this.store.target(m.chatId);
+    if(!binding&&m.rootId){
+      const subagent=this.store.subagentTopic(m.chatId,m.rootId);
+      if(subagent){
+        if(subagent.message_id)binding=this.activateSubagentTopic(subagent.key,m.chatId,m.rootId);
+        else if(subagent.state!=='needs-review')return;
+        if(!binding){
+          this.reply(row,target,subagent.message_id?'此子 Agent 的话题仅同步状态，请在 T3 中操作。':'暂时无法确认该话题的归属，请在 T3 中操作。');
+          this.store.state(row.id,'done');return;
+        }
+      }
+      // Ordinary replies outside bridge-managed topics continue the main conversation.
+      binding??=this.store.target(m.chatId);
+    }
     if(!m.isPrivate&&!m.mentioned){
       if(!binding||!await this.feishu.isOwnerOnlyGroup(m.chatId,m.senderId)){this.log('input.ignored',{messageId:m.id,reason:binding?'group-not-owner-only':'group-not-bound'});this.store.state(row.id,'ignored');return;}
     }
@@ -272,9 +299,12 @@ export class Bridge {
       this.store.state(row.id,'done');return;
     }
     const snap=await this.t3.snapshot(binding.thread_id);
-    if(!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
+    if(!this.allowedBinding(binding,snap.thread)){this.store.state(row.id,'ignored');return;}
     if(command==='/status'){this.reply(row,target,`${snap.thread.title}\n${snap.activeRunId?'执行中':'空闲'} · 待处理请求 ${snap.requests.length}${heldQueueNote(snap)}`);this.store.state(row.id,'done');return;}
     if(command==='/stop'){
+      if(binding.subagent_parent_id){
+        await this.operation(row,{kind:'stop-subagent',threadId:binding.thread_id});return;
+      }
       if(!snap.activeRunId){this.reply(row,target,'当前没有执行中的轮次。'+heldQueueNote(snap));this.store.state(row.id,'done');return;}
       await this.operation(row,{kind:'stop',threadId:binding.thread_id,runId:snap.activeRunId});return;
     }
@@ -318,8 +348,9 @@ export class Bridge {
   }
   private async dispatch(row:Inbox,submission:Submission):Promise<void>{
     if(!row.thread_id)throw new Error('Missing submission target');
+    const binding=this.store.binding(row.thread_id);
     const snapshot=await this.t3.snapshot(row.thread_id);
-    if(!this.allowed(snapshot.thread)){this.store.state(row.id,'ignored');return;}
+    if(!binding||!this.allowedBinding(binding,snapshot.thread)){this.store.state(row.id,'ignored');return;}
     if(row.state==='unknown'){
       if(snapshot.messages.some(m=>m.id===submission.messageId)){this.store.state(row.id,'done');return;}
       // T3's durable command receipt makes retrying this exact ID safe.
@@ -339,12 +370,23 @@ export class Bridge {
     this.store.setMeta(`operation:${row.id}`,JSON.stringify(op));
     const snapshot=op.kind==='create'?undefined:await this.t3.snapshot(op.threadId);
     if(snapshot&&!this.allowed(snapshot.thread)){this.store.state(row.id,'ignored');return;}
+    const stopping=op.kind==='stop'||op.kind==='stop-subagent';
+    if(op.kind==='stop-subagent'){
+      const binding=this.store.binding(op.threadId);
+      if(!binding?.subagent_parent_id||!snapshot||!this.allowedBinding(binding,snapshot.thread)){
+        this.store.state(row.id,'ignored');return;
+      }
+    }
     if(op.kind==='create'&&this.config.discovery.projectIds.length&&!this.config.discovery.projectIds.includes(op.project)){this.store.state(row.id,'ignored');return;}
     // Read failures leave the durable intent retryable; only the mutation can have an uncertain receipt.
-    const exists=op.kind==='stop'?false:(await this.t3.threads()).some(t=>t.id===op.id);
+    const exists=stopping?false:(await this.t3.threads()).some(t=>t.id===op.id);
     this.store.state(row.id,'dispatching');
     try{
-      if(op.kind==='stop'){
+      if(op.kind==='stop-subagent'){
+        await this.t3.stopSubagent(op.threadId,stableId('stop-subagent',row.id));
+        const incoming=JSON.parse(row.payload) as Incoming;
+        this.reply(row,{chatId:incoming.chatId,rootId:incoming.rootId},'已提交停止请求，任务状态会在子 Agent 卡片更新。');
+      }else if(op.kind==='stop'){
         const requested=snapshot?.activeRunId===op.runId;
         let latest=snapshot;
         if(requested){
@@ -387,7 +429,7 @@ export class Bridge {
     }
     const snap=await this.t3.snapshot(a.thread_id),req=snap.requests.find(r=>r.id===a.request_id);
     const binding=this.store.binding(a.thread_id);
-    if(!binding||binding.chat_id!==click.chatId||!this.allowed(snap.thread)){this.store.state(row.id,'ignored');return;}
+    if(!binding||binding.chat_id!==click.chatId||!this.allowedBinding(binding,snap.thread)){this.store.state(row.id,'ignored');return;}
     if(action.queue){
       const run=snap.queueRuns?.find(value=>value.id===a.request_id);
       const origin=run&&this.queue.origin(binding,run.userMessageId);
@@ -428,7 +470,7 @@ export class Bridge {
     }
   }
   private async sync(binding:Binding):Promise<void>{
-    const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowed(snapshot.thread))return;
+    const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowedBinding(binding,snapshot.thread))return;
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
     this.queue.sync(binding,snapshot);
     const missingQueueRuns=this.queue.missingRunIds(binding,snapshot);
@@ -544,6 +586,29 @@ export class Bridge {
     }
     for(const id of old.filter(id=>!pendingIds.includes(id)&&!answeredIds.has(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
+    this.syncSubagents(binding,snapshot);
+  }
+  private syncSubagents(binding:Binding,snapshot:ThreadSnapshot):void{
+    const since=this.store.meta('subagentTopicsSince')!;
+    for(const agent of snapshot.subagents??[]){
+      const cutoff=agent.startedAt??agent.updatedAt;
+      const key=`subagent:${stableId(binding.thread_id,agent.childThreadId??agent.id)}`;
+      const delivered=this.store.deliveredId(key);
+      const live=agent.status==='pending'||agent.status==='running'||agent.status==='waiting';
+      if(!delivered&&(cutoff<binding.cutoff||!live&&(agent.completedAt??agent.updatedAt)<since))continue;
+      const child=agent.childThreadId&&this.store.binding(agent.childThreadId);
+      const interactive=Boolean(agent.childThreadId&&(!child||
+        child.chat_id===binding.chat_id&&child.root_id===delivered&&child.subagent_parent_id===binding.thread_id));
+      if(interactive){
+        this.store.setMeta(`route:${key}`,JSON.stringify({
+          threadId:agent.childThreadId!,parentId:binding.thread_id,title:agent.title,cutoff,
+        } satisfies SubagentRoute));
+        if(delivered)this.activateSubagentTopic(key,binding.chat_id,delivered);
+      }
+      // A topic root must be a standalone group message, including for
+      // delegated agents launched from an existing Feishu topic.
+      this.store.stage(key,{chatId:binding.chat_id},subagentCard(agent,interactive));
+    }
   }
   private async stageBody(
     key:string,target:Target,text:string,complete:boolean,label:string,
@@ -677,6 +742,7 @@ export class Bridge {
         if(id)await this.feishu.update(id,payload);
         else id=await this.feishu.send({chatId:row.chat_id,rootId:row.root_id||undefined},payload,row.nonce);
         this.store.delivered(row.key,id,wireHash);
+        if(row.key.startsWith('subagent:'))this.activateSubagentTopic(row.key,row.chat_id,id);
       }catch(e){
         // A limit on a retry cannot resolve an earlier unknown send.
         if(e instanceof FeishuRateLimitError&&row.state!=='unknown')this.store.rateLimited(row);
@@ -686,7 +752,7 @@ export class Bridge {
     }
   }
 }
-type Mutation = {kind:'stop';threadId:string;runId:string} | {kind:'create';project:string;id:string;title:string;target:Target;createdAt:string} | {kind:'side';threadId:string;id:string;question:string;target:Target;createdAt:string};
+type Mutation = {kind:'stop';threadId:string;runId:string} | {kind:'stop-subagent';threadId:string} | {kind:'create';project:string;id:string;title:string;target:Target;createdAt:string} | {kind:'side';threadId:string;id:string;question:string;target:Target;createdAt:string};
 export function decisionLabel(value:string):string{
   return ({accept:'允许一次',acceptForSession:'本会话允许',acceptAlways:'永久允许',decline:'拒绝',cancel:'取消'} as Record<string,string>)[value]??value;
 }

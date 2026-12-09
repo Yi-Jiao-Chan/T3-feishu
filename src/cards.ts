@@ -1,5 +1,5 @@
 import { markdown, markdownBody, safe, rewriteReferences } from './message-body.js';
-import type { AnsweredRequest, Json, PlatformMessage, PendingRequest, Target } from './types.js';
+import type { AnsweredRequest, Json, PlatformMessage, PendingRequest, Subagent, Target } from './types.js';
 
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
@@ -9,6 +9,21 @@ type CardOptions = {
 type CardButton = { label: string; token: string };
 
 const footerText = (text:string):string => safe(text).replace(/[\\`*_\[\]~]/g,'\\$&');
+const subagentStatus: Record<Subagent['status'], string> = {
+  idle:'空闲 · 可继续', pending:'排队中', running:'运行中', waiting:'等待中',
+  completed:'已完成', failed:'失败', cancelled:'已停止', interrupted:'已停止',
+};
+
+export function subagentCard(agent: Subagent, interactive: boolean): PlatformMessage {
+  const elapsed = Date.parse(agent.completedAt??'') - Date.parse(agent.startedAt??'');
+  const seconds = Math.floor(elapsed / 1000);
+  const duration = seconds >= 0 ? `耗时 ${seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ` : ''}${seconds % 60} 秒` : undefined;
+  const metadata = [agent.harness, agent.model, subagentStatus[agent.status], duration]
+    .filter((value):value is string=>Boolean(value)).map(footerText).join(' · ');
+  const hint = interactive ? '在「回复话题」中继续，发送 `/stop` 停止任务。' : '此任务仅同步状态。';
+  return card('子 Agent', [`**${footerText(agent.title)}**`, metadata, agent.detail && footerText(agent.detail), hint]
+    .filter(Boolean).join('\n\n'));
+}
 const panel = (title: string, content: string, expanded = false): Json => ({
   tag:'collapsible_panel',expanded,padding:'0px',vertical_spacing:'4px',margin:'0px',
   header:{title:{tag:'plain_text',content:title,text_size:'notation',text_color:'grey'},padding:'0px',

@@ -466,6 +466,32 @@ test('uses T3 native queued-message promotion without sending the input anew', a
     targetRunId:'r',threadId:'thread',commandId:'steer-once'});
 });
 
+test('uses the parent lifecycle record for local subagents and sends native thread Stop to the child',async t=>{
+  const base={id:'agent-id',threadId:'thread',origin:'app_owned',title:'Watch task',driver:'claudeAgent',
+    providerInstanceId:'claude-work',childThreadId:'child-a',status:'waiting',startedAt:time,updatedAt:time,
+    prompt:'Do not expose the launch prompt',progress:`Still waiting. Credential: ${token}`,
+    modelSelection:{model:'glm-5.3-flash[1m]'}};
+  const {client,requests}=await mock(t,3000,'0.1.15',{
+    subagents:[base,{...base,id:'foreign',threadId:'another-parent',childThreadId:'foreign-child'},
+      {...base,id:'remote',remoteChild:{threadId:'remote-child'},childThreadId:'remote-child'},
+      {...base,id:'native',origin:'provider_native',childThreadId:'native-child'}],
+    turnItems:[{id:'tool-item',threadId:'thread',subagentId:'agent-id',type:'subagent',status:'completed'}],
+  });
+  const agents=(await client.snapshot('thread')).subagents!;
+  assert.deepEqual(agents.map(agent=>[agent.id,agent.childThreadId]),[
+    ['agent-id','child-a'],['remote',undefined],['native',undefined],
+  ]);
+  assert.equal(agents[0]?.status,'waiting');
+  assert.equal(agents[0]?.harness,'Claude Code');
+  assert.equal(agents[0]?.model,'glm-5.3-flash[1m]');
+  assert.match(agents[0]?.detail??'',/Still waiting.*敏感内容已省略/);
+  assert(!JSON.stringify(agents).includes(token));
+  assert(!JSON.stringify(agents).includes('Do not expose the launch prompt'));
+  await client.stopSubagent('child-a','stop-child-1');
+  assert.deepEqual(requests.find(request=>request.tag==='orchestration.dispatchCommand')?.payload,
+    {type:'thread.stop',threadId:'child-a',commandId:'stop-child-1'});
+});
+
 test('projects promoted user items after T3 removes their consumed queue runs',async t=>{
   const steer={id:'steer-item',threadId:'thread',type:'user_message',messageId:'steer-message',runId:'r',
     inputIntent:'promoted_queued_to_steer'};

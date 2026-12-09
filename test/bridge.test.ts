@@ -21,6 +21,7 @@ import {
   type QueueAction,
   type QueueRun,
   type Submission,
+  type Subagent,
   type T3Port,
   type Target,
   type ThreadInfo,
@@ -115,6 +116,7 @@ class T3Stub implements T3Port {
     return Uint8Array.of(1, 2);
   }
   async stop(_threadId: string, _runId: string, _commandId: string) { throw new Error('Unexpected T3 stop'); }
+  async stopSubagent(_threadId: string, _commandId: string) { throw new Error('Unexpected T3 subagent stop'); }
   async queueAction(_threadId: string, _runId: string, _action: QueueAction, _commandId: string) {
     throw new Error('Unexpected T3 queue action');
   }
@@ -476,6 +478,95 @@ test('explicit commentary streams in CoT once while final answers remain chat me
 function findSent(feishu: FeishuStub, text: string): Sent | undefined {
   return [...feishu.sent.values()].find(record => record.message.content.includes(text));
 }
+
+test('uses the same subagent card and isolates the topic, its queue, approvals and native stop',async t=>{
+  const f=fixture(t);
+  const now=new Date().toISOString();
+  const agent:Subagent={id:'agent-a',childThreadId:'child-a',title:'Delegated review',
+    harness:'Claude Code',model:'glm-5.3-flash[1m]',status:'waiting',detail:'Waiting on a background check',
+    startedAt:now,updatedAt:now};
+  const main=f.t3.active.get('main')!;
+  main.subagents=[agent,{...agent,id:'agent-b',childThreadId:'child-b',title:'Sibling review'}];
+  const child=thread('child-a',{parentId:'main',subagentParentId:'main',provider:'claudeAgent'});
+  const other=thread('child-b',{parentId:'main',subagentParentId:'main',provider:'claudeAgent'});
+  child.messages.push(message('child-answer','assistant','Worker started the background check'));
+  child.requests=[approval];
+  other.requests=[approval];
+  f.t3.active.set(child.thread.id,child);
+  f.t3.active.set(other.thread.id,other);
+  await f.bridge.tick();
+  const root=findSent(f.feishu,agent.title)!;
+  const siblingRoot=findSent(f.feishu,'Sibling review')!;
+  assert.deepEqual(root.target,{chatId:chat,rootId:undefined});
+  assert.match(root.message.content,/Claude Code.*glm.*等待中/);
+  assert.equal(f.store.binding('child-a')?.root_id,root.id);
+  assert.equal(f.store.binding('child-b')?.root_id,siblingRoot.id);
+  assert.equal(f.feishu.createdGroups.length,0);
+  await f.restart();
+  await f.bridge.tick();
+  assert.deepEqual(findSent(f.feishu,'Worker started the background check')?.target,{chatId:chat,rootId:root.id});
+  const cards=[...f.feishu.sent.values()].filter(sent=>sent.message.content.includes(approval.title));
+  const ownApproval=cards.find(sent=>sent.target.rootId===root.id)!;
+  const otherApproval=cards.find(sent=>sent.target.rootId===siblingRoot.id)!;
+  const click={id:'approval-by-owner',senderId:owner,appId,chatId:chat,messageId:ownApproval.id,token:cardToken(ownApproval)};
+  await f.bridge.acceptClick({...click,id:'cross-topic-approval',messageId:otherApproval.id});
+  await f.bridge.acceptClick(click);
+  const input={...incoming('om_child_followup','New instruction for the worker'),isPrivate:false,rootId:root.id};
+  await f.bridge.accept(input);
+  await f.bridge.tick();
+  assert.deepEqual(f.t3.responses,[{threadId:'child-a',requestId:approval.id,decision:'accept'}]);
+  assert.deepEqual(f.t3.submissions.map(call=>call.threadId),['child-a']);
+  assert.equal(other.requests.length,1);
+  const queued=f.t3.submissions[0]!.submission.messageId;
+  child.activeRunId='child-run';
+  child.steerTargetRunId=child.activeRunId;
+  child.queueRuns=[{id:'child-queued',userMessageId:queued,status:'queued',held:false,position:1,steerPending:false,freshContext:false}];
+  await f.bridge.tick();
+  const queueCard=findSent(f.feishu,'追加引导')!;
+  assert.deepEqual(queueCard.target,{chatId:chat,rootId:root.id});
+  const steering:unknown[]=[];
+  f.t3.queueAction=async (threadId,runId,action)=>{steering.push({threadId,runId,action});};
+  const steerToken=String(f.store.db.prepare("SELECT token FROM actions WHERE request_id='child-queued' AND json_extract(payload,'$.queue.kind')='steer'").get()?.token);
+  await f.bridge.acceptClick({...click,id:'child-steer',messageId:queueCard.id,token:steerToken});
+  await f.bridge.tick();
+  assert.deepEqual(steering,[{threadId:'child-a',runId:'child-queued',action:{kind:'steer',targetRunId:'child-run'}}]);
+  delete child.activeRunId;
+  const stops:string[]=[];
+  f.t3.stopSubagent=async threadId=>{stops.push(threadId);};
+  await f.bridge.accept({...input,id:'om_child_stop',text:'/stop'});
+  await f.bridge.tick();
+  assert.deepEqual(stops,['child-a']);
+  agent.status='interrupted';
+  agent.completedAt=new Date(Date.parse(now)+60000).toISOString();
+  await f.bridge.tick();
+  assert.match(root.message.content,/已停止.*耗时 1 分 0 秒/);
+  assert.equal(f.feishu.updates.filter(update=>update.id===root.id).length,1);
+  assert.match(siblingRoot.message.content,/等待中/);
+});
+
+test('skips finished historical agents and never forwards an unbound subagent topic to the parent',async t=>{
+  const f=fixture(t);
+  const now=new Date().toISOString();
+  const parent=f.t3.active.get('main')!;
+  parent.subagents=[
+    {id:'historical',childThreadId:'old-child',title:'Historical agent',status:'completed',updatedAt:oldTimestamp},
+    {id:'native',title:'Provider task',status:'running',updatedAt:now},
+  ];
+  f.feishu.loseNextSendAck=true;
+  await f.bridge.tick();
+  assert.equal(findSent(f.feishu,'Historical agent'),undefined);
+  const native=findSent(f.feishu,'Provider task')!;
+  assert.match(native.message.content,/仅同步状态/);
+  await f.bridge.accept({...incoming('om_native_topic','This must never reach the parent'),rootId:native.id,isPrivate:false});
+  await f.bridge.tick();
+  assert.equal(f.t3.submissions.length,0);
+  assert.equal(findSent(f.feishu,'此子 Agent 的话题仅同步状态'),undefined);
+  f.store.db.prepare("UPDATE outbox SET retry_at=0 WHERE key LIKE 'subagent:%'").run();
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.equal(f.t3.submissions.length,0);
+  assert.equal(findSent(f.feishu,'此子 Agent 的话题仅同步状态')?.target.rootId,native.id);
+});
 
 function cardToken(sent: Sent): string {
   type Button = { behaviors: { value: { token: string } }[] };

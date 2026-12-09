@@ -1,7 +1,7 @@
 import { replyPlacements } from './reply-timeline.js';
 import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
-import { publicToolText, toolPreview } from './tool-preview.js';
+import { clipPreview, publicToolText, toolPreview } from './tool-preview.js';
 import {
   UncertainWriteError,
   type AnsweredRequest,
@@ -14,6 +14,7 @@ import {
   type QueueAction,
   type QueueRun,
   type Reasoning,
+  type Subagent,
   type Submission,
   type T3Port,
   type ThreadInfo,
@@ -61,6 +62,9 @@ const string = (value: unknown): string => typeof value === 'string' ? value : '
 const number = (value: unknown): number => typeof value === 'number' && Number.isSafeInteger(value) ? value : 0;
 const optional = (value: unknown): string | undefined => string(value) || undefined;
 const source = { createdBy: 'user', creationSource: 'web' };
+const providerNames: Record<string,string> = {antigravity:'Agy',claudeAgent:'Claude Code',codex:'Codex'};
+const subagentStatuses = new Set<unknown>(['idle','pending','running','waiting','completed','failed','cancelled','interrupted']);
+type ThreadHistory = {messages: Json[]; items: Json[]; subagents: Json[]};
 
 function toAttachment(value: Json): Attachment | undefined {
   const id = string(value.id);
@@ -72,6 +76,7 @@ function toAttachment(value: Json): Attachment | undefined {
 
 function toThread(value: Json, project: Json): ThreadInfo {
   const lineage = record(value.lineage);
+  const parentId = optional(lineage.parentThreadId);
   return {
     id: string(value.id),
     projectId: string(value.projectId),
@@ -79,9 +84,10 @@ function toThread(value: Json, project: Json): ThreadInfo {
     createdAt: string(value.createdAt),
     cwd: string(value.worktreePath) || string(project.workspaceRoot),
     provider: string(value.providerInstanceId),
-    parentId: optional(lineage.parentThreadId),
+    parentId,
+    ...(lineage.relationshipToParent === 'subagent' && parentId ? {subagentParentId: parentId} : {}),
     sideChat: lineage.sideChat === true,
-    archived: typeof value.archivedAt === 'string',
+    archived: typeof value.archivedAt === 'string' || typeof value.deletedAt === 'string',
     settled: value.settledOverride === 'settled',
   };
 }
@@ -296,7 +302,7 @@ export class T3Client implements T3Port {
   #watchedThreads = new Map<string, number>();
   #projects = new Map<string, Json>();
   #sideChatParents = new Map<string,string>();
-  #history = new Map<string, { cursor: string; messages: Json[]; items: Json[] }>();
+  #history = new Map<string, {cursor: string} & ThreadHistory>();
   #itemBodies = new Map<string, { revision: string; item: Json }>();
   #providerLabels = new Map<string, string>();
   #modelLabels = new Map<string, string>();
@@ -603,16 +609,17 @@ export class T3Client implements T3Port {
     });
   }
 
-  async #historyProjection(path: string, threadId: string, snapshot: Json): Promise<{messages: Json[]; items: Json[]}> {
+  async #historyProjection(path: string, threadId: string, snapshot: Json): Promise<ThreadHistory> {
     const first = optional(snapshot.historyCursor);
     if (snapshot.hasMoreHistory !== true || !first) {
       this.#history.delete(threadId);
-      return {messages: [], items: []};
+      return {messages: [], items: [], subagents: []};
     }
     const cached = this.#history.get(threadId);
     if (cached?.cursor === first) return cached;
     const messages = new Map<string, Json>();
     const items = new Map<string, Json>();
+    const subagents = new Map<string, Json>();
     const seen = new Set<string>();
     let cursor: string | undefined = first;
     while (cursor) {
@@ -626,10 +633,11 @@ export class T3Client implements T3Port {
         const id = string(item.id);
         if (id) items.set(id,item);
       }
+      for (const agent of rows(page.subagents)) if (agent.threadId === threadId && string(agent.id)) subagents.set(string(agent.id), agent);
       cursor = page.hasMoreHistory === true ? optional(page.nextCursor) : undefined;
       if (page.hasMoreHistory === true && !cursor) throw new T3Error('history', 'missing next history cursor');
     }
-    const result = {messages:[...messages.values()],items:[...items.values()]};
+    const result = {messages:[...messages.values()],items:[...items.values()],subagents:[...subagents.values()]};
     this.#history.set(threadId, { cursor: first, ...result });
     return result;
   }
@@ -638,12 +646,41 @@ export class T3Client implements T3Port {
     if(Date.now()-this.#catalogReadAt<60000)return;
     try{
       const config=await this.#rpc('server.getConfig',{});
-      const names:Record<string,string>={antigravity:'Agy',claudeAgent:'Claude Code',codex:'Codex'};
-      this.#providerLabels=new Map(rows(config.providers).map(p=>[string(p.instanceId),names[string(p.driver)]||string(p.displayName)||string(p.name)||string(p.driver)||string(p.instanceId)]));
+      this.#providerLabels=new Map(rows(config.providers).map(p=>[string(p.instanceId),providerNames[string(p.driver)]||string(p.displayName)||string(p.name)||string(p.driver)||string(p.instanceId)]));
       this.#modelLabels=new Map(rows(config.providers).flatMap(provider=>rows(provider.models).flatMap(model=>
         string(model.name)&&string(model.slug)?[[JSON.stringify([provider.instanceId,model.slug]),string(model.name)] as const]:[])));
       this.#catalogReadAt=Date.now();
     }catch{/* A catalog read failure must not stop conversation synchronization. */}
+  }
+
+  #subagents(threadId: string, records: Json[]): Subagent[] {
+    const mapped = new Map<string, Subagent>();
+    const credentials = [this.#token()];
+    const preview = (value: unknown, limit: number) =>
+      clipPreview(publicToolText(string(value), credentials).replace(/\s+/gu, ' '), limit);
+    for (const value of records) {
+      const id = string(value.id), updatedAt = string(value.updatedAt);
+      if (value.threadId !== threadId || !id || !updatedAt || !subagentStatuses.has(value.status)) continue;
+      const status = value.status as Subagent['status'];
+      const child = optional(value.childThreadId);
+      // Linked environments and provider-native agents may expose a record
+      // without an independently addressable local conversation.
+      const childThreadId = value.origin === 'app_owned' && !value.remoteChild && child !== threadId ? child : undefined;
+      const key = childThreadId ?? id;
+      if ((mapped.get(key)?.updatedAt ?? '') > updatedAt) continue;
+      const live = status === 'pending' || status === 'running' || status === 'waiting';
+      const instance = string(value.providerInstanceId), driver = string(value.driver);
+      const model = optional(value.executedModel) ?? optional(record(value.modelSelection).model) ?? optional(value.model);
+      mapped.set(key, {
+        id, childThreadId, status, updatedAt,
+        title: preview(value.title, 160) || '子 Agent',
+        harness: this.#providerLabels.get(instance) || providerNames[driver] || driver || undefined,
+        model: model && (this.#modelLabels.get(JSON.stringify([instance, model])) ?? model),
+        detail: preview(live ? value.progress : value.result || value.progress, 480) || undefined,
+        startedAt: optional(value.startedAt), completedAt: optional(value.completedAt),
+      });
+    }
+    return [...mapped.values()];
   }
 
   async #turnItemBody(threadId: string, item: Json): Promise<Json> {
@@ -813,6 +850,7 @@ export class T3Client implements T3Port {
       thread, sequence, activeRunId, heldQueueCount, queueRuns, promotedSteers, steerTargetRunId, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
+      subagents: this.#subagents(threadId, [...history.subagents, ...rows(projection.subagents)]),
     };
   }
 
@@ -890,6 +928,11 @@ export class T3Client implements T3Port {
 
   async stop(threadId: string, runId: string, commandId: string): Promise<void> {
     await this.#dispatch({ type: 'run.interrupt', threadId, runId, commandId, holdQueue: true });
+  }
+
+  async stopSubagent(threadId: string, commandId: string): Promise<void> {
+    // T3's own Stop uses this for detached work even with no active run.
+    await this.#dispatch({type: 'thread.stop', threadId, commandId});
   }
 
   async queueAction(threadId: string, runId: string, action: QueueAction, commandId: string): Promise<void> {

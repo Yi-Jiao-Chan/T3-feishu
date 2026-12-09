@@ -6,7 +6,7 @@ import type { NotificationPolicy, NotificationRevision } from './notifications.j
 import type { Incoming, CardClick, PlatformMessage, Target, Submission } from './types.js';
 
 export const stableId = (...parts: string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
-export interface Binding { thread_id: string; chat_id: string; root_id: string; title: string; cutoff: string }
+export interface Binding { thread_id: string; chat_id: string; root_id: string; title: string; cutoff: string; subagent_parent_id: string | null }
 export interface Inbox { id: string; kind: 'message' | 'action'; payload: string; state: string; submission: string | null; thread_id: string | null; created_at: string }
 export interface Delivery { key: string; chat_id: string; root_id: string; payload: string; hash: string; sent_hash: string | null; message_id: string | null; state: string; nonce: string; created_at: string; attempt_payload: string|null; attempt_hash: string|null }
 export interface Action { token: string; thread_id: string; chat_id: string; request_id: string; payload: string; expires_at: string; message_id: string | null }
@@ -31,6 +31,9 @@ export class Store {
       CREATE TABLE IF NOT EXISTS origins(message_id TEXT PRIMARY KEY,inbox_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cot_streams(key TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT NOT NULL,chat_id TEXT NOT NULL,root_id TEXT NOT NULL,origin_id TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,confirmed TEXT,state TEXT NOT NULL DEFAULT 'ready',phase TEXT,pending TEXT,message_id TEXT,cot_id TEXT,created_at TEXT NOT NULL);
     `);
+    if(!this.db.prepare('PRAGMA table_info(bindings)').all().some(row=>row.name==='subagent_parent_id')){
+      this.db.exec('ALTER TABLE bindings ADD COLUMN subagent_parent_id TEXT');
+    }
     const outboxColumns=this.db.prepare('PRAGMA table_info(outbox)').all().map(row=>row.name);
     for(const column of ['attempt_payload','attempt_hash'])if(!outboxColumns.includes(column))this.db.exec(`ALTER TABLE outbox ADD COLUMN ${column} TEXT`);
     for(const column of ['first_attempt_at','retry_at','attempts'])if(!outboxColumns.includes(column))this.db.exec(`ALTER TABLE outbox ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
@@ -43,6 +46,7 @@ export class Store {
     if (!this.meta('replyMentionsSince')) this.setMeta('replyMentionsSince', new Date().toISOString());
     if (!this.meta('replySteerMentionsSince')) this.setMeta('replySteerMentionsSince', new Date().toISOString());
     if (!this.meta('bodyLayoutSince')) this.setMeta('bodyLayoutSince', new Date().toISOString());
+    if (!this.meta('subagentTopicsSince')) this.setMeta('subagentTopicsSince', new Date().toISOString());
   }
   close(): void { this.db.close(); }
   meta(key: string): string | undefined { return (this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as {value: string} | undefined)?.value; }
@@ -50,8 +54,17 @@ export class Store {
   bindings(): Binding[] { return this.db.prepare('SELECT * FROM bindings').all() as unknown as Binding[]; }
   binding(threadId: string): Binding | undefined { return this.db.prepare('SELECT * FROM bindings WHERE thread_id=?').get(threadId) as unknown as Binding | undefined; }
   target(chatId: string, rootId = ''): Binding | undefined { return this.db.prepare('SELECT * FROM bindings WHERE chat_id=? AND root_id=?').get(chatId, rootId) as unknown as Binding | undefined; }
-  bind(threadId: string, target: Target, title: string, cutoff: string): void {
-    this.db.prepare('INSERT INTO bindings VALUES(?,?,?,?,?)').run(threadId, target.chatId, target.rootId ?? '', title, cutoff);
+  bind(threadId: string, target: Target, title: string, cutoff: string, subagentParentId?: string): void {
+    this.db.prepare('INSERT INTO bindings(thread_id,chat_id,root_id,title,cutoff,subagent_parent_id) VALUES(?,?,?,?,?,?)')
+      .run(threadId, target.chatId, target.rootId ?? '', title, cutoff, subagentParentId??null);
+  }
+  subagentTopic(chatId: string, rootId: string): Pick<Delivery, 'key'|'message_id'|'state'>|undefined {
+    // An accepted send with a lost receipt can expose its topic before we know
+    // its message ID. Hold unknown roots until the idempotent send reconciles.
+    return this.db.prepare(`SELECT key,message_id,state FROM outbox
+      WHERE chat_id=? AND key LIKE 'subagent:%' AND
+        (message_id=? OR (message_id IS NULL AND first_attempt_at>0))
+      ORDER BY message_id IS NULL,state='needs-review' LIMIT 1`).get(chatId,rootId) as unknown as Pick<Delivery, 'key'|'message_id'|'state'>|undefined;
   }
   title(threadId: string, title: string): void { this.db.prepare('UPDATE bindings SET title=? WHERE thread_id=?').run(title, threadId); }
   accept(kind: 'message' | 'action', id: string, payload: Incoming | CardClick): boolean {
