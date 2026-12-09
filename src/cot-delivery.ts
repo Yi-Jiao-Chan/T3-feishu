@@ -20,6 +20,10 @@ export class CotDelivery {
     return this.store.db.prepare('SELECT * FROM cot_streams WHERE key=?').get(key) as unknown as Stream | undefined;
   }
 
+  hasRun(threadId: string, runId: string): boolean {
+    return Boolean(this.store.db.prepare('SELECT 1 FROM cot_streams WHERE key=?').get(stableId('cot',threadId,runId)));
+  }
+
   stage(doc: CotDocument, target: Target): {key: string; messageIds: string[]} | undefined {
     const key=stableId('cot',doc.threadId,doc.runId),previous=this.get(key);
     if(!previous&&doc.status!=='inProgress'&&doc.createdAt<this.store.meta('nativeCotSince')!)return;

@@ -508,9 +508,17 @@ export class Bridge {
     }
     for(const thought of snapshot.reasoning??[]){
       if(thought.createdAt<binding.cutoff)continue;
-      if(thought.runId&&cotKeys.has(thought.runId))continue;
+      if(thought.runId&&(cotKeys.has(thought.runId)||this.cot.hasRun(binding.thread_id,thought.runId)))continue;
+      const key=`reasoning:${binding.thread_id}:${thought.id}`;
+      // History can still contain reasoning after its run leaves the bounded
+      // projection. Only a current turn can start a standalone fallback.
+      const current=Boolean(thought.runId&&thought.runId===snapshot.activeRunId);
+      if(!current&&!existingMirror.get(`${key}:0`))continue;
       const parts=splitText(thought.text);
-      for(let i=0;i<parts.length;i++)this.store.stage(`reasoning:${binding.thread_id}:${thought.id}:${i}`,target,card('思考过程',parts[i]!,[],undefined,{complete:thought.complete}));
+      for(const [index,text] of parts.entries()){
+        const pageKey=`${key}:${index}`;
+        if(current||existingMirror.get(pageKey))this.store.stage(pageKey,target,card('思考过程',text,[],undefined,{complete:thought.complete}));
+      }
     }
     const replyRuns=new Map(snapshot.queueRuns?.map(run=>[run.id,run]));
     const steered=steeredReplies(snapshot,replyRuns,commentary,binding.cutoff);

@@ -766,6 +766,29 @@ test('publishes a native CoT lifecycle between its Mac input and final answer wi
   await f.restart();await f.bridge.tick();assert.equal(order.length,5);
 });
 
+test('does not replay paginated thinking when completed runs leave the T3 snapshot',async t=>{
+  const f=fixture(t),s=f.t3.active.get('main')!,now=new Date().toISOString();
+  const delivered={id:'native-history',runId:'closed-run',text:'Already shown in native CoT',createdAt:now,complete:true};
+  s.reasoning=[delivered];
+  s.cotRuns=[{threadId:'main',runId:'closed-run',createdAt:now,status:'completed',items:[
+    {id:delivered.id,kind:'reasoning',text:delivered.text,complete:true,timestamp:Date.parse(now)},
+  ]}];
+  await f.bridge.tick();
+  assert.equal(f.store.db.prepare("SELECT state FROM cot_streams").get()?.state,'closed');
+  s.cotRuns=[];
+  s.activeRunId='current-run';
+  s.reasoning.push(
+    {...delivered,id:'older-history',runId:'another-closed-run',text:'Late historical entry'},
+    {...delivered,id:'no-run-history',runId:undefined,text:'Unscoped historical entry'},
+    {...delivered,id:'current-work',runId:s.activeRunId,text:'Current standalone fallback',complete:false},
+  );
+  await f.restart();
+  await f.bridge.tick();
+  assert.deepEqual(f.store.db.prepare("SELECT key FROM outbox WHERE key LIKE 'reasoning:%'").all().map(row=>row.key),
+    ['reasoning:main:current-work:0']);
+  assert(findSent(f.feishu,'Current standalone fallback'));
+});
+
 test('reconciles a committed T3 message after ACK loss and a SQLite reopen', async t => {
   const app = fixture(t);
   const input = incoming('om_lost', 'Do this once');
