@@ -88,7 +88,7 @@ function toThread(value: Json, project: Json): ThreadInfo {
 function toQueueRuns(runs: Json[]): QueueRun[] {
   return runs.map(run => ({
     id: string(run.id), userMessageId: string(run.userMessageId), status: string(run.status),
-    position: number(run.queuePosition), held: run.queueHeld === true,
+    position: number(run.queuePosition), completedAt:optional(run.completedAt), held: run.queueHeld === true,
     steerPending: !!run.steerWhenReadyRunId, freshContext: run.freshContext === true,
   })).filter(run => run.id && run.userMessageId);
 }

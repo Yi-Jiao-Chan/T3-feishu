@@ -2,6 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
+import type { NotificationPolicy, NotificationRevision } from './notifications.js';
 import type { Incoming, CardClick, PlatformMessage, Target, Submission } from './types.js';
 
 export const stableId = (...parts: string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
@@ -24,6 +25,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS actions(token TEXT PRIMARY KEY,thread_id TEXT NOT NULL,chat_id TEXT NOT NULL,request_id TEXT NOT NULL,payload TEXT NOT NULL,expires_at TEXT NOT NULL,message_id TEXT);
       CREATE TABLE IF NOT EXISTS groups(thread_id TEXT PRIMARY KEY,nonce TEXT NOT NULL,state TEXT NOT NULL,chat_id TEXT,created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS group_members(chat_id TEXT NOT NULL,user_id TEXT NOT NULL,PRIMARY KEY(chat_id,user_id));
+      CREATE TABLE IF NOT EXISTS notification_rules(id INTEGER PRIMARY KEY,user_id TEXT NOT NULL,changed_at INTEGER NOT NULL,policy TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS notification_rules_user_time ON notification_rules(user_id,changed_at,id);
       CREATE TABLE IF NOT EXISTS attachments(key TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS origins(message_id TEXT PRIMARY KEY,inbox_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cot_streams(key TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT NOT NULL,chat_id TEXT NOT NULL,root_id TEXT NOT NULL,origin_id TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,confirmed TEXT,state TEXT NOT NULL DEFAULT 'ready',phase TEXT,pending TEXT,message_id TEXT,cot_id TEXT,created_at TEXT NOT NULL);
@@ -71,6 +74,25 @@ export class Store {
   isAllowedGroupMember(chatId: string, userId: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM group_members WHERE chat_id=? AND user_id=?').get(chatId,userId);
   }
+  notificationHistory(user:string,since:number,through:number):NotificationRevision[]{
+    const first=this.db.prepare('SELECT changed_at,policy FROM notification_rules WHERE user_id=? AND changed_at<=? ORDER BY changed_at DESC,id DESC LIMIT 1').get(user,since);
+    const later=this.db.prepare('SELECT changed_at,policy FROM notification_rules WHERE user_id=? AND changed_at>? AND changed_at<=? ORDER BY changed_at,id').all(user,since,through);
+    return (first?[first,...later]:later).map(row=>({changedAt:Number(row.changed_at),policy:JSON.parse(String(row.policy)) as NotificationPolicy}));
+  }
+  finishNotification(
+    rowId:string,target:Target,reply:PlatformMessage,user:string,now:number,policy?:NotificationPolicy,
+  ):void{
+    this.db.exec('BEGIN IMMEDIATE');
+    try{
+      if(policy)this.db.prepare('INSERT INTO notification_rules(user_id,changed_at,policy) VALUES(?,?,?)').run(user,now,JSON.stringify(policy));
+      this.stage(`reply:${rowId}`,target,reply);
+      this.state(rowId,'done');
+      this.db.exec('COMMIT');
+    }catch(error){
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
   attachment(key: string): string | undefined { return (this.db.prepare('SELECT value FROM attachments WHERE key=?').get(key) as {value: string} | undefined)?.value; }
   cacheAttachment(key: string, value: unknown): void { this.db.prepare('INSERT INTO attachments VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value)); }
   stage(key: string, target: Target, message: PlatformMessage, cotKey?: string, afterKey?: string): void {
@@ -87,6 +109,12 @@ export class Store {
   delivering(key: string,payload: string,hash: string): void { this.db.prepare("UPDATE outbox SET state='sending',attempt_payload=?,attempt_hash=?,first_attempt_at=CASE WHEN first_attempt_at=0 THEN ? ELSE first_attempt_at END WHERE key=?").run(payload,hash,Date.now(),key); }
   delivered(key: string, id: string, hash: string): void { this.db.prepare("UPDATE outbox SET message_id=?,sent_hash=?,attempts=0,retry_at=0,state=CASE WHEN hash=? THEN 'sent' ELSE 'pending' END WHERE key=?").run(id, hash, hash, key); }
   uncertain(key: string): void { this.db.prepare("UPDATE outbox SET state='unknown',attempts=attempts+1,retry_at=?+MIN(300000,3000*(1 << MIN(attempts,7))) WHERE key=?").run(Date.now(),key); }
+  rateLimited(row:Delivery):void{
+    this.db.prepare(`UPDATE outbox SET state='pending',attempt_payload=?,attempt_hash=?,
+      first_attempt_at=CASE WHEN message_id IS NULL THEN 0 ELSE first_attempt_at END,
+      attempts=attempts+1,retry_at=?+MIN(300000,3000*(1 << MIN(attempts,7))) WHERE key=?`)
+      .run(row.attempt_payload,row.attempt_hash,Date.now(),row.key);
+  }
   deliveredId(key: string): string | undefined { return (this.db.prepare('SELECT message_id FROM outbox WHERE key=?').get(key) as {message_id?: string} | undefined)?.message_id; }
   action(threadId: string, chatId: string, requestId: string, payload: unknown): string {
     const json = JSON.stringify(payload), token = stableId('action', threadId, chatId, requestId, json);

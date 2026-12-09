@@ -77,7 +77,7 @@ export interface ResolvedApproval {
   id: string; title: string; decision: string;
 }
 export interface QueueRun {
-  id: string; userMessageId: string; status: string; position: number;
+  id: string; userMessageId: string; status: string; position: number; completedAt?:string;
   held: boolean; steerPending: boolean; freshContext: boolean;
 }
 export interface PromotedSteer {
@@ -116,6 +116,7 @@ export interface T3Port {
   create(projectId: string, threadId: string, title: string, provider: string, commandId: string): Promise<void>;
   onChange(listener: (threadId?: string) => void): () => void;
 }
+export class FeishuRateLimitError extends Error {}
 export class UncertainWriteError extends Error {
   constructor(public readonly operation: string) { super(`${operation}: outcome unknown; reconciliation required`); }
 }

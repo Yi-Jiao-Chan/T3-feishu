@@ -2,14 +2,15 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { relative, isAbsolute, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
-import { Store, stableId, type Binding, type Inbox } from './store.js';
+import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
 import { answeredCard, card, errorCode, feishuSendBody, splitText } from './cards.js';
 import { markdown, paginateBody } from './message-body.js';
+import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
+import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
 
-const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/status` 查看当前状态';
+const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊话题\n`/stop` 停止当前轮\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
 
 function managedGroupName(thread:ThreadInfo):string {
   const title=thread.title.trim().replace(/^(?:(?:📌\s*)?🤖\s*)+/u,'')||'T3 会话';
@@ -57,6 +58,9 @@ function steeredReplies(
   }
   return replies;
 }
+type ReplyNotification = { since:number; suppressed?:true };
+const notificationKey=(outboxKey:string)=>`notification:${outboxKey}`;
+const replyMentionTag=/ · <\/font><at id="(ou_[\w-]+)"><\/at>$/;
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
@@ -129,8 +133,9 @@ export class Bridge {
     }
     if(this.config.feishu.allowedUsers.includes(event.senderId))return true;
     if('resources' in event){
-      return !event.isPrivate&&event.mentioned&&!event.text.trimStart().startsWith('/')&&
-        this.store.isAllowedGroupMember(event.chatId,event.senderId);
+      const text=event.text.trim();
+      const permitted=!text.startsWith('/')||/^\/notify(?:\s|$)/.test(text)||/^\/help(?:\s+\/?notify)?$/.test(text);
+      return !event.isPrivate&&event.mentioned&&permitted&&this.store.isAllowedGroupMember(event.chatId,event.senderId);
     }
     const action=this.store.getAction(event.token);
     return !!action&&action.chat_id===event.chatId&&this.store.isAllowedGroupMember(event.chatId,event.senderId)&&
@@ -235,7 +240,15 @@ export class Bridge {
     }
     const pendingOperation=this.store.meta(`operation:${row.id}`);
     if(pendingOperation){await this.operation(row,JSON.parse(pendingOperation));return;}
-    if(command==='/help'){this.reply(row,target,HELP);this.store.state(row.id,'done');return;}
+    if(command==='/help'){
+      const notify=args.length===1&&args[0]!.replace(/^\//,'')==='notify';
+      this.reply(row,target,notify?NOTIFY_HELP:HELP);
+      this.store.state(row.id,'done');return;
+    }
+    if(command==='/notify'){
+      this.handleNotification(row,target,m,args);
+      return;
+    }
     if(command==='/sessions'){
       const list=threads.filter(t=>this.allowed(t)&&!t.sideChat&&!t.parentId).slice(-25);
       this.reply(row,target,list.map(t=>`${t.title}\n\`${t.id}\``).join('\n\n')||'没有可绑定的会话。');this.store.state(row.id,'done');return;
@@ -291,6 +304,17 @@ export class Bridge {
     const submission:Submission={commandId:stableId('command',row.id),messageId:stableId('message',row.id),text:text||'请查看附件。',attachments};
     this.store.prepare(row.id,binding.thread_id,submission);
     await this.dispatch({...row,thread_id:binding.thread_id},submission);
+  }
+  private notificationDefaults(){
+    return defaultNotificationPolicy(this.config.notifications?.timezone??DEFAULT_NOTIFICATION_TIMEZONE);
+  }
+  private handleNotification(row:Inbox,target:Target,message:Incoming,args:string[]):void{
+    const now=Date.now();
+    const policy=this.store.notificationHistory(message.senderId,now,now).at(-1)?.policy??this.notificationDefaults();
+    const next=message.resources.length?undefined:applyNotificationCommand(policy,args,now);
+    const body=next?notificationStatus(next,now):args.length||message.resources.length?
+      `通知指令无效。请检查参数、未来日期和时区（${policy.timezone}）。\n\n${NOTIFY_HELP}`:NOTIFY_HELP;
+    this.store.finishNotification(row.id,target,card('T3 飞书',body),message.senderId,now,next===policy?undefined:next);
   }
   private async dispatch(row:Inbox,submission:Submission):Promise<void>{
     if(!row.thread_id)throw new Error('Missing submission target');
@@ -449,6 +473,7 @@ export class Bridge {
         const input=message.role==='user';
         const run=message.runId?replyRuns.get(message.runId):undefined;
         const footer=input?{source:'用户消息 · T3',mention:undefined}:this.replyFooter(binding,message,run,managedGroup,run&&steered.get(run.id));
+        if(footer.mention)footer.mention=this.pendingReplyMention(`${key}:0`,footer.mention,run?.completedAt);
         const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
         const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
         const old=existingMirror.get(`${key}:0`)?.created_at;
@@ -595,6 +620,39 @@ export class Bridge {
       metadata.steerMentions?.find(saved=>saved.messageId===message.id)?.recipient;
     return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,mention};
   }
+  private pendingReplyMention(key:string,recipient:string,completedAt?:string):string|undefined{
+    const stored=this.store.meta(notificationKey(key));
+    if(stored)return (JSON.parse(stored) as ReplyNotification).suppressed?undefined:recipient;
+    const now=Date.now(), completed=Date.parse(completedAt??'');
+    const since=Number.isFinite(completed)?Math.min(completed,now):now;
+    this.store.setMeta(notificationKey(key),JSON.stringify({since} satisfies ReplyNotification));
+    return recipient;
+  }
+  private applyReplyNotification(row:Delivery):Delivery{
+    if(!row.key.startsWith('message:')||!row.key.endsWith(':0')||!row.payload.includes('<at id=')||
+        row.attempt_payload?.includes('<at id='))return row;
+    const message=JSON.parse(row.payload) as PlatformMessage;
+    if(message.type!=='interactive')return row;
+    const doc=JSON.parse(message.content) as {body:{elements:Json[]}};
+    const footer=doc.body.elements.at(-1);
+    if(typeof footer?.content!=='string')return row;
+    const recipient=replyMentionTag.exec(footer.content)?.[1];
+    if(!recipient)return row;
+    const now=Date.now();
+    const saved=this.store.meta(notificationKey(row.key));
+    const intent:ReplyNotification=saved?JSON.parse(saved):{since:Math.min(Date.parse(row.created_at),now)};
+    const history=this.store.notificationHistory(recipient,intent.since,now);
+    if(!intent.suppressed&&!suppressQueuedNotification(history,this.notificationDefaults(),intent.since,now))return row;
+    // Persist suppression before attempting the body. Future snapshots and
+    // retries must not add the mention back after the quiet period ends.
+    this.store.setMeta(notificationKey(row.key),JSON.stringify({...intent,suppressed:true}));
+    footer.content=footer.content.replace(replyMentionTag,'</font>');
+    message.content=JSON.stringify(doc);
+    const target={chatId:row.chat_id,rootId:row.root_id||undefined};
+    this.store.stage(row.key,target,message);
+    const payload=JSON.stringify(message);
+    return {...row,payload,hash:stableId(payload)};
+  }
   async flush():Promise<void>{
     await this.flushCards();
     await this.queue.flushReactions();
@@ -602,7 +660,8 @@ export class Bridge {
     await this.flushCards();
   }
   private async flushCards():Promise<void>{
-    for(const row of this.store.deliveries()){
+    for(const pending of this.store.deliveries()){
+      const row=this.applyReplyNotification(pending);
       if(row.hash===row.sent_hash){this.store.delivered(row.key,row.message_id!,row.hash);continue;}
       const wirePayload=row.message_id?row.payload:(row.attempt_payload??row.payload),wireHash=row.message_id?row.hash:(row.attempt_hash??row.hash);
       this.store.delivering(row.key,wirePayload,wireHash);
@@ -611,7 +670,12 @@ export class Bridge {
         if(id)await this.feishu.update(id,payload);
         else id=await this.feishu.send({chatId:row.chat_id,rootId:row.root_id||undefined},payload,row.nonce);
         this.store.delivered(row.key,id,wireHash);
-      }catch(e){this.store.uncertain(row.key);this.log('delivery.deferred',{kind:errorCode(e)});}
+      }catch(e){
+        // A limit on a retry cannot resolve an earlier unknown send.
+        if(e instanceof FeishuRateLimitError&&row.state!=='unknown')this.store.rateLimited(row);
+        else this.store.uncertain(row.key);
+        this.log('delivery.deferred',{kind:errorCode(e)});
+      }
     }
   }
 }

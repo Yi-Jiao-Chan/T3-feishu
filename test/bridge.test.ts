@@ -8,6 +8,7 @@ import { decodeCardClick } from '../src/feishu.js';
 import type { Config } from '../src/config.js';
 import { Store } from '../src/store.js';
 import {
+  FeishuRateLimitError,
   UncertainWriteError,
   type Attachment,
   type CardClick,
@@ -1048,4 +1049,117 @@ test('keeps continuation pages behind the first card while Feishu delivery is un
   assert.equal(f.feishu.sent.size,2);
   const second=[...f.feishu.sent.values()][1]!;
   assert.match(second.message.content,/code line 174/);
+});
+
+test('notify help and personal settings work across bound groups and survive a restart',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T14:00:00Z')});
+  const f=fixture(t);
+  const member='ou_notify_member', otherChat='oc_other';
+  f.store.allowGroupMember(chat,member);
+  f.store.bind('other',{chatId:otherChat},'other',oldTimestamp);
+  for(const [id,group] of [['main',chat],['other',otherChat]] as const){
+    f.store.group(id);
+    f.store.groupState(id,'created',group);
+  }
+  f.t3.active.set('other',thread('other'));
+  const ownerCommand=async(id:string,text:string)=>{
+    await f.bridge.accept(incoming(id,text));
+    await f.bridge.tick();
+  };
+  function reply(id:string,text:string,threadId:string,inputId=`input-${id}`){
+    const snapshot=f.t3.active.get(threadId)!;
+    snapshot.queueRuns??=[];
+    snapshot.queueRuns.push({id,userMessageId:inputId,status:'completed',completedAt:new Date().toISOString(),
+      position:0,held:false,steerPending:false,freshContext:false});
+    snapshot.messages.push(message(id,'assistant',text,{runId:id}));
+  }
+  await ownerCommand('om_notify_help','/help');
+  await ownerCommand('om_notify_detail','/help /notify');
+  const help=findSent(f.feishu,'查看你在所有会话的 @ 设置')!;
+  assert.match(help.message.content,/help notify/);
+  const detail=findSent(f.feishu,'暂停到指定未来时间')!;
+  for(const subcommand of ['status','on','off','snooze','until','quiet 23:00-08:00','quiet off']){
+    assert(detail.message.content.includes('/notify at '+subcommand));
+  }
+  await ownerCommand('om_notify_off','/notify at off');
+  await ownerCommand('om_notify_snooze','/notify at snooze 1h30m');
+  await ownerCommand('om_notify_quiet','/notify at quiet 23:00-08:00');
+  await f.restart();
+  await ownerCommand('om_notify_status','/notify at status');
+  const policy=f.store.notificationHistory(owner,Date.now(),Date.now()).at(-1)?.policy;
+  assert.equal(policy?.enabled,false);
+  assert.equal(policy?.snoozeUntil,Date.now()+90*60_000);
+  assert.deepEqual(policy?.quiet,{start:1380,end:480});
+
+  t.mock.timers.tick(1000);
+  reply('one-notification','First muted body','main');
+  reply('two-notification','Second muted body','other');
+  await f.bridge.accept({...incoming('om_member_prompt','Member prompt',member),isPrivate:false,mentioned:true});
+  await f.bridge.tick();
+  reply('member-notification','Member still gets a mention','main',f.t3.submissions[0]!.submission.messageId);
+  await f.bridge.tick();
+  const first=findSent(f.feishu,'First muted body')!;
+  const second=findSent(f.feishu,'Second muted body')!;
+  assert.equal(first.target.chatId,chat);
+  assert.equal(second.target.chatId,otherChat);
+  assert(!first.message.content.includes('<at id='));
+  assert(!second.message.content.includes('<at id='));
+  assert(findSent(f.feishu,'Member still gets a mention')!.message.content.includes(member));
+
+  await f.bridge.accept({...incoming('om_member_off','/notify at off',member),isPrivate:false,mentioned:true});
+  await f.bridge.accept({...incoming('om_denied_on','/notify at on','ou_stranger'),isPrivate:false,mentioned:true});
+  await f.bridge.accept({...incoming('om_wrong_group','/notify at on',member),chatId:otherChat,isPrivate:false,mentioned:true});
+  await f.bridge.tick();
+  assert.equal(f.store.notificationHistory(member,Date.now(),Date.now()).at(-1)?.policy.enabled,false);
+  assert.equal(f.store.notificationHistory('ou_stranger',Date.now(),Date.now()).length,0);
+  assert.equal(f.store.notificationHistory(owner,Date.now(),Date.now()).at(-1)?.policy.enabled,false);
+
+  await ownerCommand('om_notify_on','/notify at on');
+  const restored=f.store.notificationHistory(owner,Date.now(),Date.now()).at(-1)?.policy;
+  assert.equal(restored?.enabled,true);
+  assert.equal(restored?.snoozeUntil,undefined);
+  assert.deepEqual(restored?.quiet,{start:1380,end:480});
+  assert(!first.message.content.includes('<at id='));
+  assert(!second.message.content.includes('<at id='));
+  await ownerCommand('om_notify_until','/notify at until 2026-12-10 08:00');
+  await ownerCommand('om_notify_clear','/notify at quiet off');
+  assert.deepEqual(f.store.notificationHistory(owner,Date.now(),Date.now()).at(-1)?.policy,{
+    enabled:true,timezone:'Asia/Shanghai',snoozeUntil:Date.parse('2026-12-10T00:00Z'),
+  });
+  await ownerCommand('om_reset','/notify at on');
+  reply('new-notification','New body after enabling','other');
+  await f.bridge.tick();
+  assert(findSent(f.feishu,'New body after enabling')!.message.content.includes(owner));
+  assert.equal(f.t3.submissions.length,1);
+});
+
+test('a rate-limited reply is delivered without a mention after crossing quiet hours',async t=>{
+  t.mock.timers.enable({apis:['Date'],now:Date.parse('2026-12-09T14:59:58Z')});
+  const f=fixture(t);
+  f.store.group('main');
+  f.store.groupState('main','created',chat);
+  await f.bridge.accept(incoming('om_quiet_window','/notify at quiet 23:00-08:00'));
+  await f.bridge.tick();
+
+  const snap=f.t3.active.get('main')!;
+  snap.queueRuns=[{id:'retry',userMessageId:'t3-user',status:'completed',completedAt:new Date().toISOString(),
+    position:0,held:false,steerPending:false,freshContext:false}];
+  snap.messages.push(message('retry-reply','assistant','A limited reply body',{runId:'retry'}));
+  const send=f.feishu.send.bind(f.feishu);
+  let rejected=false;
+  f.feishu.send=async (target,body,uuid)=>{
+    if(!rejected&&body.content.includes('A limited reply body')){
+      assert(body.content.includes('<at id='));
+      rejected=true;
+      throw new FeishuRateLimitError('rate limited');
+    }
+    return send(target,body,uuid);
+  };
+  await f.bridge.tick();
+  assert(rejected);
+  assert(!findSent(f.feishu,'A limited reply body'));
+  t.mock.timers.tick(Date.parse('2026-12-10T00:01Z')-Date.now());
+  await f.restart();
+  await f.bridge.tick();
+  assert(!findSent(f.feishu,'A limited reply body')!.message.content.includes('<at id='));
 });

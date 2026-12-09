@@ -1,9 +1,11 @@
 import { readFileSync, statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
+import { DEFAULT_NOTIFICATION_TIMEZONE, validateNotificationTimezone } from './notifications.js';
 
 export interface Config {
   t3: { origin: string; tokenFile: string; expectedVersion: string };
   feishu: { appId: string; secretFile: string; ownerId: string; pairingTokenFile?: string; allowedUsers: string[]; domain: 'feishu' | 'lark'; allowedBots?: {openId:string;chatId:string;expiresAt:string}[] };
+  notifications?: { timezone:string };
   stateDirectory: string;
   discovery: { enabled: boolean; projectIds: string[]; roots: string[]; providers: string[] };
   defaults: { projectId?: string; provider: string };
@@ -39,6 +41,9 @@ export function loadConfig(filename: string): Config {
   const raw = object(JSON.parse(readFileSync(filename, 'utf8')));
   const t3 = object(raw.t3), feishu = object(raw.feishu);
   const discovery = object(raw.discovery ?? {}), defaults = object(raw.defaults ?? {});
+  const notifications=object(raw.notifications??{});
+  const timezone=string(notifications.timezone??DEFAULT_NOTIFICATION_TIMEZONE,'notifications.timezone');
+  validateNotificationTimezone(timezone);
   const origin = new URL(string(t3.origin, 't3.origin'));
   if (origin.username || origin.password || origin.search || origin.hash || origin.pathname !== '/') throw new Error('T3 origin must contain no credentials, path or query');
   if (origin.protocol !== 'https:' && !(origin.protocol === 'http:' && ['127.0.0.1', '[::1]', 'localhost'].includes(origin.hostname))) throw new Error('Use HTTPS or loopback for T3');
@@ -58,6 +63,7 @@ export function loadConfig(filename: string): Config {
     t3: { origin: origin.origin, tokenFile: path(t3.tokenFile, 't3.tokenFile'), expectedVersion: String(t3.expectedVersion ?? '0.1.15') },
     feishu: { appId: string(feishu.appId, 'feishu.appId'), secretFile: path(feishu.secretFile, 'feishu.secretFile'), ownerId,
       pairingTokenFile, allowedUsers: [...new Set([ownerId, ...strings(feishu.allowedUsers)].filter(Boolean))], domain: feishu.domain === 'lark' ? 'lark' : 'feishu',allowedBots },
+    notifications:{timezone},
     stateDirectory: path(raw.stateDirectory, 'stateDirectory'),
     discovery: { enabled: discovery.enabled !== false, projectIds: strings(discovery.projectIds), roots: strings(discovery.roots).map(p => path(p, 'discovery.roots')), providers: strings(discovery.providers) },
     defaults: { projectId: typeof defaults.projectId === 'string' ? defaults.projectId : undefined, provider: String(defaults.provider ?? 'antigravity') },

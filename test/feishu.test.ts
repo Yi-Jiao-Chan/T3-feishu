@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import type { Client, WSClient } from '@larksuiteoapi/node-sdk';
 import { decodeCardClick, decodeMessage, FeishuGateway } from '../src/feishu.js';
-import { CotRejectedError, UncertainWriteError, type CotEvent } from '../src/types.js';
+import { CotRejectedError, FeishuRateLimitError, UncertainWriteError, type CotEvent } from '../src/types.js';
 
 const appId = 'cli_test';
 const botId = 'ou_bot';
@@ -549,4 +549,17 @@ test('requires the actual owner, one human, and membership of this bot', async (
   assert.equal(await verify(group, { ...members, items: [...members.items, { member_id: 'ou_other' }] }), false);
   assert.equal(await verify(group, { ...members, has_more: true }), false);
   assert.equal(await verify(group, { ...members, trigger_security_conf_limit: true }), false);
+});
+
+test('distinguishes a definite message rate limit from an in-flight duplicate',async()=>{
+  const inputs=[
+    {code:230020,retry:true},{code:99991400,retry:true},{code:230049,retry:false},
+  ];
+  for(const {code,retry} of inputs){
+    const gateway=new FeishuGateway(config,{api:{request:async()=>({code})}});
+    const body={type:'interactive' as const,content:'{}'};
+    await assert.rejects(gateway.send({chatId:'oc_group'},body,'same_uuid'),
+      (error:unknown)=>(error instanceof FeishuRateLimitError)===retry);
+    await assert.rejects(gateway.update('om_reply',body),(error:unknown)=>(error instanceof FeishuRateLimitError)===retry);
+  }
 });

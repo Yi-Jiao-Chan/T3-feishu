@@ -4,7 +4,7 @@ import * as lark from '@larksuiteoapi/node-sdk';
 import { enableCardFrames, type Diagnostic } from './feishu-ws.js';
 import { feishuSendBody, normalizeCardContent } from './cards.js';
 import {
-  CotRejectedError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
+  CotRejectedError, FeishuRateLimitError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
   type Incoming, type Json, type PlatformMessage,
   type Resource, type Target, UncertainWriteError,
 } from './types.js';
@@ -443,7 +443,7 @@ export class FeishuGateway implements FeishuPort {
     // Also normalize frozen attempts persisted by older bridge versions, keeping
     // their original UUID so recovery cannot create a duplicate message.
     const data = feishuSendBody(target,message,uuid);
-    const result = await this.json(operation, target.rootId ? {
+    const result = await this.messageWrite(operation, target.rootId ? {
       method: 'POST', url: `${IM}/messages/${pathSegment(target.rootId)}/reply`,
       data,
     } : {
@@ -455,7 +455,7 @@ export class FeishuGateway implements FeishuPort {
 
   async update(messageId: string, message: PlatformMessage): Promise<void> {
     if (message.type !== 'interactive') throw new Error('Feishu card update requires an interactive message');
-    await this.json('update card', {
+    await this.messageWrite('update card', {
       method: 'PATCH', url: `${IM}/messages/${pathSegment(messageId)}`, data: { content: normalizeCardContent(message.content) },
     });
   }
@@ -677,6 +677,19 @@ export class FeishuGateway implements FeishuPort {
     if (result && code === 0) return result;
     if (code === undefined && request.method !== 'GET') throw new UncertainWriteError(`Feishu ${operation}`);
     throw new FeishuApiError(operation, undefined, code);
+  }
+
+  private async messageWrite(operation:string,request:ApiRequest):Promise<Json>{
+    try{
+      return await this.json(operation,request);
+    }catch(error){
+      if(error instanceof FeishuApiError&&(error.status===429||
+          (error.status===undefined||error.status<500&&error.status!==408)&&
+          (error.code===99991400||error.code===230020))){
+        throw new FeishuRateLimitError(`Feishu ${operation} was rate limited`);
+      }
+      throw error;
+    }
   }
 
   private async cotJson(operation: string, request: ApiRequest): Promise<Json> {

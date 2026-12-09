@@ -12,6 +12,7 @@
     "allowedUsers": [],
     "domain": "feishu"
   },
+  "notifications": { "timezone": "Asia/Shanghai" },
   "stateDirectory": "/absolute/path/to/t3-feishu/state",
   "discovery": {
     "enabled": true,
