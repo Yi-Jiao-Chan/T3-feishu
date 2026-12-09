@@ -1,0 +1,59 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { replyPlacements } from '../src/reply-timeline.js';
+import type { ChatMessage, Json } from '../src/types.js';
+
+function feed(){
+  const items:Json[]=[], messages=new Map<string,ChatMessage>();
+  const add=(id:string,role:ChatMessage['role'],text:string,fields:Json={})=>{
+    messages.set(id,{id,role,text,createdAt:'2026-12-09T06:20:00Z',runId:'run',complete:true,attachments:[]});
+    items.push({runId:'run',type:role==='assistant'?'assistant_message':'user_message',messageId:id,...fields});
+  };
+  const work=(type='command_execution',fields:Json={})=>items.push({type,runId:'run',...fields});
+  const place=(status:string)=>Object.fromEntries(replyPlacements(items,messages,[{id:'run',status}]));
+  return {add,work,place};
+}
+
+test('keeps explicit answers and steering order while folding interim narration',()=>{
+  const f=feed();
+  f.add('status-1','assistant','Checking current status');
+  f.work();
+  f.add('answer-1','assistant','The deployment started.',{phase:'final_answer'});
+  f.add('steer-1','user','Change the input',{inputIntent:'steer'});
+  f.add('status-2','assistant','Checking the new input');
+  f.work();
+  f.add('answer-2','assistant','The image is ready.',{phase:'final_answer'});
+  f.add('steer-2','user','Run each test',{inputIntent:'promoted_queued_to_steer'});
+  f.add('status-3','assistant','More status');
+  f.work();
+  f.add('answer-3','assistant','The final report');
+  assert.deepEqual(f.place('running'),{
+    'status-1':'progress','answer-1':'answer','status-2':'progress','answer-2':'answer',
+    'status-3':'progress','answer-3':'pending',
+  });
+  assert.equal(f.place('completed')['answer-3'],'answer');
+});
+
+test('preserves async messages and the substantive reply before an interactive pause or thin sign-off',()=>{
+  const f=feed();
+  f.add('approach','assistant','The work is ready for your review.');
+  f.work('user_input_request',{questionAnswer:{selections:['Alpha']}});
+  f.add('async','assistant','A background result',{delivery:'async',phase:'commentary'});
+  f.add('report','assistant',('Here are the confirmed details. ').repeat(9));
+  f.work('dynamic_tool',{toolName:'t3_background_wait'});
+  f.add('signoff','assistant','Done.');
+  assert.deepEqual(f.place('completed'),{
+    approach:'answer',async:'answer',report:'answer',signoff:'answer',
+  });
+});
+
+test('waits for evidence before promoting an unclassified provider message',()=>{
+  const f=feed();
+  f.add('unclassified','assistant','I will check the details.');
+  assert.deepEqual(f.place('running'),{unclassified:'pending'});
+  f.work();
+  f.add('steer','user','Go on',{inputIntent:'steer'});
+  assert.deepEqual(f.place('running'),{unclassified:'progress'});
+  f.add('final','assistant','Here is the result.');
+  assert.deepEqual(f.place('completed'),{unclassified:'progress',final:'answer'});
+});

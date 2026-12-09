@@ -101,12 +101,16 @@ test('rollover keeps all events across distinct messages even when Feishu silent
   const {key}=f.delivery.stage(f.doc,f.target)!;
   f.store.stage('final',f.target,{type:'text',content:'final'},key);
   assert.equal(f.store.deliveries().length,0);
-  for(let pass=0;pass<24 && !f.store.deliveries().length;pass++){
-    await f.delivery.flush();
-    // Exhausted flush budgets are safe checkpoints for real process restarts.
-    if(!f.store.deliveries().length)f.reopen();
-  }
+  const state=()=>f.store.db.prepare('SELECT state FROM cot_streams WHERE key=?').get(key)?.state;
+  await f.delivery.flush();
   assert.equal(f.store.deliveries()[0]?.key,'final');
+  assert.notEqual(state(),'closed');
+  for(let pass=0;pass<24&&state()!=='closed';pass++){
+    // Exhausted flush budgets are safe checkpoints for real process restarts.
+    f.reopen();
+    await f.delivery.flush();
+  }
+  assert.equal(state(),'closed');
   assert(f.messages.size>=2);
   const delivered=[...f.messages.values()].flatMap(message=>{
     assert(message.complete);

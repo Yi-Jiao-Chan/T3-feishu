@@ -1,0 +1,106 @@
+import type { ChatMessage, Json } from './types.js';
+
+type Placement = NonNullable<ChatMessage['replyPlacement']>;
+type Entry = {
+  kind:'answer'; id:string; text:string; phase:unknown; async:boolean;
+} | { kind:'steer'|'reasoning'|'pause'|'answered'|'work'; tool?:string };
+
+const settledStatuses=new Set(['completed','failed','interrupted','cancelled']);
+const pauses=new Set(['user_input_request','approval_request','secret_request','link_request','feedback_request','handoff_request']);
+const interimNarration=/^(?:now )?(?:let me (?:check|inspect|run|look|work|search)|i(?:['’]ll| will| am|['’]m) (?:now |still |going to )?(?:check|read|look|inspect|run|search|edit|update|fix|test|verify|start|write|build|wait|continue|watch|review|try))/i;
+const richText=/(?:^#{1,6}\s+\S|^```|^\|.+\|\s*$)/m;
+const listLine=/^\s*(?:[-*+]|\d+\.)\s+\S/gm;
+const housekeeping=/(?:^|[._:/-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize)$/i;
+
+function asEntry(item:Json,messages:ReadonlyMap<string,ChatMessage>):Entry|undefined {
+  const message=typeof item.messageId==='string'?messages.get(item.messageId):undefined;
+  if(item.type==='assistant_message'){
+    if(message?.role!=='assistant')return;
+    return {kind:'answer',id:message.id,text:message.text.trim(),phase:item.phase,async:item.delivery==='async'};
+  }
+  if(item.type==='user_message'){
+    if(message?.role==='user'&&(item.inputIntent==='steer'||item.inputIntent==='promoted_queued_to_steer'))return {kind:'steer'};
+    return;
+  }
+  if(item.type==='reasoning')return {kind:'reasoning'};
+  if(item.type==='user_input_request'&&item.questionAnswer)return {kind:'answered'};
+  if(pauses.has(String(item.type)))return {kind:'pause'};
+  return {kind:'work',tool:item.type==='dynamic_tool'&&typeof item.toolName==='string'?item.toolName:undefined};
+}
+
+function shortNarration(text:string):boolean{
+  return text.length<320&&!text.includes('\n\n')&&!richText.test(text)&&!text.match(listLine)&&interimNarration.test(text);
+}
+
+function priorAnswer(entries:Entry[],index:number,skip:(entry:Entry)=>boolean){
+  for(let i=index-1;i>=0;i--){
+    const entry=entries[i]!;
+    if(entry.kind==='reasoning'||skip(entry))continue;
+    return entry.kind==='answer'?entry:undefined;
+  }
+}
+
+// Preserve public answers at steering boundaries, direct answers before a
+// question, and substantive replies followed only by a short sign-off. The
+// remaining narration belongs in the run's expandable progress.
+export function replyPlacements(
+  orderedItems:Iterable<Json>,messages:ReadonlyMap<string,ChatMessage>,runs:Json[],
+):Map<string,Placement>{
+  const settled=new Set(runs.filter(run=>settledStatuses.has(String(run.status))).map(run=>String(run.id)));
+  const active=new Set(runs.filter(run=>!settled.has(String(run.id))).map(run=>String(run.id)));
+  const groups=new Map<string,Entry[]>();
+  for(const item of orderedItems){
+    if(typeof item.runId!=='string'||!item.runId)continue;
+    const entry=asEntry(item,messages);
+    if(!entry)continue;
+    const prior=groups.get(item.runId);
+    if(prior)prior.push(entry);
+    else groups.set(item.runId,[entry]);
+  }
+
+  const result=new Map<string,Placement>();
+  for(const [runId,entries] of groups){
+    const visible=new Set<string>();
+    const last=entries.findLastIndex(entry=>entry.kind==='answer'&&!entry.async&&entry.phase!=='commentary');
+    const lastSteer=entries.findLastIndex(entry=>entry.kind==='steer');
+    for(const [index,entry] of entries.entries()){
+      if(entry.kind!=='steer'&&entry.kind!=='answered')continue;
+      let crossedPause=false;
+      const candidate=priorAnswer(entries,index,skipped=>{
+        if(skipped.kind==='answer')return skipped.async;
+        const interactive=skipped.kind==='pause'||skipped.kind==='answered'||
+          (skipped.kind==='work'&&/(?:^|[._:/-])(?:askuserquestion|ask_question|request_secret)$/i.test(skipped.tool??''));
+        crossedPause||=interactive;
+        return interactive;
+      });
+      if(candidate&&candidate.phase!=='commentary'&&
+          (entry.kind==='answered'||crossedPause||candidate.text.length>=120&&!shortNarration(candidate.text))){
+        visible.add(candidate.id);
+      }
+    }
+    const terminal=entries[last];
+    if(settled.has(runId)&&terminal?.kind==='answer'){
+      visible.add(terminal.id);
+      if(terminal.text.length<=260&&!richText.test(terminal.text)&&(terminal.text.match(listLine)?.length??0)<2){
+        let toolCount=0;
+        const prior=priorAnswer(entries,last,entry=>entry.kind==='answer'?entry.async||entry.text.length<180:
+          entry.kind==='work'&&housekeeping.test(entry.tool??'')&&++toolCount<=4);
+        if(prior&&prior.phase===undefined&&prior.text.length>=terminal.text.length*1.5&&!shortNarration(prior.text)){
+          visible.add(prior.id);
+        }
+      }
+    }
+
+    for(const [index,entry] of entries.entries()){
+      if(entry.kind!=='answer')continue;
+      if(entry.async||entry.phase==='final_answer'||visible.has(entry.id)){
+        result.set(entry.id,'answer');
+      }else if(entry.phase==='commentary'||settled.has(runId)||index<last||index<lastSteer){
+        result.set(entry.id,'progress');
+      }else if(active.has(runId)){
+        result.set(entry.id,'pending');
+      }
+    }
+  }
+  return result;
+}

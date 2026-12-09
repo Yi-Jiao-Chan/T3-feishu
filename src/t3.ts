@@ -1,3 +1,4 @@
+import { replyPlacements } from './reply-timeline.js';
 import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
 import { publicToolText, toolPreview } from './tool-preview.js';
@@ -169,8 +170,7 @@ function localTurnItems(items: Json[], threadId: string): Json[] {
 
 function isCotItem(item: Json): boolean {
   return item.type === 'reasoning' || toolLabels.has(string(item.type)) ||
-    item.type === 'proposed_plan' || item.type === 'todo_list' ||
-    (item.type === 'assistant_message' && item.phase === 'commentary' && item.delivery !== 'async');
+    item.type === 'proposed_plan' || item.type === 'todo_list';
 }
 
 function isPromotedSteer(item: Json): boolean {
@@ -624,7 +624,7 @@ export class T3Client implements T3Port {
       }
       for (const item of localTurnItems(rows(page.items), threadId)) {
         const id = string(item.id);
-        if (id && (isCotItem(item) || isPromotedSteer(item))) items.set(id, item);
+        if (id) items.set(id,item);
       }
       cursor = page.hasMoreHistory === true ? optional(page.nextCursor) : undefined;
       if (page.hasMoreHistory === true && !cursor) throw new T3Error('history', 'missing next history cursor');
@@ -745,10 +745,15 @@ export class T3Client implements T3Port {
       const userMessageId=optional(item.messageId), runId=optional(item.runId);
       return userMessageId&&runId?[{userMessageId,runId,status:string(item.status)}]:[];
     });
+    const orderedItems=[...projectedItems.values()].sort((a,b)=>number(a.ordinal)-number(b.ordinal));
+    const placements=replyPlacements(orderedItems,messages,projectedRuns);
+    for(const [id,placement] of placements)messages.get(id)!.replyPlacement=placement;
     const reasoning: Reasoning[] = [];
     const itemsByRun = new Map<string, CotItem[]>();
     const credentials = [this.#token()];
-    for (const projected of [...projectedItems.values()].filter(isCotItem).sort((a,b) => number(a.ordinal) - number(b.ordinal))) {
+    for (const projected of orderedItems) {
+      if(!isCotItem(projected)&&!(projected.type==='assistant_message'&&
+          placements.get(string(projected.messageId))==='progress'))continue;
       const runId = optional(projected.runId);
       const label = toolLabels.get(string(projected.type));
       if (projected.type !== 'reasoning' && (!runId || !runProviders.has(runId))) continue;

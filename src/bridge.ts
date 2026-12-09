@@ -52,7 +52,7 @@ function steeredReplies(
   // Only its latest visible reply after the steering input gets the mention.
   for(const message of snapshot.messages){
     const entry=message.runId?replies.get(message.runId):undefined;
-    if(!entry||message.role!=='assistant'||!message.complete||message.createdAt<cutoff||
+    if(!entry||message.role!=='assistant'||!message.complete||message.replyPlacement==='pending'||message.replyPlacement==='progress'||message.createdAt<cutoff||
         message.createdAt<entry.input.createdAt||commentary.has(message.id))continue;
     if(!entry.reply||message.createdAt>=entry.reply.createdAt)entry.reply=message;
   }
@@ -477,12 +477,13 @@ export class Bridge {
       if(!commentary.has(message.id)){
         const key=`message:${binding.thread_id}:${message.id}`;
         const input=message.role==='user';
+        const old=existingMirror.get(`${key}:0`)?.created_at;
+        if(message.replyPlacement==='pending'&&!old)continue;
         const run=message.runId?replyRuns.get(message.runId):undefined;
         const footer=input?{source:message.sideChatHandoff?'侧聊回传 · T3':'用户消息 · T3',mention:undefined}:this.replyFooter(binding,message,run,managedGroup,run&&steered.get(run.id));
         if(footer.mention)footer.mention=this.pendingReplyMention(`${key}:0`,footer.mention,run?.completedAt);
         const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
         const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
-        const old=existingMirror.get(`${key}:0`)?.created_at;
         if(typeof old==='string'&&old<bodyLayoutSince){
           // Existing outbox indices keep their original 6,000-character boundaries.
           const parts=splitText(message.text);

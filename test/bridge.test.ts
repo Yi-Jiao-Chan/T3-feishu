@@ -1242,3 +1242,41 @@ test('waits briefly for a pending CoT input without blocking the final reply ind
   assert.equal(cotCreates,1);
   assert(findSent(f.feishu,'A result after the anchor timeout'));
 });
+
+test('publishes visible replies between T3 steering messages while CoT is still running',async t=>{
+  const f=fixture(t),snap=f.t3.active.get('main')!;
+  const runId='steering-timeline';
+  const doc={threadId:'main',runId,userMessageId:'timeline-input',createdAt:new Date().toISOString(),
+    status:'inProgress' as 'inProgress'|'completed',items:[
+      {id:'progress-timeline',kind:'reasoning' as const,messageId:'interim-timeline',text:'Work details',
+        complete:true,timestamp:Date.now()},
+    ]};
+  snap.cotRuns=[doc];
+  snap.messages.push(
+    message('timeline-input','user','Start timeline',{runId}),
+    message('interim-timeline','assistant','Folded progress only',{runId,replyPlacement:'progress'}),
+    message('timeline-first','assistant','Visible first reply',{runId,replyPlacement:'answer'}),
+  );
+  await f.bridge.tick();
+  assert.equal(f.store.db.prepare('SELECT state FROM cot_streams').get()?.state,'active');
+  assert(findSent(f.feishu,'Visible first reply'));
+  assert(!findSent(f.feishu,'Folded progress only'));
+  snap.messages.push(message('timeline-steer','user','Later steering input',{runId}));
+  await f.bridge.tick();
+  snap.messages.push(
+    message('timeline-pending','assistant','A reply awaiting classification',{runId,replyPlacement:'pending'}),
+    message('timeline-second','assistant','Visible second reply',{runId,replyPlacement:'answer'}),
+  );
+  await f.bridge.tick();
+  assert.equal(f.store.db.prepare('SELECT state FROM cot_streams').get()?.state,'active');
+  assert(findSent(f.feishu,'Visible second reply'));
+  assert(!findSent(f.feishu,'A reply awaiting classification'));
+  const order=[...f.feishu.sent.values()].map(x=>{
+    const body=x.message.content;
+    return ['Start timeline','Visible first reply','Later steering input','Visible second reply'].find(label=>body.includes(label));
+  });
+  assert.deepEqual(order,['Start timeline','Visible first reply','Later steering input','Visible second reply']);
+  doc.status='completed';
+  await f.bridge.tick();
+  assert.equal(f.feishu.sent.size,4);
+});
