@@ -65,6 +65,7 @@ export function replyPlacements(
   const result=new Map<string,Placement>();
   for(const [runId,entries] of groups){
     const visible=new Set<string>();
+    const boundaryAnswers=new Set<string>();
     const last=entries.findLastIndex(entry=>entry.kind==='answer'&&!entry.async&&entry.phase!=='commentary');
     const lastSteer=entries.findLastIndex(entry=>entry.kind==='steer');
     const lastWork=entries.findLastIndex(entry=>entry.kind==='work'&&entry.continuesWork);
@@ -81,7 +82,7 @@ export function replyPlacements(
       if(candidate&&candidate.phase!=='commentary'&&
           (entry.kind==='answered'||crossedPause||candidate.phase==='final_answer'||
             candidate.text.length>=120&&!shortNarration(candidate.text))){
-        visible.add(candidate.id);
+        boundaryAnswers.add(candidate.id);
       }
     }
     const terminal=entries[last];
@@ -102,6 +103,8 @@ export function replyPlacements(
       if(entry.kind!=='answer')continue;
       if(entry.async||entry.phase==='final_answer'&&!entry.provisionalFinal||visible.has(entry.id)){
         result.set(entry.id,'answer');
+      }else if(boundaryAnswers.has(entry.id)){
+        result.set(entry.id,'boundary-answer');
       }else if(entry.phase==='commentary'||settled.has(runId)||index<last||index<lastSteer||
         entry.provisionalFinal&&index<lastWork){
         result.set(entry.id,'progress');

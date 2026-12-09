@@ -59,7 +59,7 @@ export interface ChatMessage {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
   runId?: string; complete: boolean; attachments: Attachment[];
   sideChatHandoff?:true;
-  replyPlacement?:'answer'|'progress'|'pending';
+  replyPlacement?:'answer'|'boundary-answer'|'progress'|'pending';
   providerLabel?: string;
   model?: string;
   effort?: string;

@@ -1488,11 +1488,20 @@ test('publishes visible replies between T3 steering messages while CoT is still 
   assert.equal(f.store.db.prepare('SELECT state FROM cot_streams').get()?.state,'active');
   assert(findSent(f.feishu,'Visible first reply'));
   assert(!findSent(f.feishu,'Folded progress only'));
+  assert(f.feishu.cotEvents.some(event=>event.content.includes('Work details')));
+
+  // Steering makes T3 reinterpret the already folded message as a possible
+  // answer. The bridge must keep it in CoT across a restart and another steer.
+  snap.messages.find(value=>value.id==='interim-timeline')!.replyPlacement='boundary-answer';
+  doc.items=[];
+  await f.restart();
   snap.messages.push(message('timeline-steer','user','Later steering input',{runId}));
   await f.bridge.tick();
+  await f.bridge.tick();
+  assert(!findSent(f.feishu,'Folded progress only'));
   snap.messages.push(
     message('timeline-pending','assistant','A reply awaiting classification',{runId,replyPlacement:'pending'}),
-    message('timeline-second','assistant','Visible second reply',{runId,replyPlacement:'answer'}),
+    message('timeline-second','assistant','Visible second reply',{runId,replyPlacement:'boundary-answer'}),
   );
   await f.bridge.tick();
   assert.equal(f.store.db.prepare('SELECT state FROM cot_streams').get()?.state,'active');

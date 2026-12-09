@@ -43,7 +43,7 @@ test('preserves async messages and the substantive reply before an interactive p
   f.work('dynamic_tool',{toolName:'t3_background_wait'});
   f.add('signoff','assistant','Done.');
   assert.deepEqual(f.place('completed'),{
-    approach:'answer',async:'answer',report:'answer',signoff:'answer',
+    approach:'boundary-answer',async:'answer',report:'answer',signoff:'answer',
   });
 });
 
@@ -75,9 +75,9 @@ test('treats Agy final tags during continuing work as progress and preserves tru
   f.work('file_search');
   f.add('final','assistant','Here is the final report.',final);
   assert.deepEqual(f.place('running',true),{
-    setup:'progress','before-steer':'answer','background-notice':'answer',final:'pending',
+    setup:'progress','before-steer':'boundary-answer','background-notice':'answer',final:'pending',
   });
   assert.deepEqual(f.place('completed',true),{
-    setup:'progress','before-steer':'answer','background-notice':'answer',final:'answer',
+    setup:'progress','before-steer':'boundary-answer','background-notice':'answer',final:'answer',
   });
 });

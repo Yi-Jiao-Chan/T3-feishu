@@ -542,9 +542,9 @@ export class Bridge {
       if(message.role!=='assistant'||message.createdAt<binding.cutoff)continue;
       if(message.replyPlacement==='progress'){
         commentary.add(message.id);
-      }else if(!message.replyPlacement&&message.runId&&!commentary.has(message.id)){
-        // History may still project the message after its run drops out of the
-        // live snapshot. Preserve the original CoT ownership across polls.
+      }else if(message.replyPlacement!=='answer'&&message.runId&&!commentary.has(message.id)){
+        // A steering boundary can infer an answer from prior progress. Keep
+        // the recorded CoT placement unless T3 confirms an actual answer.
         let ids=pastProgress.get(message.runId);
         if(!ids){
           ids=this.cot.progressMessageIds(binding.thread_id,message.runId);
