@@ -454,7 +454,7 @@ test('requeue after an unread steer updates the original card across run IDs and
 test('explicit commentary streams in CoT once while final answers remain chat messages', async t => {
   const f = fixture(t), snapshot = f.t3.active.get('main')!;
   const startedAt = new Date().toISOString();
-  const update = message('update','assistant','Checking the files',{runId:'run'});
+  const update = message('update','assistant','Checking the files',{runId:'run',replyPlacement:'progress'});
   const attachment: Attachment = {id:'report',name:'report.txt',mimeType:'text/plain',sizeBytes:1,reference:{}};
   update.attachments.push(attachment);
   snapshot.messages.push(update);
@@ -470,6 +470,7 @@ test('explicit commentary streams in CoT once while final answers remain chat me
   snapshot.cotRuns[0]!.status='completed';
   snapshot.cotRuns[0]!.items=[];
   update.text='Finished checking';
+  update.replyPlacement='answer';
   await f.bridge.tick();
   assert([...f.feishu.sent.values()].some(sent=>sent.message.content.includes(update.text)));
   assert(!f.feishu.cotEvents.some(event=>event.content.includes(update.text)));
@@ -833,6 +834,30 @@ test('does not replay paginated thinking when completed runs leave the T3 snapsh
   assert.deepEqual(f.store.db.prepare("SELECT key FROM outbox WHERE key LIKE 'reasoning:%'").all().map(row=>row.key),
     ['reasoning:main:current-work:0']);
   assert(findSent(f.feishu,'Current standalone fallback'));
+});
+
+test('keeps standalone cards suppressed when known CoT progress is paged out or loses its placement',async t=>{
+  const f=fixture(t),s=f.t3.active.get('main')!,now=new Date().toISOString();
+  const runId='old-progress-run';
+  const first=message('first-progress','assistant','Started the tool batch',{runId,replyPlacement:'progress'});
+  const second=message('second-progress','assistant','Waiting for the tool batch',{runId,replyPlacement:'progress'});
+  s.messages=[first,second];
+  s.cotRuns=[{threadId:'main',runId,createdAt:now,status:'completed',items:[first,second].map(m=>({
+    id:`item-${m.id}`,kind:'reasoning',messageId:m.id,text:m.text,complete:true,timestamp:Date.parse(now),
+  }))}];
+  await f.bridge.tick();
+  assert.equal(f.store.db.prepare("SELECT state FROM cot_streams").get()?.state,'closed');
+  assert(f.feishu.cotEvents.some(event=>event.content.includes(second.text)));
+  s.cotRuns=[];
+  delete second.replyPlacement;
+  await f.restart();
+  await f.bridge.tick();
+  assert.equal(f.feishu.sent.size,0);
+
+  second.replyPlacement='answer';
+  await f.bridge.tick();
+  assert.equal(f.feishu.sent.size,1);
+  assert(findSent(f.feishu,second.text));
 });
 
 test('reconciles a committed T3 message after ACK loss and a SQLite reopen', async t => {

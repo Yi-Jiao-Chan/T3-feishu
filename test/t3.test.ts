@@ -395,6 +395,7 @@ test('compacts completed English Agy reasoning while preserving public progress 
     ],
     messages:[
       {...base,id:'visible',role:'assistant',text:long,createdAt:time},
+      {...base,id:'mid-run-update',role:'assistant',text:'All submissions started. Waiting for the results.',createdAt:time},
       {...base,id:'final-reply',role:'assistant',text:long,createdAt:time},
     ],
     turnItems:[
@@ -405,6 +406,7 @@ test('compacts completed English Agy reasoning while preserving public progress 
       thought('snippet',`${long}\n\n${snippet}\n\n验证失败。`),
       thought('other-harness',long,{runId:'claude-run'}),
       thought('provider-attempt',long,{providerThreadId:'claude-thread'}),
+      {...base,id:'mid-run-item',type:'assistant_message',phase:'final_answer',messageId:'mid-run-update'},
       {...base,id:'output',type:'command_execution',status:'failed',input:'go test ./...',output:'FAIL TestBridgeStop',exitCode:1},
       {...base,id:'plan',type:'proposed_plan',markdown:long},
       {...base,id:'progress',type:'assistant_message',phase:'commentary',messageId:'visible',text:long},
@@ -424,7 +426,9 @@ test('compacts completed English Agy reasoning while preserving public progress 
   assert.equal(agy.get('output')?.output,'FAIL TestBridgeStop');
   assert.equal(agy.get('progress')?.text,`**执行进展**\n${long}`);
   assert.equal(agy.get('plan')?.text,`**计划**\n${long}`);
+  assert.equal(agy.get('mid-run-item')?.messageId,'mid-run-update');
   assert.equal(snapshot.messages.find(message=>message.id==='final-reply')?.text,long);
+  assert.equal(snapshot.messages.find(message=>message.id==='final-reply')?.replyPlacement,'pending');
   assert.equal(snapshot.cotRuns!.find(run=>run.runId==='claude-run')!.items[0]?.text,long);
   assert.equal(agy.get('provider-attempt')?.text,long);
 });

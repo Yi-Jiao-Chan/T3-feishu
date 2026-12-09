@@ -10,7 +10,7 @@ function feed(){
     items.push({runId:'run',type:role==='assistant'?'assistant_message':'user_message',messageId:id,...fields});
   };
   const work=(type='command_execution',fields:Json={})=>items.push({type,runId:'run',...fields});
-  const place=(status:string)=>Object.fromEntries(replyPlacements(items,messages,[{id:'run',status}]));
+  const place=(status:string,deferFinal=false)=>Object.fromEntries(replyPlacements(items,messages,[{id:'run',status}],()=>deferFinal));
   return {add,work,place};
 }
 
@@ -56,4 +56,28 @@ test('waits for evidence before promoting an unclassified provider message',()=>
   assert.deepEqual(f.place('running'),{unclassified:'progress'});
   f.add('final','assistant','Here is the result.');
   assert.deepEqual(f.place('completed'),{unclassified:'progress',final:'answer'});
+});
+
+test('treats Agy final tags during continuing work as progress and preserves true reply boundaries',()=>{
+  const f=feed();
+  const final={phase:'final_answer'};
+  f.add('setup','assistant','The app is created. I am waiting for the results.',final);
+  assert.equal(f.place('running',true).setup,'pending');
+  f.work('notification');
+  f.work('dynamic_tool',{toolName:'t3_background_wait'});
+  assert.equal(f.place('running',true).setup,'pending');
+  f.work('command_execution');
+  assert.equal(f.place('running',true).setup,'progress');
+  assert.equal(f.place('interrupted',true).setup,'progress');
+  f.add('before-steer','assistant','The tests completed.',final);
+  f.add('steer','user','Check one more thing',{inputIntent:'steer'});
+  f.add('background-notice','assistant','The watch task completed.',{...final,delivery:'async'});
+  f.work('file_search');
+  f.add('final','assistant','Here is the final report.',final);
+  assert.deepEqual(f.place('running',true),{
+    setup:'progress','before-steer':'answer','background-notice':'answer',final:'pending',
+  });
+  assert.deepEqual(f.place('completed',true),{
+    setup:'progress','before-steer':'answer','background-notice':'answer',final:'answer',
+  });
 });

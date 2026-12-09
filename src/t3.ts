@@ -802,7 +802,10 @@ export class T3Client implements T3Port {
       return userMessageId&&runId?[{userMessageId,runId,status:string(item.status)}]:[];
     });
     const orderedItems=[...projectedItems.values()].sort((a,b)=>number(a.ordinal)-number(b.ordinal));
-    const placements=replyPlacements(orderedItems,messages,projectedRuns);
+    const driverForItem=(item:Json)=>providerDrivers.get(item.providerThreadId)??providerDrivers.get(runProviderThreads.get(string(item.runId)));
+    // Agy also tags running commentary with final_answer. Use the actual
+    // turn and timeline boundaries before publishing it as a separate reply.
+    const placements=replyPlacements(orderedItems,messages,projectedRuns,item=>driverForItem(item)==='antigravity');
     for(const [id,placement] of placements)messages.get(id)!.replyPlacement=placement;
     const reasoning: Reasoning[] = [];
     const itemsByRun = new Map<string, CotItem[]>();
@@ -813,7 +816,7 @@ export class T3Client implements T3Port {
       const runId = optional(projected.runId);
       const label = toolLabels.get(string(projected.type));
       if (projected.type !== 'reasoning' && (!runId || !runProviders.has(runId))) continue;
-      const driver = providerDrivers.get(projected.providerThreadId) ?? providerDrivers.get(runProviderThreads.get(runId??''));
+      const driver = driverForItem(projected);
       const compact = projected.type === 'reasoning' && driver === 'antigravity';
       // Decide on the completed reasoning entry so the leading words of a
       // long paragraph never reach Feishu as a streaming preview.

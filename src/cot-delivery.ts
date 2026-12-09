@@ -24,6 +24,11 @@ export class CotDelivery {
     return Boolean(this.store.db.prepare('SELECT 1 FROM cot_streams WHERE key=?').get(stableId('cot',threadId,runId)));
   }
 
+  progressMessageIds(threadId: string, runId: string): Set<string> {
+    const stream=this.get(stableId('cot',threadId,runId));
+    return new Set(stream?(JSON.parse(stream.document) as CotDocument).items.flatMap(item=>item.messageId??[]):[]);
+  }
+
   stage(doc: CotDocument, target: Target): {key: string; messageIds: string[]} | undefined {
     const key=stableId('cot',doc.threadId,doc.runId),previous=this.get(key);
     if(!previous&&doc.status!=='inProgress'&&doc.createdAt<this.store.meta('nativeCotSince')!)return;

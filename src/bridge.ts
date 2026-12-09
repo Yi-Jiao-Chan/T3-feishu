@@ -537,6 +537,22 @@ export class Bridge {
         for(const item of items)if(item.messageId&&stagedIds.has(item.messageId))commentary.add(item.messageId);
       }
     }
+    const pastProgress=new Map<string,Set<string>>();
+    for(const message of snapshot.messages){
+      if(message.role!=='assistant'||message.createdAt<binding.cutoff)continue;
+      if(message.replyPlacement==='progress'){
+        commentary.add(message.id);
+      }else if(!message.replyPlacement&&message.runId&&!commentary.has(message.id)){
+        // History may still project the message after its run drops out of the
+        // live snapshot. Preserve the original CoT ownership across polls.
+        let ids=pastProgress.get(message.runId);
+        if(!ids){
+          ids=this.cot.progressMessageIds(binding.thread_id,message.runId);
+          pastProgress.set(message.runId,ids);
+        }
+        if(ids.has(message.id))commentary.add(message.id);
+      }
+    }
     const group=this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
     const managedGroup=!binding.root_id&&group?.chat_id===binding.chat_id;
     const groupName=managedGroupName(snapshot.thread);

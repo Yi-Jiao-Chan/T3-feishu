@@ -2,8 +2,8 @@ import type { ChatMessage, Json } from './types.js';
 
 type Placement = NonNullable<ChatMessage['replyPlacement']>;
 type Entry = {
-  kind:'answer'; id:string; text:string; phase:unknown; async:boolean;
-} | { kind:'steer'|'reasoning'|'pause'|'answered'|'work'; tool?:string };
+  kind:'answer'; id:string; text:string; phase:unknown; async:boolean; provisionalFinal:boolean;
+} | { kind:'steer'|'reasoning'|'pause'|'answered'|'work'; tool?:string; continuesWork?:boolean };
 
 const settledStatuses=new Set(['completed','failed','interrupted','cancelled']);
 const pauses=new Set(['user_input_request','approval_request','secret_request','link_request','feedback_request','handoff_request']);
@@ -11,12 +11,14 @@ const interimNarration=/^(?:now )?(?:let me (?:check|inspect|run|look|work|searc
 const richText=/(?:^#{1,6}\s+\S|^```|^\|.+\|\s*$)/m;
 const listLine=/^\s*(?:[-*+]|\d+\.)\s+\S/gm;
 const housekeeping=/(?:^|[._:/-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize)$/i;
+const workTypes=new Set(['command_execution','file_change','file_search','web_search','dynamic_tool']);
 
-function asEntry(item:Json,messages:ReadonlyMap<string,ChatMessage>):Entry|undefined {
+function asEntry(item:Json,messages:ReadonlyMap<string,ChatMessage>,deferFinal:(item:Json)=>boolean):Entry|undefined {
   const message=typeof item.messageId==='string'?messages.get(item.messageId):undefined;
   if(item.type==='assistant_message'){
     if(message?.role!=='assistant')return;
-    return {kind:'answer',id:message.id,text:message.text.trim(),phase:item.phase,async:item.delivery==='async'};
+    return {kind:'answer',id:message.id,text:message.text.trim(),phase:item.phase,async:item.delivery==='async',
+      provisionalFinal:item.phase==='final_answer'&&deferFinal(item)};
   }
   if(item.type==='user_message'){
     if(message?.role==='user'&&(item.inputIntent==='steer'||item.inputIntent==='promoted_queued_to_steer'))return {kind:'steer'};
@@ -25,7 +27,8 @@ function asEntry(item:Json,messages:ReadonlyMap<string,ChatMessage>):Entry|undef
   if(item.type==='reasoning')return {kind:'reasoning'};
   if(item.type==='user_input_request'&&item.questionAnswer)return {kind:'answered'};
   if(pauses.has(String(item.type)))return {kind:'pause'};
-  return {kind:'work',tool:item.type==='dynamic_tool'&&typeof item.toolName==='string'?item.toolName:undefined};
+  const tool=item.type==='dynamic_tool'&&typeof item.toolName==='string'?item.toolName:undefined;
+  return {kind:'work',tool,continuesWork:workTypes.has(String(item.type))&&!housekeeping.test(tool??'')};
 }
 
 function shortNarration(text:string):boolean{
@@ -45,13 +48,14 @@ function priorAnswer(entries:Entry[],index:number,skip:(entry:Entry)=>boolean){
 // remaining narration belongs in the run's expandable progress.
 export function replyPlacements(
   orderedItems:Iterable<Json>,messages:ReadonlyMap<string,ChatMessage>,runs:Json[],
+  deferFinal:(item:Json)=>boolean=()=>false,
 ):Map<string,Placement>{
   const settled=new Set(runs.filter(run=>settledStatuses.has(String(run.status))).map(run=>String(run.id)));
   const active=new Set(runs.filter(run=>!settled.has(String(run.id))).map(run=>String(run.id)));
   const groups=new Map<string,Entry[]>();
   for(const item of orderedItems){
     if(typeof item.runId!=='string'||!item.runId)continue;
-    const entry=asEntry(item,messages);
+    const entry=asEntry(item,messages,deferFinal);
     if(!entry)continue;
     const prior=groups.get(item.runId);
     if(prior)prior.push(entry);
@@ -63,6 +67,7 @@ export function replyPlacements(
     const visible=new Set<string>();
     const last=entries.findLastIndex(entry=>entry.kind==='answer'&&!entry.async&&entry.phase!=='commentary');
     const lastSteer=entries.findLastIndex(entry=>entry.kind==='steer');
+    const lastWork=entries.findLastIndex(entry=>entry.kind==='work'&&entry.continuesWork);
     for(const [index,entry] of entries.entries()){
       if(entry.kind!=='steer'&&entry.kind!=='answered')continue;
       let crossedPause=false;
@@ -74,12 +79,14 @@ export function replyPlacements(
         return interactive;
       });
       if(candidate&&candidate.phase!=='commentary'&&
-          (entry.kind==='answered'||crossedPause||candidate.text.length>=120&&!shortNarration(candidate.text))){
+          (entry.kind==='answered'||crossedPause||candidate.phase==='final_answer'||
+            candidate.text.length>=120&&!shortNarration(candidate.text))){
         visible.add(candidate.id);
       }
     }
     const terminal=entries[last];
-    if(settled.has(runId)&&terminal?.kind==='answer'){
+    if(settled.has(runId)&&terminal?.kind==='answer'&&
+      (!terminal.provisionalFinal||last>Math.max(lastWork,lastSteer))){
       visible.add(terminal.id);
       if(terminal.text.length<=260&&!richText.test(terminal.text)&&(terminal.text.match(listLine)?.length??0)<2){
         let toolCount=0;
@@ -93,9 +100,10 @@ export function replyPlacements(
 
     for(const [index,entry] of entries.entries()){
       if(entry.kind!=='answer')continue;
-      if(entry.async||entry.phase==='final_answer'||visible.has(entry.id)){
+      if(entry.async||entry.phase==='final_answer'&&!entry.provisionalFinal||visible.has(entry.id)){
         result.set(entry.id,'answer');
-      }else if(entry.phase==='commentary'||settled.has(runId)||index<last||index<lastSteer){
+      }else if(entry.phase==='commentary'||settled.has(runId)||index<last||index<lastSteer||
+        entry.provisionalFinal&&index<lastWork){
         result.set(entry.id,'progress');
       }else if(active.has(runId)){
         result.set(entry.id,'pending');
