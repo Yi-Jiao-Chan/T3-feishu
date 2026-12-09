@@ -51,6 +51,9 @@ export class Store {
       // Catch side chats opened just before an upgrade without replaying old conversations.
       this.setMeta('desktopSideTopicsSince', new Date(Date.now()-15*60000).toISOString());
     }
+    if (!this.meta('directReactionsSince')) {
+      this.setMeta('directReactionsSince', new Date(Date.now()-15*60000).toISOString());
+    }
   }
   close(): void { this.db.close(); }
   meta(key: string): string | undefined { return (this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as {value: string} | undefined)?.value; }

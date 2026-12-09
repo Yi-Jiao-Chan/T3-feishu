@@ -28,12 +28,14 @@ export class QueueFeedback {
 
   constructor(private store: Store, private feishu: FeishuPort, private log: (event: string, detail: Record<string,unknown>) => void) {}
 
-  origin(binding: Binding, messageId: string): Incoming | undefined {
-    const row = this.store.db.prepare(`SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id
+  origin(binding: Binding, messageId: string): (Incoming & {receivedAt: string}) | undefined {
+    const row = this.store.db.prepare(`SELECT i.payload,i.created_at FROM origins o JOIN inbox i ON o.inbox_id=i.id
       WHERE o.message_id=? AND i.thread_id=? AND i.state='done'`).get(messageId,binding.thread_id);
     if(!row)return;
     const incoming = JSON.parse(String(row.payload)) as Incoming;
-    if (incoming.chatId === binding.chat_id && incoming.senderType !== 'bot' && /^om_[\w-]+$/.test(incoming.id)) return incoming;
+    if (incoming.chatId === binding.chat_id && incoming.senderType !== 'bot' && /^om_[\w-]+$/.test(incoming.id)) {
+      return {...incoming,receivedAt:String(row.created_at)};
+    }
   }
 
   private receiptKey(threadId: string, messageId: string): string {
@@ -74,6 +76,7 @@ export class QueueFeedback {
 
   sync(binding: Binding, snapshot: ThreadSnapshot): void {
     const messages=new Map(snapshot.messages.map(message=>[message.id,message]));
+    const directSince=this.store.meta('directReactionsSince')!;
     const current=new Map<string,QueueRun>();
     const priority=(run:QueueRun)=>{
       if(run.status==='cancelled'||run.status==='rolled_back')return 0;
@@ -88,13 +91,14 @@ export class QueueFeedback {
     for(const userMessageId of new Set([...current.keys(),...steers.keys()])){
       const run=current.get(userMessageId);
       const steer=(!run||run.status==='cancelled')?steers.get(userMessageId):undefined;
-      const receipt=run?this.cardReceipt(binding.thread_id,run):this.savedReceipt(binding.thread_id,userMessageId);
-      if(!receipt)continue;
-      const key=receipt.key;
-      if(run?.status!=='queued'&&!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key))continue;
       const origin=this.origin(binding,userMessageId);
       if(!origin)continue;
-      const target={chatId:binding.chat_id,rootId:binding.root_id||origin.rootId};
+      const reactionKey=`queueReaction:${origin.id}`, priorReaction=this.reaction(reactionKey);
+      const receipt=run?this.cardReceipt(binding.thread_id,run):this.savedReceipt(binding.thread_id,userMessageId);
+      const queueCard=receipt&&(run?.status==='queued'||this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(receipt.key));
+      // T3 can start or finish a turn before a poll ever sees it queued.
+      // Still acknowledge the original message, without creating a queue card.
+      if(!queueCard&&!priorReaction&&origin.receivedAt<directSince)continue;
       const message=messages.get(userMessageId);
       let title:string,detail:string,emoji:string;
       if(steer){
@@ -113,7 +117,7 @@ export class QueueFeedback {
       }else if(run?.status==='queued'){
         title=run.steerPending?'正在追加引导':run.held?'队列已暂停':'已排队';
         detail=run.steerPending?'消息已提交给 T3。':run.position>0?`队列第 ${run.position} 条`:'';
-        if(run.id!==receipt.firstRunId&&!run.steerPending)detail=['原消息已重新排队',detail].filter(Boolean).join(' · ');
+        if(run.id!==receipt?.firstRunId&&!run.steerPending)detail=['原消息已重新排队',detail].filter(Boolean).join(' · ');
         emoji='OneSecond';
       }else if(run?.status==='cancelled'&&message?.runId&&message.runId!==run.id){
         title='已追加引导';detail='消息已加入执行轮次';
@@ -123,13 +127,15 @@ export class QueueFeedback {
         detail='';
         emoji=this.executionReaction(snapshot,binding.thread_id,run.id);
       }else continue;
-      const buttons=run&&!steer?queueActions(snapshot,run,origin).map(({label,action})=>({
-        label,token:this.store.action(binding.thread_id,binding.chat_id,run.id,{queue:action}),
-      })):[];
-      this.store.stage(key,target,card(title,detail,buttons,undefined,{statusOnly:true}));
-      const receiptKey=this.receiptKey(binding.thread_id,userMessageId);
-      if(!this.store.meta(receiptKey))this.store.setMeta(receiptKey,JSON.stringify(receipt));
-      const reactionKey=`queueReaction:${origin.id}`, priorReaction=this.reaction(reactionKey);
+      if(queueCard&&receipt){
+        const buttons=run&&!steer?queueActions(snapshot,run,origin).map(({label,action})=>({
+          label,token:this.store.action(binding.thread_id,binding.chat_id,run.id,{queue:action}),
+        })):[];
+        const target={chatId:binding.chat_id,rootId:binding.root_id||origin.rootId};
+        this.store.stage(receipt.key,target,card(title,detail,buttons,undefined,{statusOnly:true}));
+        const receiptKey=this.receiptKey(binding.thread_id,userMessageId);
+        if(!this.store.meta(receiptKey))this.store.setMeta(receiptKey,JSON.stringify(receipt));
+      }
       if(priorReaction?.changing ? (priorReaction.retryReadAt??0)<=Date.now() : (priorReaction?.emoji??'')!==emoji){
         this.reactions.set(reactionKey,{messageId:origin.id,emoji});
       }

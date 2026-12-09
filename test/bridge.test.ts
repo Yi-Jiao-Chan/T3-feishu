@@ -544,6 +544,52 @@ test('uses the same subagent card and isolates the topic, its queue, approvals a
   assert.match(siblingRoot.message.content,/等待中/);
 });
 
+test('reacts to a directly started subagent topic input without sending a queue card',async t=>{
+  const f=fixture(t);
+  const child=thread('child-direct',{parentId:'main',subagentParentId:'main'});
+  f.t3.active.set(child.thread.id,child);
+  f.store.bind(child.thread.id,{chatId:chat,rootId:'om_child_topic'},'Child',oldTimestamp,'main');
+  const input={...incoming('om_direct_child','Any progress?'),isPrivate:false,rootId:'om_child_topic'};
+  await f.bridge.accept(input);
+  await f.bridge.tick();
+  const {messageId}=f.t3.submissions[0]!.submission;
+  const run:QueueRun={id:'direct-run',userMessageId:messageId,status:'running',position:0,held:false,steerPending:false,freshContext:false};
+  child.queueRuns=[run];
+  await f.bridge.tick();
+  assert.deepEqual(f.feishu.reactions,[{messageId:input.id,emoji:'OnIt'}]);
+
+  run.status='completed';
+  child.messages.push(message('direct-answer','assistant','It finished',{runId:run.id,replyPlacement:'answer'}));
+  await f.bridge.tick();
+  assert.deepEqual(findSent(f.feishu,'It finished')?.target,{chatId:chat,rootId:input.rootId});
+  assert.equal(f.feishu.reactions.length,1,'completion reaction waits for reply delivery');
+  await f.restart();
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.deepEqual(f.feishu.reactions,[
+    {messageId:input.id,emoji:'OnIt'},{messageId:input.id,removed:'reaction_1'},{messageId:input.id,emoji:'CheckMark'},
+  ]);
+  assert.equal(f.store.deliveredId(`queue:${child.thread.id}:${messageId}`),undefined);
+});
+
+test('only backfills recent direct reactions when T3 already completed before the first poll',async t=>{
+  const f=fixture(t),main=f.t3.active.get('main')!;
+  const inputs=[incoming('om_already_finished','Recent'),incoming('om_old_finished','Historical')];
+  for(const input of inputs)await f.bridge.accept(input);
+  await f.bridge.tick();
+  f.store.db.prepare("UPDATE inbox SET created_at=? WHERE json_extract(payload,'$.id')=?").run(oldTimestamp,inputs[1]!.id);
+  main.queueRuns=f.t3.submissions.map(({submission},index)=>{
+    const id=`fast-run-${index}`;
+    main.messages.push(message(`fast-reply-${index}`,'assistant','Fast reply',{runId:id,replyPlacement:'answer'}));
+    return {id,userMessageId:submission.messageId,status:'completed',position:0,held:false,steerPending:false,freshContext:false};
+  });
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.equal(f.feishu.reactions.at(-1)?.emoji,'CheckMark');
+  assert(f.feishu.reactions.every(reaction=>reaction.messageId===inputs[0]!.id));
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM outbox WHERE key LIKE 'queue:%'").get()?.n,0);
+});
+
 test('skips finished historical agents and never forwards an unbound subagent topic to the parent',async t=>{
   const f=fixture(t);
   const now=new Date().toISOString();
