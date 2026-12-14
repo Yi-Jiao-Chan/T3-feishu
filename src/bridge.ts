@@ -122,7 +122,6 @@ export class Bridge {
   }
   async start(): Promise<void> {
     const info=await this.t3.info();
-    if(info.version!==this.config.t3.expectedVersion) throw new Error('Unsupported T3 version; validate protocol before upgrading');
     const environment=this.store.meta('environmentId');
     if(environment && environment!==info.environmentId) throw new Error('State belongs to another T3 environment');
     this.store.setMeta('environmentId',info.environmentId);
@@ -908,7 +907,7 @@ export class Bridge {
         let cached=this.store.attachment(key);
         if(!cached){
           const bytes=await this.t3.download(binding.thread_id,attachment,this.config.maxAttachmentBytes);
-          const kind=attachment.mimeType.startsWith('image/')?'image':'file';
+          const kind=attachment.mimeType.startsWith('image/')&&bytes.byteLength<=10*1024*1024?'image':'file';
           const resourceKey=await this.feishu.upload(kind,bytes,attachment.name);
           const record={type:kind,content:JSON.stringify(kind==='image'?{image_key:resourceKey}:{file_key:resourceKey})};
           this.store.cacheAttachment(key,record);cached=JSON.stringify(record);
@@ -916,7 +915,12 @@ export class Bridge {
         this.store.stage(`attachment:${key}`,target,JSON.parse(cached));
         }catch(e){
           this.store.setMeta(`attachmentRetry:${key}`,String(Date.now()+300000));
-          this.store.stage(`attachment-error:${key}`,target,card('附件暂未同步',`附件「${attachment.name.slice(0,200)}」超过同步大小限制，或暂时无法读取。请在 T3 打开原附件；其他消息会继续同步。`));
+          const tooLarge=e instanceof Error&&/size limit|exceeds/i.test(e.message);
+          const limitMb=Math.round((this.config.maxAttachmentBytes/(1024*1024))*10)/10;
+          const detail=tooLarge
+            ?`附件「${attachment.name.slice(0,200)}」超过同步大小限制（当前上限 ${limitMb} MB）。请在 T3 打开原附件；其他消息会继续同步。`
+            :`附件「${attachment.name.slice(0,200)}」暂时无法读取或上传，稍后会自动重试。请在 T3 打开原附件；其他消息会继续同步。`;
+          this.store.stage(`attachment-error:${key}`,target,card('附件暂未同步',detail));
           this.log('attachment.deferred',{kind:errorCode(e)});
         }
       }
