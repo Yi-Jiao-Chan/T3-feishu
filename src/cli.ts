@@ -22,7 +22,7 @@ const log=(event:string,detail?:Record<string,unknown>)=>print({time:new Date().
 function privateWrite(file:string,text:string):void{mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,text,{mode:0o600});chmodSync(file,0o600)}
 async function main():Promise<void>{
   if(command==='help'||command==='--help'){
-    console.log('T3-feishu\n\nsetup --credentials <private env file> [--config <path>]\ndoctor [--config <path>]\nserve [--config <path>]\nstatus [--config <path>]\npair-code [--config <path>]\nservice install|uninstall [--config <path>]\n\nSupports T3 Code 0.1.15, orchestration protocol 2. Node >=22.16 required.');return;
+    console.log('T3-feishu\n\nsetup --credentials <private env file> [--config <path>]\ndoctor [--config <path>]\nserve [--config <path>]\nstatus [--config <path>]\npair-code [--config <path>]\nservice install|uninstall [--config <path>]\n\nSupports T3 Code orchestration protocol 2. Node >=22.16 required.');return;
   }
   if(command==='setup'){
     if(existsSync(configPath))throw new Error('Configuration already exists; refusing to overwrite it');
@@ -40,7 +40,7 @@ async function main():Promise<void>{
       const token=execFileSync('t3',['auth','session','issue','--label','t3-feishu','--scope','orchestration:read','--scope','orchestration:operate','--ttl','30d','--token-only'],{encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
       if(!token||/\s/.test(token))throw new Error('Unexpected token issuance response');privateWrite(tokenFile,token+'\n');
     }
-    privateWrite(configPath,JSON.stringify({t3:{origin:arg('--origin')??'http://127.0.0.1:3773',tokenFile,expectedVersion:'0.1.15'},feishu:{appId,secretFile,pairingTokenFile,allowedUsers:[]},stateDirectory:join(homedir(),'.local/state/t3-feishu'),discovery:{enabled:true,projectIds:[],roots:[],providers:[]},defaults:{provider:'antigravity'},pollMs:3000,maxAttachmentBytes:10485760},null,2)+'\n');
+    privateWrite(configPath,JSON.stringify({t3:{origin:arg('--origin')??'http://127.0.0.1:3773',tokenFile},feishu:{appId,secretFile,pairingTokenFile,allowedUsers:[]},stateDirectory:join(homedir(),'.local/state/t3-feishu'),discovery:{enabled:true,projectIds:[],roots:[],providers:[]},defaults:{provider:'antigravity'},pollMs:3000,maxAttachmentBytes:31457280},null,2)+'\n');
     print({configured:true,config:configPath,next:'Run doctor, then serve. Use pair-code to pair the owner privately.'});return;
   }
   const config=loadConfig(configPath);
@@ -82,7 +82,7 @@ async function main():Promise<void>{
       const db=new DatabaseSync(stateFile,{readOnly:true});
       try{ownerConfigured=!!db.prepare("SELECT 1 FROM meta WHERE key='ownerId'").get()}finally{db.close()}
     }
-    try{const info=await t3.info();await t3.connect();const threads=await t3.threads();const bot=await feishu.botId();print({t3Version:info.version,versionSupported:info.version===config.t3.expectedVersion,t3Connected:true,threadCount:threads.length,feishuCredentialsValid:!!bot,ownerConfigured});if(info.version!==config.t3.expectedVersion)process.exitCode=1}
+    try{const info=await t3.info();await t3.connect();const threads=await t3.threads();const bot=await feishu.botId();print({t3Version:info.version,versionSupported:true,t3Connected:true,threadCount:threads.length,feishuCredentialsValid:!!bot,ownerConfigured})}
     finally{await t3.close();await feishu.close()}return;
   }
   if(command!=='serve')throw new Error('Unknown command');

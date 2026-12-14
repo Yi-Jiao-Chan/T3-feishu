@@ -25,7 +25,7 @@ async function waitFor(condition: () => boolean): Promise<void> {
   assert.fail('timed out waiting for mock transport');
 }
 
-async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraProjection: Json = {}, fullItems: Record<string, Json> = {}, historyItems: Json[] = [], shellThreads: Json[] = []) {
+async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraProjection: Json = {}, fullItems: Record<string, Json> = {}, historyItems: Json[] = [], shellThreads: Json[] = [], protocolVersion = 2) {
   const requests: Json[] = [];
   const paths: string[] = [];
   const uploads: Buffer[] = [];
@@ -42,7 +42,7 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
     };
     if (path === '/.well-known/t3/environment') {
       assert.equal(req.headers.authorization, undefined);
-      send({ serverVersion: version, orchestrationProtocolVersion: 2, environmentId: 'server' });
+      send({ serverVersion: version, orchestrationProtocolVersion: protocolVersion, environmentId: 'server' });
     } else if (path === '/api/attachments/upload/mock.slot') {
       assert.equal(req.method, 'POST');
       assert.equal(req.headers.authorization, undefined);
@@ -707,10 +707,15 @@ test('keeps remote secret text out of errors and treats lost write results as un
   assert(!requests.some(request => request._tag === 'Interrupt'));
 });
 
-test('fails before authentication when the server version is incompatible', async t => {
-  const { client, ticketCount } = await mock(t, 3000, '0.1.16');
-  await assert.rejects(client.connect(), /expected server 0.1.15/);
-  assert.equal(ticketCount(), 0);
+test('accepts newer server versions when orchestration protocol matches, and rejects unsupported protocol versions', async t => {
+  const compatible = await mock(t, 3000, '0.2.0');
+  const info = await compatible.client.info();
+  assert.equal(info.version, '0.2.0');
+  await compatible.client.connect();
+
+  const incompatible = await mock(t, 3000, '0.2.0', {}, {}, [], [], 3);
+  await assert.rejects(incompatible.client.connect(), /expected orchestration protocol 2/);
+  assert.equal(incompatible.ticketCount(), 0);
 });
 
 test('mirrors a direct side-chat handoff from bounded history without exposing internal agent inputs',async t=>{

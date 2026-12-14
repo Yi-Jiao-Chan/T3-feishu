@@ -23,7 +23,6 @@ import {
   type ThreadSnapshot,
 } from './types.js';
 
-const version = '0.1.15';
 const protocol = '2';
 const approvedDecisions = new Set(['accept', 'acceptForSession', 'acceptAlways', 'decline', 'cancel']);
 const activeRunStatuses = new Set(['preparing', 'starting', 'running', 'waiting']);
@@ -431,13 +430,14 @@ export class T3Client implements T3Port {
   async info(): Promise<SessionInfo> {
     const data = await this.#json('/.well-known/t3/environment', 'environment', undefined, false);
     const environmentId = string(data.environmentId);
-    if (data.serverVersion !== version || String(data.orchestrationProtocolVersion) !== protocol || !environmentId) {
-      throw new T3Error('environment', `expected server ${version} with orchestration protocol ${protocol}`);
+    const serverVersion = string(data.serverVersion) || 'unknown';
+    if (String(data.orchestrationProtocolVersion) !== protocol || !environmentId) {
+      throw new T3Error('environment', `expected orchestration protocol ${protocol}`);
     }
     if (this.#identity && this.#identity.environmentId !== environmentId) {
       throw new T3Error('environment', 'server identity changed');
     }
-    this.#identity = { version, environmentId };
+    this.#identity = { version: serverVersion, environmentId };
     return this.#identity;
   }
 

@@ -3,7 +3,7 @@ import { isAbsolute, resolve } from 'node:path';
 import { DEFAULT_NOTIFICATION_TIMEZONE, validateNotificationTimezone } from './notifications.js';
 
 export interface Config {
-  t3: { origin: string; tokenFile: string; expectedVersion: string };
+  t3: { origin: string; tokenFile: string; expectedVersion?: string };
   feishu: { appId: string; secretFile: string; ownerId: string; pairingTokenFile?: string; allowedUsers: string[]; domain: 'feishu' | 'lark'; allowedBots?: {openId:string;chatId:string;expiresAt:string}[] };
   notifications?: { timezone:string };
   stateDirectory: string;
@@ -56,11 +56,11 @@ export function loadConfig(filename: string): Config {
     if(!/^ou_[\w-]+$/.test(openId)||!/^oc_[\w-]+$/.test(chatId)||!Number.isFinite(Date.parse(expiresAt)))throw new Error('Invalid bot allowlist entry');
     return {openId,chatId,expiresAt};
   }):(()=>{throw new Error('Expected bot allowlist array')})();
-  const pollMs = Number(raw.pollMs ?? 3000), maxAttachmentBytes = Number(raw.maxAttachmentBytes ?? 10 * 1024 * 1024);
+  const pollMs = Number(raw.pollMs ?? 3000), maxAttachmentBytes = Number(raw.maxAttachmentBytes ?? 30 * 1024 * 1024);
   if (!Number.isInteger(pollMs) || pollMs < 1000 || pollMs > 60000) throw new Error('pollMs must be 1000..60000');
   if (!Number.isInteger(maxAttachmentBytes) || maxAttachmentBytes < 1 || maxAttachmentBytes > 50 * 1024 * 1024) throw new Error('Invalid attachment limit');
   return {
-    t3: { origin: origin.origin, tokenFile: path(t3.tokenFile, 't3.tokenFile'), expectedVersion: String(t3.expectedVersion ?? '0.1.15') },
+    t3: { origin: origin.origin, tokenFile: path(t3.tokenFile, 't3.tokenFile'), ...(t3.expectedVersion !== undefined ? { expectedVersion: String(t3.expectedVersion) } : {}) },
     feishu: { appId: string(feishu.appId, 'feishu.appId'), secretFile: path(feishu.secretFile, 'feishu.secretFile'), ownerId,
       pairingTokenFile, allowedUsers: [...new Set([ownerId, ...strings(feishu.allowedUsers)].filter(Boolean))], domain: feishu.domain === 'lark' ? 'lark' : 'feishu',allowedBots },
     notifications:{timezone},

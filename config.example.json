@@ -1,8 +1,7 @@
 {
   "t3": {
     "origin": "http://127.0.0.1:3773",
-    "tokenFile": "/absolute/path/to/private/t3.token",
-    "expectedVersion": "0.1.15"
+    "tokenFile": "/absolute/path/to/private/t3.token"
   },
   "feishu": {
     "appId": "<FEISHU_APP_ID>",
