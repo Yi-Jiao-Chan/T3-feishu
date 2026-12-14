@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clipPreview, publicToolText, toolPreview } from '../src/tool-preview.js';
+import { clipPreview, publicToolText, toolPreview, toolSummaryTitle } from '../src/tool-preview.js';
 
 test('tool previews remove credentials and controls while retaining commands, diffs and output',()=>{
   const value=publicToolText('curl -H "Authorization: Bearer abcdef123456"\nAPI_KEY="secret-value"\nTOKEN=hidden\nknown-credential\u202e\u0000\tresult',['known-credential']);
@@ -18,4 +18,14 @@ test('projects only typed public tool fields across search, file changes and sub
   assert.deepEqual(toolPreview({type:'file_change',fileName:'a.ts',changes:[{operation:'update',path:'a.ts'}],oldStr:'before',newStr:'after'}),{input:'a.ts\nupdate a.ts',output:'原内容：\nbefore\n\n新内容：\nafter'});
   assert.deepEqual(toolPreview({type:'system_notice',input:'do not forward',output:'private'}),{});
   assert(!('exitCode' in toolPreview({type:'command_execution',input:'pwd',output:'done'})));
+});
+
+test('formats concise readable tool summary titles across all tool types',()=>{
+  assert.equal(toolSummaryTitle({type:'command_execution',input:'npx tsc --noEmit && npm test\necho done'},'命令执行'),'执行：npx tsc --noEmit && npm test');
+  assert.equal(toolSummaryTitle({type:'file_change',fileName:'/abs/path/src/cards.ts'},'文件修改'),'修改 src/cards.ts');
+  assert.equal(toolSummaryTitle({type:'file_change',changes:[{path:'src/a.ts'},{path:'src/b.ts'}]},'文件修改'),'修改 src/a.ts 等 2 个文件');
+  assert.equal(toolSummaryTitle({type:'dynamic_tool',toolName:'Read',input:{Path:'/home/user/proj/src/t3.ts'}},'工具调用'),'读取 src/t3.ts');
+  assert.equal(toolSummaryTitle({type:'dynamic_tool',toolName:'Grep',input:{pattern:'housekeepingTool'}},'工具调用'),'搜索：housekeepingTool');
+  assert.equal(toolSummaryTitle({type:'subagent',title:'调研代码库'},'子任务'),'子任务：调研代码库');
+  assert.equal(toolSummaryTitle({type:'command_execution',input:'curl -H "Authorization: Bearer secret123456"'},'命令执行'),'执行：curl -H "Authorization: Bearer [敏感内容已省略]"');
 });

@@ -51,3 +51,67 @@ export function toolPreview(item: Json, credentials: string[] = []): Pick<CotIte
     ...(Number.isSafeInteger(item.exitCode) ? { exitCode: item.exitCode as number } : {}),
   };
 }
+
+function shortLine(value: string, limit: number): string {
+  const flat = value.replace(/\s+/gu, ' ').trim();
+  if (!flat) return '';
+  const chars = Array.from(flat);
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : flat;
+}
+
+function shortPath(raw: string): string {
+  const clean = raw.trim().replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
+  if (!clean) return '';
+  const parts = clean.split('/').filter(Boolean);
+  return parts.length >= 2 ? parts.slice(-2).join('/') : (parts[0] ?? clean);
+}
+
+// 为飞书 CoT 折叠条生成可读的短标题（覆盖全部 harness），避免只显示泛泛的「命令执行」「Read」。
+export function toolSummaryTitle(item: Json, fallbackLabel: string, credentials: string[] = []): string {
+  const clean = (value: string, limit = 44) => shortLine(publicToolText(value, credentials), limit);
+  switch (item.type) {
+    case 'command_execution': {
+      const firstLine = text(item.input).split('\n').map(l => l.trim()).find(Boolean) ?? '';
+      const cmd = clean(firstLine, 46);
+      return cmd ? `执行：${cmd}` : fallbackLabel;
+    }
+    case 'file_change': {
+      const paths = [text(item.fileName), ...rows(item.changes).map(c => text(c.path))].filter(Boolean);
+      const unique = [...new Set(paths.map(p => shortPath(publicToolText(p, credentials))).filter(Boolean))];
+      if (!unique.length) return fallbackLabel;
+      const head = shortLine(unique[0]!, 38);
+      return unique.length > 1 ? `修改 ${head} 等 ${unique.length} 个文件` : `修改 ${head}`;
+    }
+    case 'file_search': {
+      const pattern = clean(text(item.pattern), 40);
+      return pattern ? `搜索：${pattern}` : fallbackLabel;
+    }
+    case 'web_search': {
+      const query = Array.isArray(item.patterns) ? clean(item.patterns.map(text).filter(Boolean)[0] ?? '', 40) : '';
+      return query ? `网页搜索：${query}` : fallbackLabel;
+    }
+    case 'subagent': {
+      const brief = clean(text(item.title) || text(item.prompt).split('\n')[0] || '', 40);
+      return brief ? `子任务：${brief}` : fallbackLabel;
+    }
+    case 'dynamic_tool': {
+      const name = publicToolText(text(item.toolName), credentials).slice(0, 64);
+      const args = object(item.input);
+      if (/^(?:read|read_file)$/i.test(name)) {
+        const target = shortPath(publicToolText(text(args.Path) || text(args.path) || text(args.file_path), credentials));
+        return target ? `读取 ${shortLine(target, 42)}` : '读取文件';
+      }
+      if (/^(?:edit|edit_file|write|write_file)$/i.test(name)) {
+        const target = shortPath(publicToolText(text(args.Path) || text(args.path) || text(args.file_path), credentials));
+        return target ? `修改 ${shortLine(target, 42)}` : '文件修改';
+      }
+      if (/^(?:grep|glob|find_by_name|grep_search)$/i.test(name)) {
+        const pattern = clean(text(args.pattern) || text(args.Pattern) || text(args.Query), 40);
+        return pattern ? `搜索：${pattern}` : '文件搜索';
+      }
+      return name || fallbackLabel;
+    }
+    default:
+      return fallbackLabel;
+  }
+}

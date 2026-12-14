@@ -269,7 +269,7 @@ test('connects with a scoped ticket, normalizes history, and invalidates per-thr
   assert.equal(snapshot.messages[2]?.complete, false);
   assert.equal(snapshot.messages[2]?.providerLabel,'Claude Code');
   assert.deepEqual(snapshot.reasoning?.map(r=>[r.id,r.text,r.complete]),[['old-thought','older visible thinking',true],['thought','full visible thinking',true]]);
-  assert.deepEqual(snapshot.cotRuns?.[0]?.items.map(i=>[i.kind,i.text??i.title]),[['reasoning','full visible thinking'],['tool','命令执行']]);
+  assert.deepEqual(snapshot.cotRuns?.[0]?.items.map(i=>[i.kind,i.text??i.title]),[['reasoning','full visible thinking'],['tool','执行：[敏感内容已省略]']]);
   assert(!JSON.stringify(snapshot.cotRuns).includes(token));
   assert.deepEqual(snapshot.requests.map(request => request.id), ['approval', 'question']);
   assert.deepEqual(snapshot.progress, ['命令进行中']);
@@ -352,8 +352,8 @@ test('loads omitted public tool bodies generically, retains real output and cach
     ],visibleTurnItems:[{sourceThreadId:'parent',visibility:'inherited',item:{...command,id:'inherited',input:'inherited input'}}],
   },fullItems);
   const first=(await client.snapshot('thread')).cotRuns![0]!.items;
-  assert.deepEqual(first.find(i=>i.id==='cmd'),{id:'cmd',kind:'tool',title:'命令执行',status:'completed',input:'pwd',output:'/workspace',exitCode:0,timestamp:Date.parse(time)});
-  assert.equal(first.find(i=>i.id==='read')?.title,'Read');
+  assert.deepEqual(first.find(i=>i.id==='cmd'),{id:'cmd',kind:'tool',title:'执行：pwd',status:'completed',input:'pwd',output:'/workspace',exitCode:0,timestamp:Date.parse(time)});
+  assert.equal(first.find(i=>i.id==='read')?.title,'读取 a.ts');
   assert.match(first.find(i=>i.id==='read')?.output??'',/file contents/);
   assert.match(first.find(i=>i.id==='patch')?.output??'',/\+after/);
   assert(!JSON.stringify(first).includes('test-secret-value'));
@@ -832,7 +832,7 @@ test('serves snapshots from the WebSocket projection cache and patches increment
   assert.equal(snap.thread.title, 'Renamed');
   assert.deepEqual(snap.progress, ['命令进行中']);
   assert(snap.cotRuns?.[0]?.items.some(item =>
-    item.id === 'ws-item' && item.kind === 'tool' && item.title === '命令执行' && item.status === 'inProgress'));
+    item.id === 'ws-item' && item.kind === 'tool' && item.title === '执行：echo hi' && item.status === 'inProgress'));
 
   // Housekeeping noise updates the cached sequence but must not wake onChange.
   const noiseChanges = threadChanges();

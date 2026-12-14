@@ -2,7 +2,7 @@ import { replyPlacements } from './reply-timeline.js';
 import { fromMarkdown } from 'mdast-util-from-markdown';
 import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
-import { clipPreview, publicToolText, toolPreview } from './tool-preview.js';
+import { clipPreview, publicToolText, toolPreview, toolSummaryTitle } from './tool-preview.js';
 import {
   UncertainWriteError,
   type AnsweredRequest,
@@ -32,7 +32,7 @@ const toolLabels = new Map([
   ['web_search', '网页搜索'], ['dynamic_tool', '工具调用'], ['subagent', '子任务'],
 ]);
 // Pure housekeeping tools carry no user-visible progress; keep them out of CoT.
-const housekeepingTool = /(?:^|[._:/-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize|toolsearch|todowrite|tasklist|taskget|taskoutput)$/i;
+const housekeepingTool = /(?:^|[._:/\s-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize|toolsearch|todowrite|tasklist|taskget|taskoutput)$/i;
 const MiB = 1024 * 1024;
 
 interface Options {
@@ -1029,8 +1029,7 @@ export class T3Client implements T3Port {
         cot = {id,kind:'reasoning',text,complete,timestamp,...detail};
       } else if (label) {
         if (item.type === 'dynamic_tool' && housekeepingTool.test(string(item.toolName))) continue;
-        const title = item.type === 'dynamic_tool' && string(item.toolName)
-          ? publicToolText(string(item.toolName), credentials).slice(0,256) : label;
+        const title = toolSummaryTitle(item, label, credentials).slice(0, 256);
         const status: CotItem['status'] = item.status === 'completed' ? 'completed' : item.status === 'failed' ? 'failed'
           : item.status === 'declined' ? 'declined' : item.status === 'running' || item.status === 'pending' ? 'inProgress' : 'unknown';
         cot = {id,kind:'tool',title,status,...toolPreview(item,credentials),timestamp,...detail};
