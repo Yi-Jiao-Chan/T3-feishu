@@ -10,8 +10,12 @@ type CardButton = { label: string; token: string };
 
 const footerText = (text:string):string => safe(text).replace(/[\\`*_\[\]~]/g,'\\$&');
 const subagentStatus: Record<Subagent['status'], string> = {
-  idle:'空闲 · 可继续', pending:'排队中', running:'运行中', waiting:'等待中',
+  idle:'空闲', pending:'排队中', running:'运行中', waiting:'等待中',
   completed:'已完成', failed:'失败', cancelled:'已停止', interrupted:'已停止',
+};
+const subagentStatusColor: Record<Subagent['status'], string> = {
+  idle:'turquoise', pending:'orange', running:'blue', waiting:'orange',
+  completed:'green', failed:'red', cancelled:'neutral', interrupted:'neutral',
 };
 // 结束态之外的子任务让看板批次保持活跃，新派发的只读子任务才会并入同一张看板。
 export const finishedSubagentStatuses = new Set<Subagent['status']>(['completed','failed','cancelled','interrupted']);
@@ -21,30 +25,94 @@ const subagentDuration=(agent:Subagent):string|undefined=>{
   const seconds = Math.floor(elapsed / 1000);
   return seconds >= 0 ? `耗时 ${seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ` : ''}${seconds % 60} 秒` : undefined;
 };
-const subagentMeta=(agent:Subagent):string=>[agent.harness, agent.model, subagentStatus[agent.status], subagentDuration(agent)]
-  .filter((value):value is string=>Boolean(value)).map(footerText).join(' · ');
+const statusTag=(status:Subagent['status']):string=>
+  `<text_tag color='${subagentStatusColor[status]}'>${subagentStatus[status]}</text_tag>`;
+
+// 清洗子 Agent 摘要：去掉模型回退提示、硬截断尾巴以及压扁后的 Markdown 符号噪声，
+// 让主群状态卡只展示干净易读的一两行摘要。
+function cleanSubagentDetail(raw?: string): string {
+  if (!raw) return '';
+  let text = raw
+    .replace(/^Requested model\b[^\n]*?the provider reported running\s+\S+?\.(?:\s+|$)/i, '')
+    .replace(/(?:\.\.\.|…)\s*（详情已省略，请在 T3 查看）[\s\S]*$/u, '')
+    .replace(/```[\w-]*\s*/g, '')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/`+/g, '')
+    .replace(/(?:^|\s)#{1,6}\s+/g, ' ')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\s+/gu, ' ')
+    .trim();
+  if (!text) return '';
+  return text;
+}
+
+function truncateText(text: string, limit: number): string {
+  const chars = Array.from(text);
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : text;
+}
+
+const compactCard = (elements: Json[]): PlatformMessage => ({
+  type: 'interactive',
+  content: normalizeCardContent(JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'compact' },
+    body: { padding: '12px 12px', vertical_spacing: '6px', elements },
+  })),
+});
 
 export function subagentCard(agent: Subagent, interactive: boolean): PlatformMessage {
-  const hint = interactive ? '在「回复话题」中继续，发送 `/stop` 停止任务。' : '此任务仅同步状态。';
-  return card('子 Agent', [`**${footerText(agent.title)}**`, subagentMeta(agent), agent.detail && footerText(agent.detail), hint]
-    .filter(Boolean).join('\n\n'));
+  const finished = finishedSubagentStatuses.has(agent.status);
+  const elements: Json[] = [
+    { tag: 'markdown', content: `${statusTag(agent.status)} **${footerText(agent.title)}**`, margin: '0px' },
+  ];
+  const cleaned = cleanSubagentDetail(agent.detail);
+  if (cleaned) {
+    const brief = truncateText(cleaned, 90);
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${footerText(brief)}</font>`, text_size: 'notation', margin: '0px' });
+    if (brief !== cleaned) {
+      elements.push(panel('展开摘要', footerText(cleaned), false));
+    }
+  }
+  const hint = interactive
+    ? (finished ? '回复话题查看或继续' : '回复话题继续 · /stop 停止')
+    : '仅同步状态';
+  const meta = [agent.harness, agent.model, subagentDuration(agent), hint]
+    .filter((value): value is string => Boolean(value)).map(footerText).join(' · ');
+  elements.push({ tag: 'hr', margin: '0px' });
+  elements.push({ tag: 'markdown', content: `<font color='grey'>${meta}</font>`, text_size: 'notation', margin: '0px' });
+  return compactCard(elements);
 }
 
 // 不可交互的只读子任务聚合在主群的一张看板卡里，避免每派发一个子任务就单独发一张卡刷屏。
 export function subagentBoardCard(agents: Subagent[]): PlatformMessage {
-  const finished = agents.filter(agent=>finishedSubagentStatuses.has(agent.status)).length;
-  const ongoing = ([['running','运行中'],['pending','排队中'],['waiting','等待中']] as const).flatMap(([status,label]) => {
-    const count = agents.filter(agent=>agent.status===status).length;
+  const finished = agents.filter(agent => finishedSubagentStatuses.has(agent.status)).length;
+  const ongoing = ([['running', '运行中'], ['pending', '排队中'], ['waiting', '等待中']] as const).flatMap(([status, label]) => {
+    const count = agents.filter(agent => agent.status === status).length;
     return count ? [`${label} ${count}`] : [];
   });
-  const summary = `**本轮子任务（已完成 ${finished} / 共 ${agents.length}${ongoing.length?` · ${ongoing.join(' · ')}`:''}）**`;
-  const entries = agents.map((agent,index) => {
-    // 每个只读子任务一段：编号 + 加粗标题 + 状态/模型/耗时；详情先截断再转义，保证不超过 160 字。
-    const detail = agent.detail && agent.detail.length > 160 ? `${agent.detail.slice(0,159)}…` : agent.detail;
-    return [`${index+1}. **${footerText(agent.title)}**`, subagentMeta(agent), detail && footerText(detail)]
-      .filter(Boolean).join('\n');
-  });
-  return card('子任务进度', [summary, ...entries, '只读子任务仅同步进度。'].join('\n\n'));
+  const allDone = finished === agents.length && agents.length > 0;
+  const headerTag = `<text_tag color='${allDone ? 'green' : 'blue'}'>子任务进度</text_tag>`;
+  const progress = `**已完成 ${finished} / ${agents.length}**${ongoing.length ? ` <font color='grey'>· ${ongoing.join(' · ')}</font>` : ''}`;
+  const elements: Json[] = [
+    { tag: 'markdown', content: `${headerTag} ${progress}`, margin: '0px' },
+  ];
+  for (const agent of agents) {
+    const titleLine = `${statusTag(agent.status)} **${footerText(agent.title)}**`;
+    const meta = [agent.harness, agent.model, subagentDuration(agent)]
+      .filter((value): value is string => Boolean(value)).map(footerText).join(' · ');
+    const cleaned = cleanSubagentDetail(agent.detail);
+    const brief = cleaned ? footerText(truncateText(cleaned, 70)) : '';
+    const subLine = [meta, brief].filter(Boolean).join(' · ');
+    elements.push({
+      tag: 'markdown',
+      content: subLine ? `${titleLine}\n<font color='grey'>${subLine}</font>` : titleLine,
+      margin: '0px',
+    });
+  }
+  elements.push({ tag: 'hr', margin: '0px' });
+  elements.push({ tag: 'markdown', content: `<font color='grey'>只读子任务仅同步进度</font>`, text_size: 'notation', margin: '0px' });
+  return compactCard(elements);
 }
 const panel = (title: string, content: string, expanded = false): Json => ({
   tag:'collapsible_panel',expanded,padding:'0px',vertical_spacing:'4px',margin:'0px',

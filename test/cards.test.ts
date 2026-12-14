@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answeredCard, card, feishuSendBody, normalizeCardContent, subagentBoardCard } from '../src/cards.js';
+import { answeredCard, card, feishuSendBody, normalizeCardContent, subagentBoardCard, subagentCard } from '../src/cards.js';
 import { MAX_CARD_REQUEST_BYTES, paginateBody } from '../src/message-body.js';
 import type { Json } from '../src/types.js';
 
@@ -196,22 +196,50 @@ test('repeats a Markdown table header across pages without splitting rows',()=>{
   assert.deepEqual(rendered,rows);
 });
 
+test('renders a clean compact subagent card with status pill, cleaned summary, collapsible details and footer',()=>{
+  const start='2026-01-01T00:00:00.000Z';
+  const end='2026-01-01T00:02:18.000Z';
+  const doc=JSON.parse(subagentCard({
+    id:'s1',
+    title:'Create ppe_madapter_test lane and dry-run deploy',
+    harness:'Claude Code',
+    model:'glm-5.3-flash[1m]',
+    status:'completed',
+    detail:'Requested model glm-5.3-flash[1m]; the provider reported running glm-5.3-flash. 两步都已按指令完成，全程使用 `axon-cli deploy`，无错误。 ## 步骤 1: 创建泳道 **预览** 校验通过。' + '补充说明内容。'.repeat(18) + '…（详情已省略，请在 T3 查看）{"raw":"json"}',
+    startedAt:start,
+    completedAt:end,
+    updatedAt:end,
+  },true).content);
+  assert.equal(doc.config.width_mode,'compact');
+  assert.equal(doc.body.elements[0].content,"<text_tag color='green'>已完成</text_tag> **Create ppe\\_madapter\\_test lane and dry-run deploy**");
+  assert.match(doc.body.elements[1].content,/^<font color='grey'>两步都已按指令完成/);
+  assert(!doc.body.elements[1].content.includes('Requested model'));
+  assert(!doc.body.elements[1].content.includes('##'));
+  assert(!doc.body.elements[1].content.includes('```'));
+  assert(!doc.body.elements[1].content.includes('详情已省略'));
+  assert.equal(doc.body.elements[2].tag,'collapsible_panel');
+  assert.equal(doc.body.elements[2].expanded,false);
+  assert.equal(doc.body.elements[2].header.title.content,'展开摘要');
+  assert.equal(doc.body.elements[3].tag,'hr');
+  assert.equal(doc.body.elements[4].content,"<font color='grey'>Claude Code · glm-5.3-flash\\[1m\\] · 耗时 2 分 18 秒 · 回复话题查看或继续</font>");
+});
+
 test('aggregates read-only subagents into one compact progress board',()=>{
   const start='2026-01-01T00:00:00.000Z';
   const doc=JSON.parse(subagentBoardCard([
-    {id:'a',title:'整理纪要',status:'completed',model:'glm-4.5',detail:'x'.repeat(300),
+    {id:'a',title:'整理纪要',status:'completed',model:'glm-4.5',detail:'x'.repeat(200),
       startedAt:'2025-12-31T23:59:00.000Z',completedAt:start,updatedAt:start},
     {id:'b',title:'第二项调查',status:'running',harness:'Agy',detail:'进行中',startedAt:start,updatedAt:start},
     {id:'c',title:'第三项调查',status:'waiting',updatedAt:start},
   ]).content);
   assert.equal(doc.config.width_mode,'compact');
-  assert.equal(doc.body.elements[0].content,'子任务进度');
-  const text=doc.body.elements.map((element:any)=>element.content).join('\n');
-  assert.match(text,/本轮子任务（已完成 1 \/ 共 3 · 运行中 1 · 等待中 1）/);
-  assert.match(text,/1\. \*\*整理纪要\*\*\nglm-4\.5 · 已完成 · 耗时 1 分 0 秒/);
-  assert.match(text,/2\. \*\*第二项调查\*\*\nAgy · 运行中/);
-  assert.match(text,/3\. \*\*第三项调查\*\*\n等待中/);
-  assert(text.includes('x'.repeat(159)+'…'),'超长详情截断为 160 字内');
-  assert(!text.includes('x'.repeat(160)));
-  assert.match(text,/只读子任务仅同步进度。/);
+  assert.equal(doc.body.elements[0].content,"<text_tag color='blue'>子任务进度</text_tag> **已完成 1 / 3** <font color='grey'>· 运行中 1 · 等待中 1</font>");
+  const text=doc.body.elements.map((element:any)=>element.content).filter(Boolean).join('\n');
+  assert.match(text,/<text_tag color='green'>已完成<\/text_tag> \*\*整理纪要\*\*/);
+  assert.match(text,/glm-4\.5 · 耗时 1 分 0 秒/);
+  assert.match(text,/<text_tag color='blue'>运行中<\/text_tag> \*\*第二项调查\*\*/);
+  assert.match(text,/<text_tag color='orange'>等待中<\/text_tag> \*\*第三项调查\*\*/);
+  assert(text.includes('x'.repeat(69)+'…'),'超长详情截断为 70 字内');
+  assert(!text.includes('x'.repeat(70)));
+  assert.match(text,/只读子任务仅同步进度/);
 });

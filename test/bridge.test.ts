@@ -785,7 +785,8 @@ test('uses the same subagent card and isolates the topic, its queue, approvals a
   const root=findSent(f.feishu,agent.title)!;
   const siblingRoot=findSent(f.feishu,'Sibling review')!;
   assert.deepEqual(root.target,{chatId:chat,rootId:undefined});
-  assert.match(root.message.content,/Claude Code.*glm.*等待中/);
+  assert.match(root.message.content,/等待中.*Delegated review/);
+  assert.match(root.message.content,/Claude Code.*glm/);
   assert.equal(f.store.binding('child-a')?.root_id,root.id);
   assert.equal(f.store.binding('child-b')?.root_id,siblingRoot.id);
   assert.equal(f.feishu.createdGroups.length,0);
@@ -918,7 +919,7 @@ test('pre-upgrade read-only cards keep updating in place while fresh agents use 
   ];
   await f.bridge.tick();
   const legacy=[...f.feishu.sent.values()].find(sent=>sent.id===legacyId)!;
-  assert.match(legacy.message.content,/此任务仅同步状态/);
+  assert.match(legacy.message.content,/仅同步状态/);
   assert.match(legacy.message.content,/运行中/);
   const boards=[...f.feishu.sent.values()].filter(sent=>sent.message.content.includes('子任务进度'));
   assert.equal(boards.length,1,'新只读子任务仍聚合到看板卡');
@@ -942,7 +943,7 @@ test('parallel read-only subagents share one board card and a later round opens 
   assert.equal(boards().length,1,'同一轮并行派发的只读子任务只发一张看板卡');
   const board=boards()[0]!;
   assert.deepEqual(board.target,{chatId:chat,rootId:undefined});
-  assert.match(board.message.content,/本轮子任务（已完成 0 \/ 共 3 · 运行中 3）/);
+  assert.match(board.message.content,/已完成 0 \/ 3.*运行中 3/);
   for(const id of ['a','b','c'])assert.match(board.message.content,new RegExp(`任务 ${id}`));
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM outbox WHERE key LIKE 'subagent:%'").get()?.n,0);
   const batches=()=>JSON.parse(f.store.meta('subagentBoards:main')!) as {boardId:string;agentIds:string[];active:boolean}[];
@@ -953,7 +954,7 @@ test('parallel read-only subagents share one board card and a later round opens 
   main.subagents[0]!.completedAt=new Date(Date.parse(now)+60000).toISOString();
   await f.bridge.tick();
   assert.equal(f.feishu.updates.filter(update=>update.id===board.id).length,1,'状态变化原地更新同一张看板卡');
-  assert.match(board.message.content,/本轮子任务（已完成 1 \/ 共 3 · 运行中 2）/);
+  assert.match(board.message.content,/已完成 1 \/ 3.*运行中 2/);
   assert.match(board.message.content,/耗时 1 分 0 秒/);
 
   for(const agent of main.subagents){
@@ -961,7 +962,7 @@ test('parallel read-only subagents share one board card and a later round opens 
     agent.completedAt=new Date(Date.parse(now)+120000).toISOString();
   }
   await f.bridge.tick();
-  assert.match(board.message.content,/本轮子任务（已完成 3 \/ 共 3）/);
+  assert.match(board.message.content,/已完成 3 \/ 3\*\*/);
   assert.equal(batches()[0]?.active,false);
 
   // 下一轮新派只读子任务：开启新看板卡，而不是覆盖已结束的旧看板。
@@ -970,7 +971,7 @@ test('parallel read-only subagents share one board card and a later round opens 
   await f.bridge.tick();
   assert.equal(boards().length,2);
   assert(!board.message.content.includes('任务 d'),'已结束的看板不再追加新子任务');
-  assert.match(boards()[1]!.message.content,/本轮子任务（已完成 0 \/ 共 1 · 运行中 1）/);
+  assert.match(boards()[1]!.message.content,/已完成 0 \/ 1.*运行中 1/);
   assert.match(boards()[1]!.message.content,/下一轮任务/);
   assert.equal(batches().length,2);
   assert.deepEqual(batches()[1]?.agentIds,['d']);
@@ -996,7 +997,7 @@ test('an interactive subagent keeps its topic root while read-only peers share t
   assert.equal(f.store.binding('child-live')?.root_id,root.id,'可交互子任务仍激活独立话题');
   const boards=[...f.feishu.sent.values()].filter(sent=>sent.message.content.includes('子任务进度'));
   assert.equal(boards.length,1);
-  assert.match(boards[0]!.message.content,/本轮子任务（已完成 0 \/ 共 2 · 运行中 2）/);
+  assert.match(boards[0]!.message.content,/已完成 0 \/ 2.*运行中 2/);
   assert(!boards[0]!.message.content.includes('可交互任务'));
   const stored=JSON.parse(f.store.meta('subagentBoards:main')!) as {agentIds:string[]}[];
   assert.deepEqual(stored[0]?.agentIds,['r1','r2']);
