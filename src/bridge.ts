@@ -103,8 +103,10 @@ export class Bridge {
   private readonly activeBindings = new Set<string>();
   private readonly bodyStageCache = new Map<string, string>();
   private fullSyncNeeded = false;
+  private shellWake = false;
   private inboxWake = false;
   private lastFullSyncAt = 0;
+  private lastShellSyncAt = 0;
   private flushScheduled = false;
   private activeLoop?: Promise<void>;
   constructor(readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,private log:Log=()=>{}) {
@@ -201,11 +203,15 @@ export class Bridge {
   private scheduleTick(kind:'inbox'|'thread'|'shell'|'poll',threadId?:string):void{
     if(kind==='inbox')this.inboxWake=true;
     else if(kind==='thread'&&threadId)this.dirtyThreads.add(threadId);
-    else if(kind==='shell')this.fullSyncNeeded=true;
+    else if(kind==='shell'){
+      // Shell 事件覆盖新会话发现与侧聊发现；已有绑定均已按 threadId 独立订阅，
+      // 不要把每次 shell 推送放大成 75 个会话的全量 snapshot 扫描。
+      if(Date.now()-this.lastShellSyncAt>=2000)this.shellWake=true;
+    }
     else if(kind==='poll'){
-      // 定时器只做保底：距上次全量对账满一分钟才升级为全量，否则只同步
+      // 定时器只做保底：距上次全量对账满两分钟才升级为全量，否则只同步
       // 仍活跃的会话，让几十个空闲旧会话退出轮询热路径。
-      if(Date.now()-this.lastFullSyncAt>=60_000)this.fullSyncNeeded=true;
+      if(Date.now()-this.lastFullSyncAt>=120_000)this.fullSyncNeeded=true;
       else for(const id of this.activeBindings)this.dirtyThreads.add(id);
     }
     this.wake();
@@ -213,7 +219,7 @@ export class Bridge {
   private async drain():Promise<void>{
     for(let rounds=0;rounds<8;rounds++){
       if(this.stopped||this.running)break;
-      if(!this.inboxWake&&!this.fullSyncNeeded&&!this.dirtyThreads.size)break;
+      if(!this.inboxWake&&!this.shellWake&&!this.fullSyncNeeded&&!this.dirtyThreads.size)break;
       await this.round(this.fullSyncNeeded);
     }
   }
@@ -222,12 +228,15 @@ export class Bridge {
     this.running=true;
     try{
       if(full){
-        this.inboxWake=false;this.fullSyncNeeded=false;this.dirtyThreads.clear();
+        this.inboxWake=false;this.shellWake=false;this.fullSyncNeeded=false;this.dirtyThreads.clear();
         await this.fullRound();
-        this.lastFullSyncAt=Date.now();
+        const now=Date.now();
+        this.lastFullSyncAt=now;
+        this.lastShellSyncAt=now;
       }else{
-        this.inboxWake=false;
-        await this.incrementalRound();
+        const doShell=this.shellWake;
+        this.inboxWake=false;this.shellWake=false;
+        await this.incrementalRound(doShell);
       }
     }catch(e){this.log('poll.deferred',{kind:errorCode(e)})}
     finally{this.running=false;this.wake()}
@@ -265,11 +274,19 @@ export class Bridge {
     await this.flush();
     this.store.setMeta('lastSuccessfulPoll',new Date().toISOString());
   }
-  private async incrementalRound():Promise<void>{
+  private async incrementalRound(doShell = false):Promise<void>{
     const dirty=new Set(this.dirtyThreads);this.dirtyThreads.clear();
     const pending=this.store.pending();
-    if(pending.length){
-      const threads=await this.t3.threads();
+    let threads:ThreadInfo[]|undefined;
+    if(pending.length||doShell){
+      threads=await this.t3.threads();
+      if(doShell){
+        this.lastShellSyncAt=Date.now();
+        if(this.config.discovery.enabled&&this.config.feishu.ownerId){
+          try{await this.discover(threads)}catch(e){this.log('discovery.deferred',{kind:errorCode(e)})}
+        }
+        await this.discoverDesktopSides(threads);
+      }
       for(const row of pending){
         await this.processInboxRow(row,threads);
         const handled=this.store.db.prepare('SELECT thread_id FROM inbox WHERE id=?').get(row.id) as {thread_id:string|null}|undefined;
@@ -282,6 +299,7 @@ export class Bridge {
       try{await this.sync(binding)}catch(e){this.log('sync.deferred',{kind:errorCode(e),thread:threadId,detail:String((e as Error)?.message??'').slice(0,160)})}
     }
     await this.flush();
+    this.store.setMeta('lastSuccessfulPoll',new Date().toISOString());
   }
   // 有界并发的全量对账：并发度 6 的简单 worker pool 替代完全串行扫描。
   private async syncBindings(bindings:Binding[]):Promise<void>{
