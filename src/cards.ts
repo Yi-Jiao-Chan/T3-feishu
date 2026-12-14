@@ -212,6 +212,11 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     if (!reply && !input) {
       elements.push({ tag: 'markdown', content: taggedTitle(title), margin: '0px' });
     }
+    if (input) {
+      const label = options.source || '用户消息 · T3';
+      const color = label.startsWith('侧聊回传') ? 'purple' : 'wathet';
+      elements.push({ tag: 'markdown', content: `<text_tag color='${color}'>${safe(label)}</text_tag>`, margin: '0px' });
+    }
     elements.push(...(reply||input?(options.bodyElements?.length ? options.bodyElements : markdownBody(body)):[markdown(body)]));
     if (options.details) elements.push(panel('详情', options.details));
     if (sideChat) {
@@ -258,14 +263,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   } else if (buttons.length) {
     elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});
   }
-  // 用户在 T3 客户端发送的消息采用淡天蓝顶栏（侧聊回传用淡紫色），
-  // 与纯白底的 Agent 回复形成一眼可辨的视觉区分。
-  const header = input ? {
-    template: options.source?.startsWith('侧聊回传') ? 'purple' : 'wathet',
-    padding: '8px 12px',
-    title: { tag: 'plain_text', content: options.source || '用户消息 · T3' },
-  } : undefined;
-  return {type:'interactive',content:normalizeCardContent(JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},...(header?{header}:{}),body:{padding:'12px 12px',vertical_spacing:'6px',elements}}))};
+  return {type:'interactive',content:normalizeCardContent(JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'6px',elements}}))};
 }
 export function answeredCard(request: AnsweredRequest): PlatformMessage {
   return card('已回答',request.questions.map(question=>{
