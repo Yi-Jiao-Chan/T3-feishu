@@ -32,7 +32,7 @@ const toolLabels = new Map([
   ['web_search', '网页搜索'], ['dynamic_tool', '工具调用'], ['subagent', '子任务'],
 ]);
 // Pure housekeeping tools carry no user-visible progress; keep them out of CoT.
-const housekeepingTool = /(?:^|[._:/-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize)$/i;
+const housekeepingTool = /(?:^|[._:/-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize|toolsearch|todowrite|tasklist|taskget|taskoutput)$/i;
 const MiB = 1024 * 1024;
 
 interface Options {
@@ -1006,6 +1006,9 @@ export class T3Client implements T3Port {
       if (projected.type !== 'reasoning' && (!runId || !runProviders.has(runId))) continue;
       if (projected.type === 'dynamic_tool' && housekeepingTool.test(string(projected.toolName))) continue;
       const driver = driverForItem(projected);
+      // Claude Code 的 extended thinking 草稿动辄数千字且频繁分段，跳过内部
+      // reasoning，仅保留执行进展（commentary）、计划与实质性工具调用。
+      if (projected.type === 'reasoning' && driver === 'claudeAgent') continue;
       const compact = projected.type === 'reasoning' && driver === 'antigravity';
       // Decide on the completed reasoning entry so the leading words of a
       // long paragraph never reach Feishu as a streaming preview.

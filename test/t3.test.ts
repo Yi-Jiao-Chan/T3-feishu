@@ -430,10 +430,10 @@ test('compacts completed English Agy reasoning while preserving public progress 
   const base={threadId:'thread',runId:'agy-run',startedAt:time,updatedAt:time,status:'completed'};
   const thought=(id:string,text:string,extra:Json={})=>({...base,id,type:'reasoning',text,streaming:false,...extra});
   const {client}=await mock(t,3000,'0.1.15',{
-    providerThreads:[{id:'agy-thread',driver:'antigravity'},{id:'claude-thread',driver:'claudeAgent'}],
+    providerThreads:[{id:'agy-thread',driver:'antigravity'},{id:'codex-thread',driver:'codex'}],
     runs:[
       {id:'agy-run',status:'running',providerThreadId:'agy-thread'},
-      {id:'claude-run',status:'completed',providerThreadId:'claude-thread'},
+      {id:'codex-run',status:'completed',providerThreadId:'codex-thread'},
     ],
     messages:[
       {...base,id:'visible',role:'assistant',text:long,createdAt:time},
@@ -446,8 +446,8 @@ test('compacts completed English Agy reasoning while preserving public progress 
       thought('bilingual',mixed),
       thought('brief','Exit code 1.'),
       thought('snippet',`${long}\n\n${snippet}\n\n验证失败。`),
-      thought('other-harness',long,{runId:'claude-run'}),
-      thought('provider-attempt',long,{providerThreadId:'claude-thread'}),
+      thought('other-harness',long,{runId:'codex-run'}),
+      thought('provider-attempt',long,{providerThreadId:'codex-thread'}),
       {...base,id:'mid-run-item',type:'assistant_message',phase:'final_answer',messageId:'mid-run-update'},
       {...base,id:'output',type:'command_execution',status:'failed',input:'go test ./...',output:'FAIL TestBridgeStop',exitCode:1},
       {...base,id:'plan',type:'proposed_plan',markdown:long},
@@ -471,8 +471,29 @@ test('compacts completed English Agy reasoning while preserving public progress 
   assert.equal(agy.get('mid-run-item')?.messageId,'mid-run-update');
   assert.equal(snapshot.messages.find(message=>message.id==='final-reply')?.text,long);
   assert.equal(snapshot.messages.find(message=>message.id==='final-reply')?.replyPlacement,'pending');
-  assert.equal(snapshot.cotRuns!.find(run=>run.runId==='claude-run')!.items[0]?.text,long);
+  assert.equal(snapshot.cotRuns!.find(run=>run.runId==='codex-run')!.items[0]?.text,long);
   assert.equal(agy.get('provider-attempt')?.text,long);
+});
+
+test('omits verbose Claude extended thinking and housekeeping tools while keeping progress and tool calls',async t=>{
+  const base={threadId:'thread',runId:'claude-run',startedAt:time,updatedAt:time,status:'completed'};
+  const {client}=await mock(t,3000,'0.1.15',{
+    providerThreads:[{id:'claude-thread',driver:'claudeAgent'}],
+    runs:[{id:'claude-run',status:'running',providerThreadId:'claude-thread'}],
+    messages:[{...base,id:'prog-msg',role:'assistant',text:'先读取配置确认默认参数。',createdAt:time}],
+    turnItems:[
+      {...base,id:'claude-think',type:'reasoning',text:'Long internal thinking draft...'.repeat(100),streaming:false,ordinal:1},
+      {...base,id:'claude-search',type:'dynamic_tool',toolName:'ToolSearch',ordinal:2},
+      {...base,id:'claude-todo',type:'dynamic_tool',toolName:'TodoWrite',ordinal:3},
+      {...base,id:'claude-prog',type:'assistant_message',phase:'commentary',messageId:'prog-msg',ordinal:4},
+      {...base,id:'claude-cmd',type:'command_execution',input:'git status',output:'clean',exitCode:0,ordinal:5},
+    ],
+  });
+  const snapshot=await client.snapshot('thread');
+  const items=snapshot.cotRuns!.find(run=>run.runId==='claude-run')!.items;
+  assert.deepEqual(items.map(item=>item.id),['claude-prog','claude-cmd']);
+  assert.equal(items[0]?.text,'**执行进展**\n先读取配置确认默认参数。');
+  assert(!snapshot.reasoning?.some(r=>r.id==='claude-think'));
 });
 
 test('keeps ordinal order in cotRuns and drops pure housekeeping tools',async t=>{
