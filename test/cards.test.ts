@@ -276,7 +276,7 @@ test('masks email addresses with <A> in card content while preserving scoped pac
   assert.equal(maskEmails('@larksuiteoapi/node-sdk and <at id="ou_123"></at>'), '@larksuiteoapi/node-sdk and <at id="ou_123"></at>');
 
   const doc = render('T3 回复', '邮箱 `alice+dev@example.com` 和包 `@scope/pkg`');
-  assert.match(doc.body.elements[0].content, /alice\+dev<A>example\.com/);
+  assert.match(doc.body.elements[0].content, /alice\+dev&lt;A&gt;example\.com/);
   assert.match(doc.body.elements[0].content, /@scope\/pkg/);
 
   const raw = JSON.stringify({
@@ -285,12 +285,14 @@ test('masks email addresses with <A> in card content while preserving scoped pac
       elements: [
         { tag: 'markdown', content: 'old payload user@test.io' },
         { tag: 'table', rows: [{ c0: 'Bob', c1: 'bob.smith@sub.domain.org' }] },
+        { tag: 'plain_text', content: 'plain user@test.io' },
       ],
     },
   });
   const normalized = JSON.parse(normalizeCardContent(raw));
-  assert.equal(normalized.body.elements[0].content, 'old payload user<A>test.io');
-  assert.equal(normalized.body.elements[1].rows[0].c1, 'bob.smith<A>sub.domain.org');
+  assert.equal(normalized.body.elements[0].content, 'old payload user&lt;A&gt;test.io');
+  assert.equal(normalized.body.elements[1].rows[0].c1, 'bob.smith&lt;A&gt;sub.domain.org');
+  assert.equal(normalized.body.elements[2].content, 'plain user<A>test.io');
 });
 
 test('errorFields extracts numeric status and platform code without exposing messages', () => {
@@ -310,7 +312,7 @@ test('embeds images and file attachment annotations inside user and reply cards'
   assert.equal(single.body.elements[2].tag, 'img');
   assert.equal(single.body.elements[2].img_key, 'img_v3_1');
   assert.equal(single.body.elements[2].preview, true);
-  assert.match(single.body.elements[3].content, /附件（见回复话题）：`trace\.log`/);
+  assert.match(single.body.elements[3].content, /附件（见回复话题）：trace\.log/);
 
   const imageOnly = render('用户消息', '', [], undefined, {
     source: '用户消息',
@@ -341,5 +343,5 @@ test('embeds images and file attachment annotations inside user and reply cards'
   });
   assert.equal(five.body.elements[2].combination_mode, 'triple');
   assert.equal(five.body.elements[3].combination_mode, 'double');
-  assert.match(five.body.elements[4].content, /附件：`a\.txt`/);
+  assert.match(five.body.elements[4].content, /附件：a\.txt/);
 });

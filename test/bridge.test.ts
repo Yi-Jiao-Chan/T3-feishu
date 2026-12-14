@@ -2146,7 +2146,7 @@ test('embeds mirrored image attachments in the message card and sends file attac
   const imgNode = doc.body.elements.find((el: any) => el.tag === 'img');
   assert(imgNode, '图片应直接内嵌在卡片中');
   assert.equal(imgNode.preview, true);
-  assert(doc.body.elements.some((el: any) => el.tag === 'markdown' && String(el.content).includes('附件（见回复话题）：`debug.log`')));
+  assert(doc.body.elements.some((el: any) => el.tag === 'markdown' && String(el.content).includes('附件（见回复话题）：debug.log')));
 
   const sentList = [...f.feishu.sent.values()];
   assert.equal(sentList.filter(s => s.message.type === 'image').length, 0, '不应再发送独立的图片消息');

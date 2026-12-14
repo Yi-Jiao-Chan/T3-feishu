@@ -127,8 +127,10 @@ const panel = (title: string, content: string, expanded = false): Json => ({
 
 const EMAIL_RE = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
 
-export function maskEmails(text: string): string {
-  return text.includes('@') ? text.replace(EMAIL_RE, '$1<A>$2') : text;
+export function maskEmails(text: string, htmlEscape = false): string {
+  if (!text.includes('@')) return text;
+  const replacement = htmlEscape ? '$1&lt;A&gt;$2' : '$1<A>$2';
+  return text.replace(EMAIL_RE, replacement);
 }
 
 export function normalizeCardContent(content: string): string {
@@ -143,11 +145,16 @@ export function normalizeCardContent(content: string): string {
         // Mac's composer embeds local attachment references in its Markdown.
         // Feishu treats image URLs as image keys; the actual files are sent separately.
         let text = hasRef ? rewriteReferences(element.content, true) : element.content;
-        if (hasAt) text = maskEmails(text);
+        // 飞书 Markdown 会把未转义的 <A> 当成 HTML <a> 标签解析导致内容错乱，需用实体 &lt;A&gt;。
+        if (hasAt) text = maskEmails(text, true);
         changed ||= text !== element.content;
         element.content = text;
-      } else if ((element.tag === 'plain_text' || element.tag === 'lark_md') && typeof element.content === 'string' && hasAt) {
-        const text = maskEmails(element.content);
+      } else if (element.tag === 'lark_md' && typeof element.content === 'string' && hasAt) {
+        const text = maskEmails(element.content, true);
+        changed ||= text !== element.content;
+        element.content = text;
+      } else if (element.tag === 'plain_text' && typeof element.content === 'string' && hasAt) {
+        const text = maskEmails(element.content, false);
         changed ||= text !== element.content;
         element.content = text;
       } else if (element.tag === 'table' && Array.isArray(element.rows) && hasAt) {
@@ -155,7 +162,7 @@ export function normalizeCardContent(content: string): string {
           if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
           for (const [col, cell] of Object.entries(row as Json)) {
             if (typeof cell !== 'string') continue;
-            const text = maskEmails(cell);
+            const text = maskEmails(cell, true);
             if (text !== cell) {
               changed = true;
               (row as Json)[col] = text;
@@ -297,7 +304,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     elements.push(...bodyNodes);
     if (options.images?.length) elements.push(...imageElements(options.images));
     if (options.files?.length) {
-      const names = options.files.map(name => `\`${footerText(name.slice(0, 80))}\``).join('、');
+      const names = options.files.map(name => footerText(name.slice(0, 80))).join('、');
       const prefix = options.filesInThread ? '附件（见回复话题）：' : '附件：';
       elements.push({ tag: 'markdown', content: `<font color='grey'>${prefix}${names}</font>`, text_size: 'notation', margin: '0px' });
     }
