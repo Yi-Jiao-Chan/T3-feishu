@@ -23,9 +23,15 @@ test('uses the same footer layout for user messages and replies and keeps native
   assert.equal(reply.body.elements[0].content,'介绍如下');
   assert.equal(reply.body.elements[1].content,'> 第一段 &lt;at id=all&gt;&lt;/at&gt;<br><br>**第二段** A &gt; B');
   assert.equal(reply.body.elements[2].content,'```sh\n&gt; file\n```');
-  assert.deepEqual(input.body.elements.map((element:any)=>element.tag),['markdown','markdown','markdown','markdown']);
-  assert.equal(input.body.elements[0].content,"<text_tag color='wathet'>用户消息 · T3</text_tag>");
-  assert.equal(render('用户消息','handoff',[],undefined,{source:'侧聊回传 · T3'}).body.elements[0].content,"<text_tag color='purple'>侧聊回传 · T3</text_tag>");
+  assert.equal(input.body.padding,'0px');
+  assert.equal(input.body.elements[0].tag,'column_set');
+  assert.equal(input.body.elements[0].background_style,'blue-100');
+  const inputChildren=input.body.elements[0].columns[0].elements;
+  assert.deepEqual(inputChildren.map((element:any)=>element.tag),['markdown','markdown','markdown','markdown']);
+  assert.equal(inputChildren[0].content,"<text_tag color='wathet'>用户消息 · T3</text_tag>");
+  const handoff=render('用户消息','handoff',[],undefined,{source:'侧聊回传 · T3'});
+  assert.equal(handoff.body.elements[0].background_style,'purple-50');
+  assert.equal(handoff.body.elements[0].columns[0].elements[0].content,"<text_tag color='purple'>侧聊回传 · T3</text_tag>");
   assert.equal(reply.header,undefined);
   assert.equal(reply.body.elements.at(-1).content,
     "<font color='grey'>Agy · **4 Hydrogen** (Low) · 上下文 29.54K/1.05M (3%) · </font><at id=\"ou_recipient\"></at>");
@@ -37,7 +43,7 @@ test('uses the same footer layout for user messages and replies and keeps native
 test('Mac attachment references keep their labels without becoming invalid Feishu image keys', () => {
   const text='只回复 MAC_ATTACH_OK [说明 (1).txt](t3-context://v1/file/file_id) ![截图.png](t3-context://v1/image/image_id) [website](https://example.com) ![native](img_valid)';
   const doc=render('用户消息',text);
-  assert.equal(doc.body.elements[1].content,'只回复 MAC_ATTACH_OK 说明 (1).txt 截图.png [website](https://example.com) ![native](img_valid)');
+  assert.equal(doc.body.elements[0].columns[0].elements[1].content,'只回复 MAC_ATTACH_OK 说明 (1).txt 截图.png [website](https://example.com) ![native](img_valid)');
   const nested=render('需要回答','Question',[],undefined,{details:'![带\\]括号.png](t3-context://v1/image/image_id)'});
   assert.equal(nested.body.elements[2].elements[0].content,'带\\]括号.png');
   const normalized=JSON.stringify(doc);
