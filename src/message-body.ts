@@ -26,13 +26,13 @@ function markdownLines(content:string):{text:string;quoted:boolean;simpleQuote?:
   });
 }
 export const safeMarkdown = (content:string):string => markdownLines(content).map(line=>line.text).join('\n');
-export const markdown = (content: string, textSize = 'normal'): Json => ({tag:'markdown',content:safeMarkdown(content),text_size:textSize,margin:'0px'});
+export const markdown = (content: string, textSize = 'normal_v2'): Json => ({tag:'markdown',content:safeMarkdown(content),text_size:textSize,margin:'0px'});
 
 export function markdownBody(content:string):Json[] {
   const lines=markdownLines(content);
   const parts:Json[]=[];
   const push=(text:string)=>{
-    if(text.trim())parts.push({tag:'markdown',content:text,text_size:'normal',margin:'0px'});
+    if(text.trim())parts.push({tag:'markdown',content:text,text_size:'normal_v2',margin:'0px'});
   };
   const range=(start:number,end:number)=>lines.slice(start,end).map(line=>line.text).join('\n').replace(/^\n+|\n+$/g,'');
   let start=0;
@@ -190,8 +190,11 @@ function parseBody(text:string):{source:string;blocks:Block[]} {
     if(node.type==='code')return [codeBlock(source,node)];
     if(node.type==='heading'){
       const title=inlineSource(source,node.children);
-      if(title&&node.depth<=2&&headings++<6)return [{units:1,render:()=>markdown(title,'heading-2')}];
-      return [title?prose(`**${title}**`):prose(raw(source,node))];
+      if(!title)return [prose(raw(source,node))];
+      const bold=/^\*\*[\s\S]+\*\*$/.test(title.trim())?title:`**${title}**`;
+      // 仅一级标题使用 16px heading-3；二级及以下标题用加粗融入正文块，避免窄栏里字号突兀与标题悬空。
+      if(node.depth===1&&headings++<6)return [{units:1,render:()=>markdown(bold,'heading-3')}];
+      return [prose(bold)];
     }
     return [prose(raw(source,node))];
   });
@@ -256,7 +259,7 @@ export function paginateBody(text:string,measure:(elements:Json[],first:boolean)
     // A single oversized line cannot be split without breaking its Markdown.
     // Show an inert excerpt while the attachment carries the exact source.
     const excerpt=Array.from(body.source.trimStart().slice(0,1400)).slice(0,1000).join('').replace(/[\uD800-\uDBFF]$/u,'');
-    preview.push({tag:'div',text:{tag:'plain_text',content:`${excerpt}…`,text_size:'normal'},margin:'0px'});
+    preview.push({tag:'div',text:{tag:'plain_text',content:`${excerpt}…`,text_size:'normal_v2'},margin:'0px'});
   }
   return {pages:[preview],overflow:true};
 }

@@ -130,11 +130,13 @@ test('gives top-level headings and wide tables their own components while retain
   const {pages,overflow}=paginateBody(source,requestBytes,true);
   assert(!overflow);
   const parts=pages[0]!;
-  assert.equal(parts[0]?.text_size,'heading-2');
+  assert.equal(parts[0]?.text_size,'heading-3');
   assert.equal(parts[0]?.content,'**结果**');
   assert.equal(parts[1]?.content,'正文\n\n- 第一点\n- 第二点');
+  assert.equal(parts[1]?.text_size,'normal_v2');
   assert.equal(parts[2]?.content,'> 引用第一段<br><br>引用第二段');
-  assert.equal(parts[3]?.content,'详情');
+  assert.equal(parts[3]?.content,'**详情**');
+  assert.equal(parts[3]?.text_size,'normal_v2');
   const table=parts[4]!;
   assert.equal(table.tag,'table');
   assert.equal(table.row_height,'auto');
