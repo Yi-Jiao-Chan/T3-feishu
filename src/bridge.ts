@@ -930,7 +930,7 @@ export class Bridge {
         const old=existingMirror.get(`${key}:0`)?.created_at;
         if(message.replyPlacement==='pending'&&!old)continue;
         const run=message.runId?replyRuns.get(message.runId):undefined;
-        const footer=input?{source:message.sideChatHandoff?'侧聊回传 · T3':'用户消息 · T3',mention:undefined}:this.replyFooter(binding,message,run,managedGroup,run&&steered.get(run.id));
+        const footer=input?{source:message.sideChatHandoff?'侧聊回传':'用户消息',mention:undefined}:this.replyFooter(binding,message,run,managedGroup,run&&steered.get(run.id));
         if(footer.mention)footer.mention=this.pendingReplyMention(`${key}:0`,footer.mention,run?.completedAt);
         const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
         const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;

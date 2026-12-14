@@ -24,9 +24,9 @@ test('uses the same footer layout for user messages and replies and keeps native
   assert.equal(reply.body.elements[1].content,'> 第一段 &lt;at id=all&gt;&lt;/at&gt;<br><br>**第二段** A &gt; B');
   assert.equal(reply.body.elements[2].content,'```sh\n&gt; file\n```');
   assert.deepEqual(input.body.elements.map((element:any)=>element.tag),['markdown','markdown','markdown','markdown']);
-  assert.equal(input.body.elements[0].content,"<text_tag color='wathet'>用户消息 · T3</text_tag>");
-  const handoff=render('用户消息','handoff',[],undefined,{source:'侧聊回传 · T3'});
-  assert.equal(handoff.body.elements[0].content,"<text_tag color='purple'>侧聊回传 · T3</text_tag>");
+  assert.equal(input.body.elements[0].content,"<text_tag color='wathet'>用户消息</text_tag>");
+  const handoff=render('用户消息','handoff',[],undefined,{source:'侧聊回传'});
+  assert.equal(handoff.body.elements[0].content,"<text_tag color='purple'>侧聊回传</text_tag>");
   assert.equal(reply.header,undefined);
   assert.equal(reply.body.elements.at(-1).content,
     "<font color='grey'>Agy · **4 Hydrogen** (Low) · 上下文 29.54K/1.05M (3%) · </font><at id=\"ou_recipient\"></at>");

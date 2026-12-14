@@ -1413,7 +1413,7 @@ test('creates silent managed groups and only renames those groups when the threa
   await f.bridge.tick();
   assert.deepEqual(f.feishu.createdGroups,['📌 🤖 New task']);
   assert.equal(f.feishu.sent.size,1);
-  assert.match([...f.feishu.sent.values()][0]!.message.content,/用户消息 · T3/);
+  assert.match([...f.feishu.sent.values()][0]!.message.content,/<text_tag color='wathet'>用户消息<\/text_tag>/);
   assert(!f.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get('welcome:auto'));
   snap.thread.settled=true;
   f.t3.active.get('main')!.thread.title='Rename manually bound thread';
@@ -1898,7 +1898,7 @@ test('recovers a final reply waiting for a hidden input and anchors CoT to its s
   await f.restart();
   await f.bridge.tick();
   assert.deepEqual(order,['handoff','cot','complete','answer']);
-  assert.match(findSent(f.feishu,'Handoff content')!.message.content,/侧聊回传 · T3/);
+  assert.match(findSent(f.feishu,'Handoff content')!.message.content,/<text_tag color='purple'>侧聊回传<\/text_tag>/);
   assert.equal(f.t3.submissions.length,0);
   await f.bridge.tick();
   assert.equal(order.length,4);

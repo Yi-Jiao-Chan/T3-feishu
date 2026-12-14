@@ -213,7 +213,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       elements.push({ tag: 'markdown', content: taggedTitle(title), margin: '0px' });
     }
     if (input) {
-      const label = options.source || '用户消息 · T3';
+      const label = options.source || '用户消息';
       const color = label.startsWith('侧聊回传') ? 'purple' : 'wathet';
       elements.push({ tag: 'markdown', content: `<text_tag color='${color}'>${safe(label)}</text_tag>`, margin: '0px' });
     }
