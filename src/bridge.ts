@@ -3,7 +3,7 @@ import { relative, isAbsolute, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, splitText, subagentBoardCard, subagentCard, type CardImage } from './cards.js';
+import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type HelpTableSection } from './cards.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
@@ -12,19 +12,57 @@ import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort
 
 const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'stop', 'answer', 'btw', 'side']);
 
-const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n**飞书桥接指令**\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [首轮输入]` 弹出选择卡：选项目和模型（优先展示收藏）并填写首轮输入，确认后创建会话、提交首轮输入并绑定当前群；在话题里创建则绑定该话题，与群互不影响；私聊里创建会新建一个群承载会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/btw <问题>` 创建侧聊。已绑定会话在 T3 客户端发起的侧聊也会在这里生成话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
+const HELP_INTRO = 'T3 新建的主会话会自动建群，普通消息排队进入同一会话；本机可继续的子 Agent 拥有独立话题，可在状态卡下「回复话题」、审批和追加引导。';
 
-function shortSlashDesc(text?: string, limit = 56): string {
-  const flat = (text ?? '').replace(/\s+/gu, ' ').trim();
-  if (!flat) return '';
-  const chars = Array.from(flat);
-  return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : flat;
+const BRIDGE_HELP_ROWS: { cmd: string; desc: string }[] = [
+  { cmd: '`/sessions`', desc: '列出可绑定的 T3 会话' },
+  { cmd: '`/bind <会话 ID>`', desc: '将当前群或话题绑定到指定会话' },
+  { cmd: '`/new [项目] [输入]`', desc: '弹出选择卡新建会话并绑定此处（私聊会自动新建群）' },
+  { cmd: '`/btw <问题>`', desc: '创建侧聊话题，与主会话并行讨论（别名 `/side`）' },
+  { cmd: '`/stop`', desc: '停止当前执行轮次（子 Agent 话题内停止该任务）' },
+  { cmd: '`/status`', desc: '查看当前会话标题、运行状态与待处理请求数' },
+  { cmd: '`/answer <ID> <回答>`', desc: '以文字或 JSON 回答挂起的问题请求' },
+  { cmd: '`/notify at status`', desc: '查看你在所有会话的 @ 设置（发 `/help notify` 查看完整用法）' },
+  { cmd: '`@机器人 /allow @成员`', desc: '所有者授权群成员在当前群内使用机器人' },
+];
+
+// T3 常见斜杠指令的中文功能说明，避免直接截断英文 description 导致语义不清。
+const T3_SLASH_ZH: Record<string, string> = {
+  goal: '长任务模式：持续推进直到目标彻底完成',
+  compact: '压缩上下文：总结历史对话以释放上下文窗口',
+  plan: '规划模式：先做分步方案设计，对齐后再执行',
+  'grill-me': '方案拷问：通过多轮提问压测你的想法与设计',
+  schedule: '定时任务：设置一次性定时器或周期性巡检任务',
+  browser: '浏览器任务：调用浏览器搜索、访问或操作网页',
+  teamwork: '多 Agent 协作：组织团队并行推进复杂项目',
+  learn: '经验沉淀：复盘纠偏或复杂流程并固化为长期规则',
+  boost: '深度模式：多视角规划、深度思考与严格验证',
+  swarm: '蜂群并行：多 Agent 共享消息板并行拆分执行',
+  'code-review': '代码审查：并行审查分支、PR/MR 或提交改动',
+  research: '深度调研：基于一手资料调研并沉淀 Markdown 报告',
+  'diagnosing-bugs': '疑难排障：系统化定位复杂 Bug 与性能回退',
+  'push-mr': '推送 MR：提交代码、同步分支并创建/更新 MR',
+  'fix-issue': '修复 MR 问题：排查 CI 失败、评审意见或合并冲突',
+  model: '切换模型：更改当前会话使用的模型或推理档位',
+  clear: '清空对话：重置当前上下文，开始全新对话',
+  review: '代码评审：审查当前工作区或分支改动',
+};
+
+const T3_CORE_ORDER = ['goal', 'compact', 'plan', 'grill-me', 'schedule', 'browser', 'teamwork', 'learn', 'boost', 'swarm', 'code-review', 'research', 'diagnosing-bugs', 'push-mr', 'fix-issue'];
+
+function cleanSlashDesc(cmd: SlashCommand): string {
+  const key = cmd.name.toLowerCase();
+  if (T3_SLASH_ZH[key]) return T3_SLASH_ZH[key]!;
+  return (cmd.description ?? '').replace(/\s+/gu, ' ').trim() || '透传给 T3 执行';
 }
 
-function formatSlashCommandsSection(
+function buildHelpCard(
   providers: { instanceId: string; displayName: string; slashCommands?: SlashCommand[] }[],
   activeProvider?: string,
-): string {
+): PlatformMessage {
+  const sections: HelpTableSection[] = [
+    { title: '飞书桥接指令', rows: BRIDGE_HELP_ROWS },
+  ];
   const usable = (commands: SlashCommand[] | undefined) => {
     const seen = new Set<string>();
     return (commands ?? []).filter(cmd => {
@@ -34,51 +72,66 @@ function formatSlashCommandsSection(
       return true;
     });
   };
-  const renderLine = (cmd: SlashCommand) => {
-    const usage = cmd.hint ? `/${cmd.name} ${cmd.hint}` : `/${cmd.name}`;
-    const desc = shortSlashDesc(cmd.description);
-    return desc ? `\`${usage}\` ${desc}` : `\`${usage}\``;
+  const orderIndex = (name: string) => {
+    const idx = T3_CORE_ORDER.indexOf(name.toLowerCase());
+    return idx >= 0 ? idx : T3_CORE_ORDER.length;
   };
-  const splitCoreAndExtra = (commands: SlashCommand[]) => {
-    if (commands.length <= 12) return { core: commands, extra: [] as SlashCommand[] };
-    const core: SlashCommand[] = [];
-    const extra: SlashCommand[] = [];
-    for (const cmd of commands) {
-      const descLen = (cmd.description ?? '').replace(/\s+/gu, ' ').trim().length;
-      if (!cmd.name.includes(':') && descLen > 0 && descLen <= 100 && core.length < 12) core.push(cmd);
-      else extra.push(cmd);
-    }
-    return { core, extra };
+  const isCore = (cmd: SlashCommand) => {
+    const key = cmd.name.toLowerCase();
+    if (key in T3_SLASH_ZH) return true;
+    const descLen = (cmd.description ?? '').replace(/\s+/gu, ' ').trim().length;
+    return !cmd.name.includes(':') && descLen > 0 && descLen <= 100;
   };
+
+  let extraPanel: { title: string; content: string } | undefined;
+  let note: string | undefined;
 
   if (activeProvider) {
     const matched = providers.find(p => p.instanceId === activeProvider);
-    const commands = usable(matched?.slashCommands);
-    if (!matched) return '';
-    if (!commands.length) return `**T3 斜杠命令（${matched.displayName}）**\n当前引擎未上报可用斜杠命令。`;
-    const { core, extra } = splitCoreAndExtra(commands);
-    const lines = [`**T3 斜杠命令（${matched.displayName}）**`, ...core.map(renderLine)];
-    if (extra.length) {
-      const limit = 60;
-      const shown = extra.slice(0, limit).map(cmd => `\`/${cmd.name}\``).join(' ');
-      const suffix = extra.length > limit ? ` 等共 ${extra.length} 项` : '';
-      lines.push(`技能与扩展：${shown}${suffix}`);
+    if (matched) {
+      const commands = usable(matched.slashCommands);
+      const core = commands.filter(isCore).sort((a, b) => orderIndex(a.name) - orderIndex(b.name));
+      const coreNames = new Set(core.map(c => c.name.toLowerCase()));
+      const extra = commands.filter(c => !coreNames.has(c.name.toLowerCase()));
+      const tableCommands = core.length ? core.slice(0, 10) : commands.slice(0, 10);
+      if (tableCommands.length) {
+        sections.push({
+          title: `T3 常用斜杠指令（${matched.displayName}）`,
+          rows: tableCommands.map(cmd => ({ cmd: `\`/${cmd.name}\``, desc: cleanSlashDesc(cmd) })),
+        });
+      }
+      const overflowCore = core.slice(10);
+      const allExtra = [...overflowCore, ...extra];
+      if (allExtra.length) {
+        extraPanel = {
+          title: `展开其他已安装技能命令（共 ${allExtra.length} 项）`,
+          content: allExtra.map(cmd => `\`/${cmd.name}\``).join(' '),
+        };
+      }
+      note = '以上 T3 斜杠指令直接在群里发送即可透传给当前会话执行。';
     }
-    return lines.join('\n');
+  } else {
+    const merged = new Map<string, { cmd: SlashCommand; engines: string[] }>();
+    for (const provider of providers) {
+      for (const cmd of usable(provider.slashCommands)) {
+        if (!isCore(cmd)) continue;
+        const key = cmd.name.toLowerCase();
+        const existing = merged.get(key);
+        if (existing) existing.engines.push(provider.displayName);
+        else merged.set(key, { cmd, engines: [provider.displayName] });
+      }
+    }
+    const sorted = [...merged.values()].sort((a, b) => orderIndex(a.cmd.name) - orderIndex(b.cmd.name)).slice(0, 10);
+    if (sorted.length) {
+      sections.push({
+        title: 'T3 常用斜杠指令',
+        rows: sorted.map(({ cmd }) => ({ cmd: `\`/${cmd.name}\``, desc: cleanSlashDesc(cmd) })),
+      });
+      note = '具体可用指令随会话所用引擎而定，在已绑定会话中发送 /help 可查看当前会话完整列表。';
+    }
   }
 
-  const sections: string[] = [];
-  for (const provider of providers) {
-    const commands = usable(provider.slashCommands);
-    if (!commands.length) continue;
-    const { core, extra } = splitCoreAndExtra(commands);
-    const items = core.length ? core : commands.slice(0, 8);
-    const summary = items.map(cmd => `\`/${cmd.name}\``).join(' ');
-    const more = extra.length ? `（另有 ${extra.length} 项技能/扩展）` : '';
-    sections.push(`- **${provider.displayName}**：${summary}${more}`);
-  }
-  if (!sections.length) return '';
-  return ['**T3 斜杠命令（直接发送即可透传给 T3）**', ...sections, '在已绑定会话中发送 `/help` 可查看当前会话完整斜杠命令说明。'].join('\n');
+  return helpCard(HELP_INTRO, sections, extraPanel, note);
 }
 
 function managedGroupName(thread:ThreadInfo):string {
@@ -536,14 +589,13 @@ export class Bridge {
     }
   }
   private reply(row:Inbox,target:Target,text:string):void {this.store.stage(`reply:${row.id}`,target,card('T3 飞书',text));}
-  private async helpText(binding:Binding|undefined,threads:ThreadInfo[]):Promise<string>{
+  private async helpMessage(binding:Binding|undefined,threads:ThreadInfo[]):Promise<PlatformMessage>{
     try{
       const choices=await this.t3.sessionCreationChoices();
       const activeProvider=binding?threads.find(t=>t.id===binding.thread_id)?.provider:undefined;
-      const t3Section=formatSlashCommandsSection(choices.providers,activeProvider);
-      return t3Section?`${HELP}\n\n${t3Section}`:HELP;
+      return buildHelpCard(choices.providers,activeProvider);
     }catch{
-      return HELP;
+      return helpCard(HELP_INTRO,[{title:'飞书桥接指令',rows:BRIDGE_HELP_ROWS}]);
     }
   }
   private async handleMessage(row:Inbox,threads:ThreadInfo[]):Promise<void> {
@@ -601,7 +653,8 @@ export class Bridge {
     if(pendingOperation){await this.operation(row,JSON.parse(pendingOperation));return;}
     if(command==='/help'){
       const notify=args.length===1&&args[0]!.replace(/^\//,'')==='notify';
-      this.reply(row,target,notify?NOTIFY_HELP:await this.helpText(binding,threads));
+      if(notify)this.reply(row,target,NOTIFY_HELP);
+      else this.store.stage(`reply:${row.id}`,target,await this.helpMessage(binding,threads));
       this.store.state(row.id,'done');return;
     }
     if(command==='/notify'){

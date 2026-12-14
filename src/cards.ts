@@ -1,5 +1,53 @@
-import { markdown, markdownBody, safe, rewriteReferences } from './message-body.js';
+import { markdown, markdownBody, safe, safeMarkdown, rewriteReferences } from './message-body.js';
 import type { AnsweredRequest, Json, PlatformMessage, PendingRequest, Subagent, Target } from './types.js';
+
+export interface HelpTableSection {
+  title: string;
+  rows: { cmd: string; desc: string }[];
+}
+
+export function helpCard(
+  intro: string,
+  sections: HelpTableSection[],
+  extraPanel?: { title: string; content: string },
+  note?: string,
+): PlatformMessage {
+  const elements: Json[] = [];
+  if (intro.trim()) elements.push(markdown(intro));
+  for (const section of sections) {
+    if (!section.rows.length) continue;
+    elements.push({ tag: 'markdown', content: `**${safe(section.title)}**`, text_size: 'normal_v2', margin: '0px' });
+    elements.push({
+      tag: 'table',
+      page_size: Math.min(10, section.rows.length),
+      row_height: 'auto',
+      row_max_height: '300px',
+      header_style: { background_style: 'grey', text_align: 'left', bold: true, lines: 1 },
+      columns: [
+        { name: 'cmd', display_name: '指令', data_type: 'lark_md', width: 'auto' },
+        { name: 'desc', display_name: '功能说明', data_type: 'lark_md', width: 'auto' },
+      ],
+      rows: section.rows.map(row => ({
+        cmd: safeMarkdown(row.cmd),
+        desc: safeMarkdown(row.desc),
+      })),
+    });
+  }
+  if (extraPanel?.content.trim()) {
+    elements.push(panel(extraPanel.title, extraPanel.content, false));
+  }
+  if (note?.trim()) {
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${safe(note)}</font>`, text_size: 'notation', margin: '0px' });
+  }
+  return {
+    type: 'interactive',
+    content: normalizeCardContent(JSON.stringify({
+      schema: '2.0',
+      config: { update_multi: true, width_mode: 'default' },
+      body: { padding: '12px 12px', vertical_spacing: '8px', elements },
+    })),
+  };
+}
 
 export type CardImage = { key: string; name: string };
 type CardOptions = {

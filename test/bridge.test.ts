@@ -2184,21 +2184,24 @@ test('/help prints T3 slash commands separately for bound and unbound chats', as
     favorites: [],
   };
 
-  // 已绑定会话（默认 provider 为 antigravity）：只打印当前引擎的 T3 斜杠命令
+  // 已绑定会话（默认 provider 为 antigravity）：无胶囊 + 双表格 + 折叠技能面板
   await f.bridge.accept({ ...incoming('om_help_bound', '/help'), isPrivate: false, mentioned: true });
   await f.bridge.tick();
-  const boundHelp = findSent(f.feishu, 'T3 斜杠命令（Antigravity）');
-  assert(boundHelp, '已绑定会话应单独展示当前引擎的 T3 斜杠命令');
-  assert(boundHelp.message.content.includes('飞书桥接指令'));
-  assert(boundHelp.message.content.includes('`/goal`'));
-  assert(boundHelp.message.content.includes('技能与扩展：'));
+  const boundHelp = findSent(f.feishu, 'T3 常用斜杠指令（Antigravity）');
+  assert(boundHelp, '已绑定会话应单独展示当前引擎的 T3 常用斜杠指令表格');
+  const boundDoc = JSON.parse(boundHelp.message.content);
+  assert(!boundHelp.message.content.includes('<text_tag'), '/help 卡片不应带有顶部胶囊');
+  const tables = boundDoc.body.elements.filter((el: any) => el.tag === 'table');
+  assert.equal(tables.length, 2, '应包含飞书桥接指令和 T3 常用斜杠指令两张表格');
+  assert(boundHelp.message.content.includes('/btw'));
+  assert(boundHelp.message.content.includes('长任务模式'));
+  assert(boundDoc.body.elements.some((el: any) => el.tag === 'collapsible_panel' && el.header.title.content.includes('12 项')));
   assert(!boundHelp.message.content.includes('Should be filtered'));
 
-  // 未绑定会话（私聊）：汇总各已启用引擎的 T3 斜杠命令
+  // 未绑定会话（私聊）：双表格汇总常用 T3 斜杠指令
   await f.bridge.accept({ ...incoming('om_help_unbound', '/help'), chatId: 'oc_p2p_unbound', isPrivate: true });
   await f.bridge.tick();
-  const unboundHelp = findSent(f.feishu, 'T3 斜杠命令（直接发送即可透传给 T3）');
-  assert(unboundHelp, '未绑定会话应按引擎汇总 T3 斜杠命令');
-  assert(unboundHelp.message.content.includes('Antigravity'));
-  assert(unboundHelp.message.content.includes('Claude'));
+  const unboundHelp = findSent(f.feishu, '**T3 常用斜杠指令**');
+  assert(unboundHelp, '未绑定会话应展示 T3 常用斜杠指令表格');
+  assert(unboundHelp.message.content.includes('压缩上下文'));
 });
