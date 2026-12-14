@@ -212,8 +212,10 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     if (!reply && !input) {
       elements.push({ tag: 'markdown', content: taggedTitle(title), margin: '0px' });
     }
-    if (input && options.source?.startsWith('侧聊回传')) {
-      elements.push({ tag: 'markdown', content: `<text_tag color='purple'>${safe(options.source)}</text_tag>`, margin: '0px' });
+    if (input) {
+      const label = options.source || '用户消息 · T3';
+      const color = label.startsWith('侧聊回传') ? 'purple' : 'wathet';
+      elements.push({ tag: 'markdown', content: `<text_tag color='${color}'>${safe(label)}</text_tag>`, margin: '0px' });
     }
     elements.push(...(reply||input?(options.bodyElements?.length ? options.bodyElements : markdownBody(body)):[markdown(body)]));
     if (options.details) elements.push(panel('详情', options.details));
@@ -261,24 +263,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   } else if (buttons.length) {
     elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});
   }
-  const blueBubble = input && !elements.some(element => element.tag === 'table');
-  const bg = options.source?.startsWith('侧聊回传') ? 'purple-50' : 'blue-100';
-  const bodyElements = blueBubble ? [{
-    tag: 'column_set',
-    flex_mode: 'stretch',
-    background_style: bg,
-    margin: '0px',
-    columns: [{
-      tag: 'column',
-      width: 'weighted',
-      weight: 1,
-      background_style: bg,
-      padding: '12px 14px',
-      vertical_spacing: '6px',
-      elements,
-    }],
-  }] : elements;
-  return {type:'interactive',content:normalizeCardContent(JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},body:{padding:blueBubble?'0px':'12px 12px',vertical_spacing:'6px',elements:bodyElements}}))};
+  return {type:'interactive',content:normalizeCardContent(JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'6px',elements}}))};
 }
 export function answeredCard(request: AnsweredRequest): PlatformMessage {
   return card('已回答',request.questions.map(question=>{

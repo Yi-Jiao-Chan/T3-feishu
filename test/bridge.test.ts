@@ -1413,8 +1413,7 @@ test('creates silent managed groups and only renames those groups when the threa
   await f.bridge.tick();
   assert.deepEqual(f.feishu.createdGroups,['📌 🤖 New task']);
   assert.equal(f.feishu.sent.size,1);
-  assert.match([...f.feishu.sent.values()][0]!.message.content,/"background_style":"blue-100"/);
-  assert.match([...f.feishu.sent.values()][0]!.message.content,/Hello/);
+  assert.match([...f.feishu.sent.values()][0]!.message.content,/用户消息 · T3/);
   assert(!f.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get('welcome:auto'));
   snap.thread.settled=true;
   f.t3.active.get('main')!.thread.title='Rename manually bound thread';
