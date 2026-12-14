@@ -23,9 +23,11 @@ test('uses the same footer layout for user messages and replies and keeps native
   assert.equal(reply.body.elements[0].content,'介绍如下');
   assert.equal(reply.body.elements[1].content,'> 第一段 &lt;at id=all&gt;&lt;/at&gt;<br><br>**第二段** A &gt; B');
   assert.equal(reply.body.elements[2].content,'```sh\n&gt; file\n```');
-  assert.deepEqual(input.body.elements.map((element:any)=>element.tag),['markdown','markdown','markdown','hr','markdown']);
-  assert.deepEqual(input.body.elements.at(-2),reply.body.elements.at(-2));
-  assert.match(input.body.elements.at(-1).content,/用户消息 · T3/);
+  assert.deepEqual(input.body.elements.map((element:any)=>element.tag),['markdown','markdown','markdown']);
+  assert.equal(input.header.template,'wathet');
+  assert.equal(input.header.title.content,'用户消息 · T3');
+  assert.equal(render('用户消息','handoff',[],undefined,{source:'侧聊回传 · T3'}).header.template,'purple');
+  assert.equal(reply.header,undefined);
   assert.equal(reply.body.elements.at(-1).content,
     "<font color='grey'>Agy · **4 Hydrogen** (Low) · 上下文 29.54K/1.05M (3%) · </font><at id=\"ou_recipient\"></at>");
   const complex='> outer\n> > nested\n> ```sh\n> > file\n> ```';
