@@ -212,10 +212,8 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     if (!reply && !input) {
       elements.push({ tag: 'markdown', content: taggedTitle(title), margin: '0px' });
     }
-    if (input) {
-      const label = options.source || '用户消息 · T3';
-      const color = label.startsWith('侧聊回传') ? 'purple' : 'wathet';
-      elements.push({ tag: 'markdown', content: `<text_tag color='${color}'>${safe(label)}</text_tag>`, margin: '0px' });
+    if (input && options.source?.startsWith('侧聊回传')) {
+      elements.push({ tag: 'markdown', content: `<text_tag color='purple'>${safe(options.source)}</text_tag>`, margin: '0px' });
     }
     elements.push(...(reply||input?(options.bodyElements?.length ? options.bodyElements : markdownBody(body)):[markdown(body)]));
     if (options.details) elements.push(panel('详情', options.details));
@@ -269,13 +267,13 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     tag: 'column_set',
     flex_mode: 'stretch',
     background_style: bg,
-    margin: '0px',
+    margin: '-6px',
     columns: [{
       tag: 'column',
       width: 'weighted',
       weight: 1,
       background_style: bg,
-      padding: '12px 12px',
+      padding: '16px 18px',
       vertical_spacing: '6px',
       elements,
     }],
