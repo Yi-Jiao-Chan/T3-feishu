@@ -401,7 +401,7 @@ export class Bridge {
       if(Number(this.store.meta(`discoverRetry:${thread.id}`)??0)>Date.now())continue;
       try{
       const snap=await this.t3.snapshot(thread.id);
-      if(!snap.messages.some(m=>m.role==='user'))continue;
+      if(!snap.messages.some(m=>m.role==='user')&&!snap.cotRuns?.length)continue;
       const group=this.store.group(thread.id);
       // Platform group creation has a bounded idempotency window. Never blindly recreate an old unknown group.
       if(group.state==='needs-review')continue;

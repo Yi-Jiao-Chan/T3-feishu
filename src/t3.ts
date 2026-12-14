@@ -179,10 +179,13 @@ function toMessage(value:Json,threadId:string,sideChatParents:ReadonlyMap<string
   const id = string(value.id);
   if (!id || (value.role !== 'user' && value.role !== 'assistant')) return;
   // A side chat can explicitly send a user-facing input to its parent via
-  // MCP. Keep the lineage check so internal agent and workflow inputs stay hidden.
+  // MCP, and t3_thread_launch seeds a new top-level thread with an initial
+  // MCP prompt whose ID matches the thread ID. Keep other internal agent inputs hidden.
   const sideChatHandoff=value.role==='user'&&value.createdBy==='agent'&&value.creationSource==='mcp'&&
     sideChatParents.get(string(value.senderThreadId))===threadId;
-  if (value.role === 'user' && value.createdBy !== undefined && value.createdBy !== 'user' && !sideChatHandoff) return;
+  const mcpLaunchInput=value.role==='user'&&value.createdBy==='agent'&&value.creationSource==='mcp'&&
+    threadId.startsWith('mcp:launch:')&&id===threadId;
+  if (value.role === 'user' && value.createdBy !== undefined && value.createdBy !== 'user' && !sideChatHandoff && !mcpLaunchInput) return;
   return {
     id,
     role: value.role,
