@@ -40,6 +40,7 @@ export interface FeishuPort {
   download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array>;
   upload(kind: 'image' | 'file', bytes: Uint8Array, name: string): Promise<string>;
   isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean>;
+  isTopicGroup(chatId: string): Promise<boolean>;
   createCot(target: Target, origin?: string): Promise<CotMessage>;
   appendCot(message: CotMessage, events: CotEvent[]): Promise<void>;
   completeCot(message: CotMessage, reason: 'done' | 'error'): Promise<void>;
@@ -68,6 +69,7 @@ export interface ChatMessage {
 export interface Reasoning { id: string; runId?: string; text: string; createdAt: string; complete: boolean; detailOmitted?: true }
 export interface Question {
   id: string; text: string; options: string[]; multiple: boolean;
+  placeholder?: string; initialIndex?: number; defaultValue?: string;
 }
 export interface PendingRequest {
   id: string; runId?: string; kind: 'approval' | 'question'; title: string;
@@ -108,6 +110,12 @@ export interface ThreadSnapshot {
 export interface Submission {
   commandId: string; messageId: string; text: string; attachments: Attachment[];
 }
+export interface SessionChoices {
+  projects: { id: string; name: string }[];
+  providers: { instanceId: string; displayName: string; models: { slug: string; name: string; isDefault: boolean; effort?: { id: string; choices: { id: string; isDefault: boolean }[] } }[] }[];
+  favorites: { provider: string; model: string }[];
+  defaultSelection?: { instanceId: string; model: string };
+}
 export interface T3Port {
   connect(): Promise<void>;
   close(): Promise<void>;
@@ -123,7 +131,8 @@ export interface T3Port {
   removedQueueRuns(threadId: string, runIds: string[]): Promise<QueueRun[]>;
   respond(threadId: string, request: PendingRequest, response: {decision?: string; answers?: Record<string, string[]>}, commandId: string): Promise<void>;
   fork(threadId: string, newThreadId: string, commandId: string): Promise<void>;
-  create(projectId: string, threadId: string, title: string, provider: string, commandId: string): Promise<void>;
+  create(projectId: string, threadId: string, title: string, provider: string, commandId: string, model?: string, effort?: string): Promise<void>;
+  sessionCreationChoices(): Promise<SessionChoices>;
   onChange(listener: (threadId?: string) => void): () => void;
 }
 export class FeishuRateLimitError extends Error {}

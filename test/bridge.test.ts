@@ -75,12 +75,291 @@ test('bot allowlist binds identity, group, mention and expiry; commands remain h
   assert.equal(f.t3.submissions.length,1);
 });
 
+function formClick(sent: Sent, id: string, form: Record<string, unknown>, senderId = owner): CardClick {
+  const doc = JSON.parse(sent.message.content);
+  const fields = doc.body.elements.find((element: { tag?: string }) => element.tag === 'form').elements as { form_action_type?: string; name?: string }[];
+  const name = fields.find(element => element.form_action_type === 'submit')!.name;
+  return decodeCardClick({
+    header: { event_id: id, app_id: appId },
+    event: { operator: { open_id: senderId }, context: { open_chat_id: sent.target.chatId, open_message_id: sent.id },
+      action: { tag: 'button', name, form_value: form } },
+  }, appId)!;
+}
+
+test('/new posts a picker card; submitting it creates a session bound to the group', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('new-group','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh'});
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,0,'nothing is created before the card is submitted');
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  assert(cardSent,'picker card should be sent');
+  const doc=JSON.parse(cardSent.message.content);
+  const form=doc.body.elements.find((element:{tag?:string})=>element.tag==='form').elements as {tag?:string;name?:string;initial_index?:number;default_value?:string;placeholder?:{content:string};options?:{text:{content:string}}[]}[];
+  const project=form.find(e=>e.name==='q0')!;
+  const model=form.find(e=>e.name==='q1')!;
+  const effort=form.find(e=>e.name==='q2')!;
+  const firstInput=form.find(e=>e.name==='q3')!;
+  assert.deepEqual(project.options?.map(o=>o.text.content),['Project']);
+  assert.equal(project.initial_index,0,'single project is preselected');
+  assert.match(String(model.options?.[0]?.text.content),/^Agy · /);
+  assert.equal(model.initial_index,0,'default favorite model is preselected');
+  assert.deepEqual(effort.options?.map(o=>o.text.content),['默认','low','medium','high','xhigh']);
+  assert.equal(effort.initial_index,2,'the preselected model default level is preselected');
+  assert.equal(firstInput.default_value,undefined,'no default input for a bare /new');
+  assert.equal(firstInput.placeholder?.content,'发送给新会话的首轮任务');
+  await f.bridge.acceptClick(formClick(cardSent,'new-submit',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'修个Bug'}));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,1);
+  assert.equal(f.t3.creations[0]?.project,'project');
+  assert.equal(f.t3.creations[0]?.title,'修个Bug','the first input seeds the session title');
+  assert.equal(f.t3.creations[0]?.provider,'antigravity');
+  assert.equal(f.t3.creations[0]?.model,'gemini-4-neon');
+  assert.equal(f.t3.creations[0]?.effort,undefined,'the neutral option leaves the level unset');
+  assert.equal(f.t3.submissions.length,1,'the first input is dispatched to the new session');
+  assert.equal(f.t3.submissions[0]?.threadId,f.t3.creations[0]?.threadId);
+  assert.equal(f.t3.submissions[0]?.submission.text,'修个Bug');
+  assert.ok(f.feishu.updates.some(update=>update.id===cardSent.id&&update.message.content.includes('会话已创建')),
+    'the picker form is retired into a read-only confirmation');
+  const binding=f.store.target('oc_fresh');
+  assert.ok(binding,'group-level binding should exist');
+  assert.equal(binding.root_id,'');
+  assert.equal(binding.thread_id,f.t3.creations[0]?.threadId);
+});
+
+test('/new seeds the title from free text and preselects an explicit project id', async t => {
+  const f=fixture(t);
+  f.t3.choices.projects.push({id:'project-two',name:'Second'});
+  await f.bridge.accept({...incoming('new-explicit','/new project-two 显式标题'),isPrivate:false,mentioned:true,chatId:'oc_fresh3'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  const doc=JSON.parse(cardSent.message.content);
+  const form=doc.body.elements.find((element:{tag?:string})=>element.tag==='form').elements as {name?:string;initial_index?:number;default_value?:string;options?:{text:{content:string}}[]}[];
+  const project=form.find(e=>e.name==='q0')!;
+  const firstInput=form.find(e=>e.name==='q3')!;
+  assert.deepEqual(project.options?.map(o=>o.text.content),['Project','Second']);
+  assert.equal(project.initial_index,1,'explicit project id is preselected');
+  assert.equal(firstInput.default_value,'显式标题');
+  await f.bridge.acceptClick(formClick(cardSent,'explicit-submit',{q0:'option_1',q1:'option_0',q2:'option_0',q3:'显式标题'}));
+  await f.bridge.tick();
+  assert.deepEqual(f.t3.creations,[{project:'project-two',threadId:f.t3.creations[0]?.threadId,title:'显式标题',provider:'antigravity',model:'gemini-4-neon',effort:undefined}]);
+});
+
+test('/new offers every allowed project on the card instead of guessing', async t => {
+  const f=fixture(t);
+  f.t3.choices.projects.push({id:'project-two',name:'Second'});
+  await f.bridge.accept({...incoming('new-ambiguous','/new 随便'),isPrivate:false,mentioned:true,chatId:'oc_fresh4'});
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,0);
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  assert(cardSent.message.content.includes('Project')&&cardSent.message.content.includes('Second'));
+  await f.bridge.acceptClick(formClick(cardSent,'ambiguous-submit',{q0:'option_1',q1:'option_0',q2:'option_0',q3:'随便'}));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations[0]?.project,'project-two');
+});
+
+test('a picked reasoning level reaches the created session', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('new-effort','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh9'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  await f.bridge.acceptClick(formClick(cardSent,'effort-submit',{q0:'option_0',q1:'option_0',q2:'option_4',q3:'高强度任务'}));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations[0]?.effort,'xhigh');
+  assert.equal(f.t3.creations[0]?.model,'gemini-4-neon');
+});
+
+test('a picker card falls back to provider defaults when no model is favorited', async t => {
+  const f=fixture(t);
+  f.t3.choices.favorites=[];
+  await f.bridge.accept({...incoming('new-fallback','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh5'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  const doc=JSON.parse(cardSent.message.content);
+  const form=doc.body.elements.find((element:{tag?:string})=>element.tag==='form').elements as {name?:string;options?:{text:{content:string}}[]}[];
+  assert.match(String(form.find(e=>e.name==='q1')?.options?.[0]?.text.content),/^Agy · /);
+});
+
+test('resubmitting the same picker card reconciles to one session', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('new-twice','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh6'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  // Keep the pre-submission form: retiring the card removes it from the live message.
+  const beforeRetirement={...cardSent,message:{...cardSent.message,content:cardSent.message.content}};
+  await f.bridge.acceptClick(formClick(cardSent,'first-submit',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'A'}));
+  await f.bridge.tick();
+  assert.ok(f.feishu.updates.some(update=>update.id===cardSent.id&&update.message.content.includes('会话已创建')));
+  await f.bridge.acceptClick(formClick(beforeRetirement,'second-submit',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'B'}));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,1,'the shared draft ID keeps both submissions on one thread');
+  assert.equal(f.store.target('oc_fresh6')?.title,'A','the first submission wins');
+});
+
+test('a lost dispatch ACK for the first input retries through the card row', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('new-retry','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh10'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  f.t3.loseNextSendAck=true;
+  await f.bridge.acceptClick(formClick(cardSent,'retry-submit',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'重试任务'}));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,1);
+  assert.equal(f.t3.submissions.length,1,'the input reached T3 before the ACK was lost');
+  await f.bridge.tick();
+  await f.bridge.tick();
+  const binding=f.store.target('oc_fresh10');
+  assert.ok(binding,'the binding survives the retry');
+  assert.equal(f.t3.active.get(binding.thread_id)?.messages.filter(m=>m.text==='重试任务').length,1,
+    'the retry reconciles instead of duplicating the first input');
+});
+
+test('only the owner may submit the picker card', async t => {
+  const f=fixture(t);
+  f.bridge.config.feishu.allowedUsers.push('ou_member');
+  await f.bridge.accept({...incoming('new-member','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh7'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  await f.bridge.acceptClick(formClick(cardSent,'member-submit',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'x'},'ou_member'));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,0);
+});
+
+test('/new in a topic binds an independent session while the group keeps its own', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('new-topic','/new 话题任务'),isPrivate:false,mentioned:true,rootId:'om_topic'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  assert(cardSent.target.rootId==='om_topic','picker card lands in the topic');
+  await f.bridge.acceptClick(formClick(cardSent,'topic-submit',{q0:'option_0',q1:'option_0',q2:'option_3',q3:'话题任务'}));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,1);
+  const topicBinding=f.store.target(chat,'om_topic');
+  assert.ok(topicBinding,'topic binding should exist');
+  assert.equal(topicBinding.thread_id,f.t3.creations[0]?.threadId);
+  assert.equal(f.store.target(chat)?.thread_id,'main');
+});
+
+test('/new is rejected where the group or topic already has a session', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('new-bound-group','/new'),isPrivate:false,mentioned:true});
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,0);
+  const reply=[...f.feishu.sent.values()].find(sent=>sent.message.content.includes('当前位置已绑定会话'));
+  assert.ok(reply,'rejection reply should be sent');
+});
+
+test('a posted picker card settles its /new row so later ticks cannot re-reject it', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('new-settled','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh11'});
+  await f.bridge.tick();
+  const drafts=[...f.feishu.sent.values()].filter(sent=>sent.message.content.includes('新建 T3 会话'));
+  assert.equal(drafts.length,1);
+  const cardSent=drafts[0]!;
+  await f.bridge.acceptClick(formClick(cardSent,'settled-submit',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'任务'}));
+  await f.bridge.tick();
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.ok(![...f.feishu.sent.values()].some(sent=>sent.message.content.includes('已绑定会话')||sent.message.content.includes('请在未绑定')),
+    'settled rows must not produce rejection cards after the click');
+  assert.equal(f.t3.creations.length,1);
+});
+
+test('a topic group timeline message is its own topic root for /new and replies', async t => {
+  const f=fixture(t);
+  f.feishu.topicGroups=['oc_topicgroup'];
+  // Sending /new on the shared timeline opens a new topic; the message itself
+  // is that topic's root, so the session must bind by the message ID.
+  await f.bridge.accept({...incoming('om_timeline_root','/new'),isPrivate:false,mentioned:true,chatId:'oc_topicgroup'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  assert.equal(cardSent.target.rootId,'om_timeline_root','the timeline message itself becomes the topic root');
+  assert.ok(cardSent.message.content.includes('话题'),'the card describes a topic binding');
+  await f.bridge.acceptClick(formClick(cardSent,'topic-group-submit',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'话题任务'}));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,1);
+  assert.equal(f.store.target('oc_topicgroup','om_timeline_root')?.thread_id,f.t3.creations[0]?.threadId);
+  assert.equal(f.store.target('oc_topicgroup'),undefined,'the timeline itself stays unbound');
+  // A reply inside that topic routes to the same session as the topic root.
+  await f.bridge.accept({...incoming('topic-reply','继续'),isPrivate:false,mentioned:true,chatId:'oc_topicgroup',rootId:'om_timeline_root'});
+  await f.bridge.tick();
+  const sent=f.t3.submissions.find(s=>s.threadId===f.t3.creations[0]?.threadId&&s.submission.text.includes('继续'));
+  assert.ok(sent,'the topic reply reaches the session bound to the topic root');
+  // A second timeline /new opens another independent topic.
+  await f.bridge.accept({...incoming('om_second_root','/new'),isPrivate:false,mentioned:true,chatId:'oc_topicgroup'});
+  await f.bridge.tick();
+  const secondCard=[...f.feishu.sent.values()].find(sent=>sent.message.content.includes('新建 T3 会话'));
+  assert.ok(secondCard&&secondCard!==cardSent,'a fresh card is staged for the new topic');
+  assert.equal(secondCard?.target.rootId,'om_second_root');
+  assert.equal(f.t3.creations.length,1,'the first topic binding is untouched');
+});
+
+test('submitting a stale duplicate card gets an explicit expiry note', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('new-dup','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh12'});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  const beforeRetirement={...cardSent,message:{...cardSent.message}};
+  await f.bridge.acceptClick(formClick(cardSent,'dup-first',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'A'}));
+  await f.bridge.tick();
+  await f.bridge.acceptClick(formClick(beforeRetirement,'dup-second',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'B'}));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,1);
+  assert.ok([...f.feishu.sent.values()].some(sent=>sent.message.content.includes('这张卡片已失效')),
+    'the stale card gets an explicit note instead of silence');
+});
+
+test('a private /new opens a managed group instead of binding the chat', async t => {
+  const f=fixture(t);
+  const privateChat='oc_private_chat';
+  await f.bridge.accept({...incoming('new-private','/new 放疗问题'),chatId:privateChat});
+  await f.bridge.tick();
+  const cardSent=findSent(f.feishu,'新建 T3 会话')!;
+  assert(cardSent&&cardSent.target.chatId===privateChat,'picker card should be sent in the private chat');
+  assert(cardSent.message.content.includes('新建一个飞书群'),'the card explains the group plan');
+  await f.bridge.acceptClick(formClick(cardSent,'private-submit',{q0:'option_0',q1:'option_0',q2:'option_0',q3:'放疗问题'}));
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length,1);
+  assert.equal(f.feishu.createdGroups.length,1,'a managed group is created exactly once');
+  const threadId=f.t3.creations[0]!.threadId;
+  assert.equal(f.store.binding(threadId)?.chat_id,'oc_group_1','the session binds to the new group');
+  assert.equal(f.store.target(privateChat),undefined,'the private chat stays unbound');
+  const retired=[...f.feishu.sent.values()].find(sent=>sent.message.content.includes('会话已创建'));
+  assert.ok(retired&&retired.target.chatId===privateChat&&retired.message.content.includes('新群'),
+    'the private chat gets a pointer to the group');
+  assert.ok(f.t3.submissions.some(s=>s.threadId===threadId&&s.submission.text.includes('放疗问题')),
+    'the first input is dispatched');
+});
+
+test('unbound guidance mentions /new', async t => {
+  const f=fixture(t);
+  await f.bridge.accept({...incoming('unbound-hello','你好'),isPrivate:true,chatId:'oc_fresh8'});
+  await f.bridge.tick();
+  const reply=[...f.feishu.sent.values()].find(sent=>sent.message.content.includes('未绑定 T3 会话'));
+  assert.ok(reply,'guidance reply should be sent');
+  assert.ok(reply.message.content.includes('/new'),'guidance should mention /new');
+});
+
 class T3Stub implements T3Port {
   readonly active = new Map<string, ThreadSnapshot>([['main', thread('main')]]);
   readonly submissions: { threadId: string; submission: Submission }[] = [];
   readonly forks: { parent: string; child: string; commandId: string }[] = [];
   readonly responses: { threadId: string; requestId: string; decision?: string; answers?: Record<string,string[]> }[] = [];
   readonly downloaded: string[] = [];
+  readonly creations: { project: string; threadId: string; title: string; provider?: string; model?: string; effort?: string }[] = [];
+  readonly choices = {
+    projects: [{ id: 'project', name: 'Project' }],
+    providers: [{
+      instanceId: 'antigravity', displayName: 'Agy',
+      models: [
+        { slug: 'gemini-4-neon', name: 'Gemini 4 Neon', isDefault: true,
+          effort: { id: 'thought_level', choices: [{ id: 'low' }, { id: 'medium', isDefault: true }, { id: 'high' }, { id: 'xhigh' }] } },
+        { slug: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen', isDefault: false },
+      ],
+    }],
+    favorites: [{ provider: 'antigravity', model: 'gemini-4-neon' }],
+    defaultSelection: { instanceId: 'antigravity', model: 'gemini-4-neon' },
+  } satisfies import('../src/types.js').SessionChoices;
   loseNextSendAck = false;
   exposeSideChats = false;
 
@@ -137,7 +416,11 @@ class T3Stub implements T3Port {
     this.forks.push({ parent, child, commandId });
     if (!this.active.has(child)) this.active.set(child, thread(child, { parentId: parent, sideChat: true }));
   }
-  async create() { throw new Error('Unexpected T3 creation'); }
+  async create(project: string, threadId: string, title: string, provider?: string, _commandId?: string, model?: string, effort?: string) {
+    this.creations.push({ project, threadId, title, provider, model, effort });
+    if (!this.active.has(threadId)) this.active.set(threadId, thread(threadId, { title }));
+  }
+  async sessionCreationChoices() { return structuredClone(this.choices); }
   onChange() { return () => {}; }
 }
 
@@ -152,6 +435,7 @@ class FeishuStub implements FeishuPort {
   readonly reactions: {messageId:string;emoji?:string;removed?:string}[] = [];
   failGroupName?: string;
   loseNextSendAck = false;
+  topicGroups: readonly string[] = [];
   onMessage?: (value: Incoming) => Promise<void>;
 
   async start(onMessage: (value: Incoming) => Promise<void>) { this.onMessage = onMessage; }
@@ -195,6 +479,7 @@ class FeishuStub implements FeishuPort {
   async download(): Promise<Uint8Array> { throw new Error('Unexpected Feishu download'); }
   async upload(_kind:'image'|'file',_bytes:Uint8Array,_name:string) { return 'mock-resource'; }
   async isOwnerOnlyGroup() { return true; }
+  async isTopicGroup(chatId: string) { return this.topicGroups.includes(chatId); }
 }
 
 function fixture(testContext: TestContext, overrides: Partial<Config> = {}) {

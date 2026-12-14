@@ -15,6 +15,7 @@ import {
   type QueueAction,
   type QueueRun,
   type Reasoning,
+  type SessionChoices,
   type Subagent,
   type Submission,
   type T3Port,
@@ -65,6 +66,17 @@ const optional = (value: unknown): string | undefined => string(value) || undefi
 const source = { createdBy: 'user', creationSource: 'web' };
 const providerNames: Record<string,string> = {antigravity:'Agy',claudeAgent:'Claude Code',codex:'Codex'};
 const subagentStatuses = new Set<unknown>(['idle','pending','running','waiting','completed','failed','cancelled','interrupted']);
+// Harnesses name the reasoning-level descriptor differently; all are selects.
+const effortDescriptorIds = new Set(['effort', 'thought_level', 'variant']);
+function effortDescriptor(model: Json): { id: string; choices: { id: string; isDefault: boolean }[] } | undefined {
+  const descriptor = rows(record(model.capabilities).optionDescriptors)
+    .find(entry => string(entry.type) === 'select' && effortDescriptorIds.has(string(entry.id)));
+  if (!descriptor) return;
+  const choices = rows(descriptor.options)
+    .map(option => ({ id: string(option.id), isDefault: option.isDefault === true }))
+    .filter(choice => choice.id);
+  return choices.length ? { id: string(descriptor.id), choices } : undefined;
+}
 type ThreadHistory = {messages: Json[]; items: Json[]; subagents: Json[]};
 
 function toAttachment(value: Json): Attachment | undefined {
@@ -626,6 +638,33 @@ export class T3Client implements T3Port {
     });
   }
 
+  async sessionCreationChoices(): Promise<SessionChoices> {
+    await this.#shell();
+    const config = await this.#rpc('server.getConfig', {});
+    const providers = rows(config.providers).filter(entry => entry.enabled === true).map(entry => ({
+      instanceId: string(entry.instanceId),
+      displayName: string(entry.displayName) || string(entry.instanceId),
+      models: rows(entry.models).map(model => ({
+        slug: string(model.slug), name: string(model.name), isDefault: model.isDefault === true,
+        effort: effortDescriptor(model),
+      })).filter(model => model.slug),
+    })).filter(provider => provider.instanceId && provider.models.length);
+    const settings = record(config.settings);
+    const defaults = record(settings.defaultModelSelection);
+    return {
+      projects: [...this.#projects.values()].map(project => ({
+        id: string(project.id),
+        name: string(project.title) || string(record(project.repositoryIdentity).displayName),
+      })).filter(project => project.id),
+      providers,
+      favorites: rows(settings.favorites).map(favorite => ({
+        provider: string(favorite.provider), model: string(favorite.model),
+      })).filter(favorite => favorite.provider && favorite.model),
+      defaultSelection: string(defaults.instanceId) && string(defaults.model)
+        ? { instanceId: string(defaults.instanceId), model: string(defaults.model) } : undefined,
+    };
+  }
+
   async #historyProjection(path: string, threadId: string, snapshot: Json): Promise<ThreadHistory> {
     const first = optional(snapshot.historyCursor);
     if (snapshot.hasMoreHistory !== true || !first) {
@@ -1017,7 +1056,7 @@ export class T3Client implements T3Port {
     });
   }
 
-  async create(projectId: string, threadId: string, title: string, provider: string, commandId: string): Promise<void> {
+  async create(projectId: string, threadId: string, title: string, provider: string, commandId: string, model?: string, effort?: string): Promise<void> {
     if (!this.#projects.has(projectId)) await this.#shell();
     const project = this.#projects.get(projectId);
     if (!project) throw new T3Error('thread creation', 'unknown project');
@@ -1031,13 +1070,18 @@ export class T3Client implements T3Port {
     const instanceId = string(picked?.instanceId);
     if (!instanceId) throw new T3Error('thread creation', 'requested provider is not enabled');
     const models = rows(picked?.models);
-    const model = (selection.instanceId === instanceId ? string(selection.model) : '') ||
-      string(models.find(model => model.isDefault === true)?.slug) || string(models[0]?.slug);
+    if (!model || !models.some(entry => string(entry.slug) === model)) {
+      model = (selection.instanceId === instanceId ? string(selection.model) : '') ||
+        string(models.find(entry => entry.isDefault === true)?.slug) || string(models[0]?.slug);
+    }
     if (!model) throw new T3Error('thread creation', 'requested provider has no available model');
+    // Apply the requested reasoning level only when the chosen model offers it.
+    const descriptor = effort ? effortDescriptor(models.find(entry => string(entry.slug) === model) ?? {}) : undefined;
+    const level = descriptor?.choices.some(choice => choice.id === effort) ? { id: descriptor.id, value: effort } : undefined;
+    const base = selection.instanceId === instanceId && selection.model === model ? selection : { instanceId, model };
     await this.#rpc('orchestration.launchThread', {
       commandId, threadId, projectId, title, creationSource: 'web',
-      modelSelection: selection.instanceId === instanceId && selection.model === model
-        ? selection : { instanceId, model },
+      modelSelection: level ? { ...base, options: [level] } : base,
       runtimeMode: 'approval-required', interactionMode: 'default', workspaceStrategy: { type: 'root' },
     }, true);
   }

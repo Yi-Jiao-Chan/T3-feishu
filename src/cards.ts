@@ -101,10 +101,13 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       if (q.options.length) {
         fields.push({tag:q.multiple?'multi_select_static':'select_static',name:`q${i}`,required:true,width:'fill',
           placeholder:{tag:'plain_text',content:q.multiple?'请选择答案（可多选）':'请选择一个答案'},
+          ...(q.initialIndex!==undefined&&q.initialIndex>=0&&q.initialIndex<q.options.length?{initial_index:q.initialIndex}:{}),
           options:q.options.map((label,index)=>({text:{tag:'plain_text',content:label},value:`option_${index}`}))});
       } else {
         fields.push({tag:'input',name:`q${i}`,input_type:'multiline_text',required:true,width:'fill',
-          placeholder:{tag:'plain_text',content:'输入回答'},max_length:1000,rows:1,auto_resize:true,max_rows:4});
+          placeholder:{tag:'plain_text',content:q.placeholder??'输入回答'},
+          ...(q.defaultValue?{default_value:q.defaultValue}:{}),
+          max_length:1000,rows:1,auto_resize:true,max_rows:4});
       }
     });
     // Card 2.0 drops the legacy top-level value on form buttons. Match

@@ -182,7 +182,20 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
           result({ relativeUrl: '/api/assets/mock.signature/shot.png', expiresAt: 2000 });
           break;
         case 'server.getConfig':
-          result({ providers: [{ instanceId: 'agy-personal', driver: 'antigravity', enabled: true, models: [{ slug: 'fallback' }, { slug: 'default', isDefault: true }] },{instanceId:'claude-work',driver:'claudeAgent',enabled:true}] });
+          result({ providers: [
+            { instanceId: 'agy-personal', driver: 'antigravity', enabled: true, models: [
+              { slug: 'fallback' },
+              { slug: 'default', isDefault: true },
+              { slug: 'level', capabilities: { optionDescriptors: [
+                { id: 'unrelated', type: 'boolean' },
+                { id: 'thought_level', type: 'select', options: [{ id: 'low' }, { id: 'high', isDefault: true }] },
+              ] } },
+            ] },
+            { instanceId: 'claude-work', driver: 'claudeAgent', enabled: true },
+            { instanceId: 'codex-side', driver: 'codex', enabled: true, models: [{ slug: 'reasoner', capabilities: { optionDescriptors: [
+              { id: 'effort', type: 'select', options: [{ id: 'low' }, { id: 'xhigh' }] },
+            ] } }] },
+          ] });
           break;
         case 'orchestration.getTurnItem':
           if (payload.itemId !== 'thought' || Object.hasOwn(fullItems,'thought')) { result({ item: fullItems[String(payload.itemId)] }); break; }
@@ -218,6 +231,26 @@ async function collect(request: IncomingMessage): Promise<Buffer> {
   for await (const chunk of request) chunks.push(Buffer.from(chunk));
   return Buffer.concat(chunks);
 }
+
+test('sessionCreationChoices exposes reasoning levels and launchThread carries the picked one', async t => {
+  const { client, requests } = await mock(t);
+  const choices = await client.sessionCreationChoices();
+  assert.deepEqual(choices.providers[0]?.models[2]?.effort,
+    { id: 'thought_level', choices: [{ id: 'low', isDefault: false }, { id: 'high', isDefault: true }] });
+  assert.deepEqual(choices.providers[1]?.models[0]?.effort,
+    { id: 'effort', choices: [{ id: 'low', isDefault: false }, { id: 'xhigh', isDefault: false }] });
+  assert.equal(choices.providers[0]?.models[0]?.effort, undefined, 'models without a level select stay plain');
+  await client.create('project', 'thread-level', 'Title', 'agy-personal', 'cmd-level', 'level', 'high');
+  const launched = requests.filter(request => request.tag === 'orchestration.launchThread');
+  assert.deepEqual((launched[0] as { payload: { modelSelection: unknown } }).payload.modelSelection,
+    { instanceId: 'agy-personal', model: 'level', options: [{ id: 'thought_level', value: 'high' }] });
+  await client.create('project', 'thread-unsupported', 'Title', 'agy-personal', 'cmd-unsupported', 'level', 'ultrathink');
+  assert.deepEqual((requests.filter(request => request.tag === 'orchestration.launchThread').at(-1) as { payload: { modelSelection: unknown } }).payload.modelSelection,
+    { instanceId: 'agy-personal', model: 'level' }, 'a level the model lacks is dropped');
+  await client.create('project', 'thread-harness', 'Title', 'codex-side', 'cmd-harness', 'reasoner', 'xhigh');
+  assert.deepEqual((requests.filter(request => request.tag === 'orchestration.launchThread').at(-1) as { payload: { modelSelection: unknown } }).payload.modelSelection,
+    { instanceId: 'codex-side', model: 'reasoner', options: [{ id: 'effort', value: 'xhigh' }] }, 'each harness keeps its own descriptor id');
+});
 
 test('connects with a scoped ticket, normalizes history, and invalidates per-thread', async t => {
   const { client, paths, requests } = await mock(t);

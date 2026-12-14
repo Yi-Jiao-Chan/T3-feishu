@@ -629,6 +629,14 @@ export class FeishuGateway implements FeishuPort {
     return this.outputId(operation, result, `${kind}_key`);
   }
 
+  async isTopicGroup(chatId: string): Promise<boolean> {
+    const group = (await this.json('read group', {
+      method: 'GET', url: `${IM}/chats/${pathSegment(chatId)}`, params: { user_id_type: 'open_id' },
+    })).data;
+    // A topic group binds sessions per topic; its main timeline has no root id.
+    return object(group)?.chat_mode === 'topic';
+  }
+
   async isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean> {
     if (!identifier(senderId)) return false;
     const path = `${IM}/chats/${pathSegment(chatId)}`;

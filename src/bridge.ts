@@ -8,9 +8,9 @@ import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
+import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
 
-const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [标题]` 创建 T3 会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊。已绑定会话在 T3 客户端发起的侧聊也会在这里生成话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
+const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [首轮输入]` 弹出选择卡：选项目和模型（优先展示收藏）并填写首轮输入，确认后创建会话、提交首轮输入并绑定当前群；在话题里创建则绑定该话题，与群互不影响；私聊里创建会新建一个群承载会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊。已绑定会话在 T3 客户端发起的侧聊也会在这里生成话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
 
 function managedGroupName(thread:ThreadInfo):string {
   const title=thread.title.trim().replace(/^(?:(?:📌\s*)?🤖\s*)+/u,'')||'T3 会话';
@@ -63,6 +63,13 @@ const notificationKey=(outboxKey:string)=>`notification:${outboxKey}`;
 const replyMentionTag=/ · <\/font><at id="(ou_[\w-]+)"><\/at>$/;
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
 type TopicRoute = {threadId:string;parentId:string;title:string;cutoff:string;rootInputId?:string};
+type NewSessionDraft = {
+  projects:{id:string;name:string}[];
+  models:{instanceId:string;slug:string;label:string}[];
+  efforts:string[]; fields:string[]; rootId:string; draftId:string;
+  // A private chat cannot host a session; creation opens a managed group instead.
+  group?:true;
+};
 const desktopSideKey=(threadId:string)=>`desktop-side:${threadId}`;
 const managedTopicKey=(key:string)=>key.startsWith('subagent:')||key.startsWith('desktop-side:');
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
@@ -73,6 +80,7 @@ function heldQueueNote(snapshot?: ThreadSnapshot): string {
 export class Bridge {
   private readonly cot: CotDelivery;
   private readonly queue: QueueFeedback;
+  private readonly topicGroups=new Map<string,boolean>();
   private running = false;
   private timer?: ReturnType<typeof setInterval>;
   private unsubscribe?: () => void;
@@ -171,7 +179,7 @@ export class Bridge {
       }
       await this.discoverDesktopSides(threads);
       for(const binding of this.store.bindings()) {
-        try {await this.sync(binding)}catch(e){this.log('sync.deferred',{kind:errorCode(e)})}
+        try {await this.sync(binding)}catch(e){this.log('sync.deferred',{kind:errorCode(e),thread:binding.thread_id,detail:String((e as Error)?.message??'').slice(0,160)})}
       }
       await this.flush();
       this.store.setMeta('lastSuccessfulPoll',new Date().toISOString());
@@ -260,7 +268,12 @@ export class Bridge {
   }
   private reply(row:Inbox,target:Target,text:string):void {this.store.stage(`reply:${row.id}`,target,card('T3 飞书',text));}
   private async handleMessage(row:Inbox,threads:ThreadInfo[]):Promise<void> {
-    const m=JSON.parse(row.payload) as Incoming,target={chatId:m.chatId,rootId:m.rootId};
+    const m=JSON.parse(row.payload) as Incoming;
+    // A message on a topic group's timeline opens its own topic and arrives
+    // without a root; the message itself is that topic's root, so route and
+    // bind by it just like an explicit topic reply.
+    if(!m.rootId&&!m.isPrivate&&await this.isTopicGroup(m.chatId))m.rootId=m.id;
+    const target={chatId:m.chatId,rootId:m.rootId};
     let binding=this.store.target(m.chatId,m.rootId);
     if(!binding&&m.rootId){
       const topic=this.store.managedTopic(m.chatId,m.rootId);
@@ -324,14 +337,15 @@ export class Bridge {
       this.reply(row,target,'已绑定。此后输入和回复会双向同步，旧历史不会批量重发。');this.store.state(row.id,'done');return;
     }
     if(command==='/new'){
-      if(m.senderId!==this.config.feishu.ownerId||this.store.target(m.chatId,m.rootId)){this.reply(row,target,'请在未绑定的群或独立话题中创建。');this.store.state(row.id,'done');return;}
-      const project=args[0]??this.config.defaults.projectId;
-      if(!project || (this.config.discovery.projectIds.length&&!this.config.discovery.projectIds.includes(project))){this.reply(row,target,'请使用 /new <允许的项目 ID> [标题]。');this.store.state(row.id,'done');return;}
-      const id=stableId('new',row.id);
-      await this.operation(row,{kind:'create',project,id,title:args.slice(1).join(' ')||'飞书任务',target,createdAt:new Date().toISOString()});return;
+      if(m.senderId!==this.config.feishu.ownerId){this.store.state(row.id,'ignored');return;}
+      if(this.store.target(m.chatId,m.rootId)){this.reply(row,target,'当前位置已绑定会话，一个群或话题只绑定一个会话。');this.store.state(row.id,'done');return;}
+      await this.newSessionCard(row,target,m,args);
+      this.store.state(row.id,'done');
+      return;
     }
     if(!binding){
-      if(this.config.feishu.allowedUsers.includes(m.senderId))this.reply(row,target,'此处还未绑定 T3 会话。发送 /sessions 选择会话，再用 /bind <ID> 绑定。');
+      if(this.config.feishu.allowedUsers.includes(m.senderId))this.reply(row,target,
+        '此处还未绑定 T3 会话。发送 /new [首轮输入] 新建会话并绑定此处，或用 /sessions 查看后 /bind <ID> 绑定已有会话。');
       this.store.state(row.id,'done');return;
     }
     const snap=await this.t3.snapshot(binding.thread_id);
@@ -370,6 +384,65 @@ export class Bridge {
     const submission:Submission={commandId:stableId('command',row.id),messageId:stableId('message',row.id),text:text||'请查看附件。',attachments};
     this.store.prepare(row.id,binding.thread_id,submission);
     await this.dispatch({...row,thread_id:binding.thread_id},submission);
+  }
+  private async isTopicGroup(chatId:string):Promise<boolean>{
+    if(!this.topicGroups.has(chatId)){
+      try{this.topicGroups.set(chatId,await this.feishu.isTopicGroup(chatId));}
+      catch(e){this.log('topic-group.deferred',{kind:errorCode(e)});return false;}
+    }
+    return this.topicGroups.get(chatId)!;
+  }
+  private async newSessionCard(row:Inbox,target:Target,m:Incoming,args:string[]):Promise<void>{
+    const choices=await this.t3.sessionCreationChoices();
+    const allowed=this.config.discovery.projectIds;
+    const projects=allowed.length?choices.projects.filter(p=>allowed.includes(p.id)):choices.projects;
+    if(!projects.length){this.reply(row,target,'没有可用的 T3 项目。');return;}
+    // Offer favorites first; fall back to each provider's default model.
+    const providerById=new Map(choices.providers.map(provider=>[provider.instanceId,provider]));
+    const wantedModels=choices.favorites.length?choices.favorites:
+      choices.providers.flatMap(provider=>provider.models.filter(model=>model.isDefault)
+        .map(model=>({provider:provider.instanceId,model:model.slug})));
+    const seen=new Set<string>();
+    const models=wantedModels.flatMap(favorite=>{
+      const provider=providerById.get(favorite.provider),model=provider?.models.find(m=>m.slug===favorite.model);
+      const key=`${favorite.provider}/${favorite.model}`;
+      if(!provider||!model||seen.has(key))return[];
+      seen.add(key);
+      return [{instanceId:provider.instanceId,slug:model.slug,label:`${provider.displayName} · ${model.name||model.slug}`,
+        effort:model.effort}];
+    });
+    // Reasoning levels differ per harness and model; offer the union with a
+    // neutral default, then let the chosen model reject unsupported levels.
+    const rank=['low','medium','high','xhigh','max','ultrathink'];
+    const union=[...new Set(models.flatMap(model=>model.effort?.choices.map(choice=>choice.id)??[]))];
+    const efforts=[...rank.filter(id=>union.includes(id)),...union.filter(id=>!rank.includes(id))];
+    const explicit=projects.findIndex(p=>p.id===args[0]);
+    const projectPick=explicit>=0?explicit:projects.length===1?0:
+      projects.findIndex(p=>p.id===this.config.defaults.projectId);
+    const modelPick=models.findIndex(model=>choices.defaultSelection&&
+      model.instanceId===choices.defaultSelection.instanceId&&model.slug===choices.defaultSelection.model);
+    const defaultLevel=modelPick>=0?models[modelPick]?.effort?.choices.find(choice=>choice.isDefault)?.id:undefined;
+    const effortPick=defaultLevel?efforts.indexOf(defaultLevel)+1:0;
+    const firstInput=(explicit>=0?args.slice(1):args).join(' ').trim();
+    const questions:Question[]=[
+      {id:'project',text:'**项目**',options:projects.map(p=>p.name||p.id.slice(0,8)),multiple:false,
+        ...(projectPick>=0?{initialIndex:projectPick}:{})},
+      ...models.length?[{id:'model',text:'**模型**',options:models.map(model=>model.label),multiple:false,
+        ...(modelPick>=0?{initialIndex:modelPick}:{})} as Question]:[],
+      ...efforts.length?[{id:'effort',text:'**思考强度**',options:['默认',...efforts],multiple:false,
+        initialIndex:effortPick} as Question]:[],
+      {id:'firstInput',text:'**首轮输入**',options:[],multiple:false,
+        ...(firstInput?{defaultValue:firstInput}:{}),placeholder:'发送给新会话的首轮任务'},
+    ];
+    const draftId=stableId('new-draft',row.id);
+    const draft:NewSessionDraft={projects,models,efforts,
+      fields:['project',...models.length?['model']:[],...efforts.length?['effort']:[],'firstInput'],
+      rootId:m.rootId??'',draftId,...(m.isPrivate?{group:true as const}:{})};
+    const token=this.store.action('',m.chatId,draftId,{new:draft});
+    this.store.stage(`new-draft:${draftId}`,target,card('新建 T3 会话',
+      m.isPrivate?'将创建新的 T3 会话，并新建一个飞书群承载它；回复会同步到新群。':
+        `将创建新的 T3 会话并绑定当前${m.rootId?'话题':'群'}。`,
+      [{label:'创建会话',token}],questions));
   }
   private notificationDefaults(){
     return defaultNotificationPolicy(this.config.notifications?.timezone??DEFAULT_NOTIFICATION_TIMEZONE);
@@ -437,17 +510,35 @@ export class Bridge {
         this.reply(row,{chatId:incoming.chatId,rootId:incoming.rootId},text+heldQueueNote(latest));
       }else{
         if(!exists){
-          if(op.kind==='create')await this.t3.create(op.project,op.id,op.title,this.config.defaults.provider,stableId('create',row.id));
+          if(op.kind==='create')await this.t3.create(op.project,op.id,sessionTitle(op.firstInput),op.provider??this.config.defaults.provider,stableId('create',op.id),op.model,op.effort);
           else await this.t3.fork(op.threadId,op.id,stableId('fork',row.id));
         }
-        if(!this.store.binding(op.id))this.store.bind(op.id,op.target,op.kind==='create'?op.title:`侧聊：${op.question.slice(0,30)}`,op.createdAt);
-        if(op.kind==='create')this.reply(row,op.target,'会话已创建，可以发送任务。');
-        else{
-          const submission={commandId:stableId('side-send',row.id),messageId:stableId('side-message',row.id),text:op.question,attachments:[]};
-          this.store.prepare(row.id,op.id,submission);this.store.state(row.id,'pending');
-          // Sending has its own journal and read reconciliation; do not classify a failed read as a failed write.
-          await this.dispatch({...row,thread_id:op.id},submission);return;
+        const title=op.kind==='create'?sessionTitle(op.firstInput):`侧聊：${op.question.slice(0,30)}`;
+        let bound=op.target;
+        if(op.kind==='create'&&op.group&&!this.store.binding(op.id)){
+          // A private chat cannot host a session; open a managed group for it.
+          const group=this.store.group(op.id);
+          if(!group.chat_id){
+            if(group.state==='needs-review')throw new Error('group creation needs review');
+            this.store.groupState(op.id,'creating');
+            try{const chatId=await this.feishu.createGroup(this.config.feishu.ownerId,`📌 🤖 ${title}`,group.nonce);this.store.groupState(op.id,'created',chatId)}
+            catch(e){this.store.groupState(op.id,'unknown');throw e}
+            bound={chatId:this.store.group(op.id).chat_id!};
+          }else bound={chatId:group.chat_id};
         }
+        if(!this.store.binding(op.id))this.store.bind(op.id,bound,title,op.createdAt);
+        if(op.kind==='create'&&op.draftId){
+          // Retire the picker form so it cannot be submitted again.
+          this.store.stage(`new-draft:${op.draftId}`,op.target,card('会话已创建',
+            op.group?`${title}\n\n已在新群「📌 🤖 ${title}」中继续，回复会同步到该群。`:
+            `${title}\n\n首轮输入已提交，回复会继续同步到${op.target.rootId?'本话题':'本群'}。`));
+        }
+        const submission=op.kind==='create'
+          ?{commandId:stableId('create-send',op.id),messageId:stableId('create-message',op.id),text:op.firstInput,attachments:[]}
+          :{commandId:stableId('side-send',row.id),messageId:stableId('side-message',row.id),text:op.question,attachments:[]};
+        this.store.prepare(row.id,op.id,submission);this.store.state(row.id,'pending');
+        // Sending has its own journal and read reconciliation; do not classify a failed read as a failed write.
+        await this.dispatch({...row,thread_id:op.id},submission);return;
       }
       this.store.state(row.id,'done');
     }catch(e){if(!this.store.db.prepare('SELECT submission FROM inbox WHERE id=?').get(row.id)?.submission)this.store.state(row.id,e instanceof UncertainWriteError?'unknown':'failed');throw e}
@@ -457,10 +548,38 @@ export class Bridge {
     try{await this.t3.respond(threadId,req,response,stableId('respond',row.id));this.store.state(row.id,'done')}
     catch(e){this.store.state(row.id,e instanceof UncertainWriteError?'unknown':'failed');throw e}
   }
+  private async createNewSession(row:Inbox,click:CardClick,draft:NewSessionDraft):Promise<void>{
+    // Card-driven creation stays owner-only, matching the /new command.
+    if(click.senderId!==this.config.feishu.ownerId){this.store.state(row.id,'ignored');return;}
+    const option=(name:string)=>{
+      const value=click.form?.[`q${draft.fields.indexOf(name)}`];
+      return typeof value==='string'&&/^option_\d+$/.test(value)?Number(value.slice('option_'.length)):undefined;
+    };
+    const project=draft.projects[option('project')??-1];
+    const model=draft.models[option('model')??-1];
+    const effortIndex=option('effort');
+    const effort=effortIndex&&effortIndex>0?draft.efforts[effortIndex-1]:undefined;
+    const rawInput=click.form?.[`q${draft.fields.indexOf('firstInput')}`];
+    const firstInput=(typeof rawInput==='string'?rawInput:'').trim();
+    if(this.store.target(click.chatId,draft.rootId)){
+      // Another card already claimed this group or topic; say so instead of failing silently.
+      this.reply(row,{chatId:click.chatId,rootId:draft.rootId||undefined},'当前位置已绑定会话，这张卡片已失效。');
+      this.store.state(row.id,'done');return;
+    }
+    if(!project||!firstInput){this.store.state(row.id,'ignored');return;}
+    // The draft ID keeps every submission of the same card on one thread ID, so
+    // resubmitting or retrying a click reconciles instead of duplicating.
+    await this.operation(row,{kind:'create',project:project.id,id:stableId('new',draft.draftId),firstInput,
+      provider:model?.instanceId,model:model?.slug,effort,draftId:draft.draftId,...(draft.group?{group:true as const}:{}),
+      target:{chatId:click.chatId,rootId:draft.rootId||undefined},createdAt:new Date().toISOString()});
+  }
   private async handleClick(row:Inbox):Promise<void>{
+    // A card-driven create that already bound its thread retries only the send.
+    if(row.submission){await this.dispatch(row,JSON.parse(row.submission) as Submission);return;}
     const click=JSON.parse(row.payload) as CardClick,a=this.store.getAction(click.token);
     if(!a||a.chat_id!==click.chatId||Date.parse(a.expires_at)<Date.now()){this.store.state(row.id,'ignored');return;}
-    const action=JSON.parse(a.payload) as {decision?:string;question?:boolean;queue?:QueueAction};
+    const action=JSON.parse(a.payload) as {decision?:string;question?:boolean;queue?:QueueAction;new?:NewSessionDraft};
+    if(action.new){await this.createNewSession(row,click,action.new);return;}
     if(!action.queue&&this.store.deliveredId(`request:${a.thread_id}:${a.request_id}`)!==click.messageId){
       this.store.state(row.id,'ignored');return;
     }
@@ -814,7 +933,8 @@ export class Bridge {
     }
   }
 }
-type Mutation = {kind:'stop';threadId:string;runId:string} | {kind:'stop-subagent';threadId:string} | {kind:'create';project:string;id:string;title:string;target:Target;createdAt:string} | {kind:'side';threadId:string;id:string;question:string;target:Target;createdAt:string};
+type Mutation = {kind:'stop';threadId:string;runId:string} | {kind:'stop-subagent';threadId:string} | {kind:'create';project:string;id:string;firstInput:string;target:Target;createdAt:string;provider?:string;model?:string;effort?:string;draftId?:string;group?:true} | {kind:'side';threadId:string;id:string;question:string;target:Target;createdAt:string};
+const sessionTitle=(firstInput:string):string=>firstInput.slice(0,80).trim()||'飞书任务';
 export function decisionLabel(value:string):string{
   return ({accept:'允许一次',acceptForSession:'本会话允许',acceptAlways:'永久允许',decline:'拒绝',cancel:'取消'} as Record<string,string>)[value]??value;
 }

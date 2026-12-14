@@ -34,7 +34,18 @@ export class CotDelivery {
     if(!previous&&doc.status!=='inProgress'&&doc.createdAt<this.store.meta('nativeCotSince')!)return;
     const staged = (document: CotDocument) => ({key, messageIds: document.items.flatMap(item => item.messageId ?? [])});
     if(previous){
-      if(previous.chat_id!==target.chatId||previous.root_id!==(target.rootId??''))throw new Error('Native CoT target changed');
+      if(previous.chat_id!==target.chatId||previous.root_id!==(target.rootId??'')){
+        if(previous.cot_id||previous.message_id||previous.state==='fallback'){
+          // The thread was rebound to another group or topic after this stream
+          // was already delivered there. Freeze the stream where it lives
+          // instead of failing the whole thread sync forever; later runs open
+          // fresh streams at the new target.
+          return staged(JSON.parse(previous.document) as CotDocument);
+        }
+        // Nothing was delivered yet, so redirect the pending stream.
+        this.store.db.prepare('UPDATE cot_streams SET chat_id=?,root_id=? WHERE key=?')
+          .run(target.chatId,target.rootId??'',key);
+      }
       const old=JSON.parse(previous.document) as CotDocument;
       const items=new Map(old.items.map(item=>[item.id,item]));
       const confirmed=previous.confirmed?JSON.parse(previous.confirmed) as CotState:undefined;

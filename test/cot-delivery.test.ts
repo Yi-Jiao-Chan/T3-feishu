@@ -156,3 +156,29 @@ test('an omitted body recovered after closure gets one new native segment across
   assert(continuation.events.some(event=>event.event_type==='REASONING_MESSAGE_CONTENT'&&JSON.parse(event.content).delta==='complete reasoning'));
   assert(continuation.events.some(event=>event.event_type==='TOOL_CALL_RESULT'&&JSON.parse(event.content).content.includes('complete tool output')));
 });
+
+test('a rebinding after delivery freezes the old stream instead of failing sync',async t=>{
+  const f=fixture(t),{key}=f.delivery.stage(f.doc,f.target)!;
+  await f.delivery.flush();  // create + append delivered at the original target
+  const count=f.calls.length;
+  const moved={chatId:'oc_moved'};
+  f.doc.items[0]!.text='new delta after the move';
+  const staged=f.delivery.stage(f.doc,moved);
+  assert(staged,'staging must not throw after a rebinding');
+  const row=f.store.db.prepare('SELECT chat_id,document FROM cot_streams WHERE key=?').get(key)!;
+  assert.equal(row.chat_id,'oc_test','the delivered stream stays at its original target');
+  assert(!(row.document as string).includes('new delta after the move'),'the frozen stream absorbs no new deltas');
+  await f.delivery.flush();
+  assert.equal(f.calls.length,count,'no further native calls for the frozen stream');
+});
+
+test('an undelivered stream redirects to the rebound target',t=>{
+  const f=fixture(t),{key}=f.delivery.stage(f.doc,f.target)!;  // staged but not flushed
+  const moved={chatId:'oc_moved'};
+  f.doc.items[0]!.text='redirected delta';
+  const staged=f.delivery.stage(f.doc,moved);
+  assert(staged,'staging must not throw after a rebinding');
+  const row=f.store.db.prepare('SELECT chat_id,root_id,document FROM cot_streams WHERE key=?').get(key)!;
+  assert.equal(row.chat_id,'oc_moved','the pending stream follows the thread');
+  assert((row.document as string).includes('redirected delta'),'the redirected stream keeps absorbing deltas');
+});
