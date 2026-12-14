@@ -453,6 +453,16 @@ export class FeishuGateway implements FeishuPort {
     return this.outputId(operation, result, 'message_id');
   }
 
+  async sendDirect(openId: string, message: PlatformMessage, uuid: string): Promise<string> {
+    const operation = 'send direct message';
+    const content = message.type === 'interactive' ? normalizeCardContent(message.content) : message.content;
+    const result = await this.messageWrite(operation, {
+      method: 'POST', url: `${IM}/messages`, params: { receive_id_type: 'open_id' },
+      data: { receive_id: openId, msg_type: message.type, content, uuid },
+    });
+    return this.outputId(operation, result, 'message_id');
+  }
+
   async update(messageId: string, message: PlatformMessage): Promise<void> {
     if (message.type !== 'interactive') throw new Error('Feishu card update requires an interactive message');
     await this.messageWrite('update card', {

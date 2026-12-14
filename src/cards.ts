@@ -160,6 +160,8 @@ const titleTagColors: Record<string, string> = {
   '请求已结束': 'neutral',
   '输入未被接受': 'red',
   '附件暂未同步': 'red',
+  'T3 连接异常': 'red',
+  'T3 连接已恢复': 'green',
   '输入尚未确认': 'orange',
   'T3 飞书': 'turquoise',
   '已排队': 'orange',

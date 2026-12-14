@@ -120,12 +120,62 @@ export class Bridge {
     if(config.feishu.ownerId)this.store.setMeta('ownerId',config.feishu.ownerId);
     else if(owner){this.config.feishu.ownerId=owner;if(!this.config.feishu.allowedUsers.includes(owner))this.config.feishu.allowedUsers.push(owner);}
   }
+  private async notifyStartupAlert(fingerprint: string, title: string, detail: string): Promise<void> {
+    const ownerId = this.config.feishu.ownerId;
+    if (!ownerId || !this.feishu.sendDirect) return;
+    if (this.store.meta('startupAlertFingerprint') === fingerprint) return;
+    try {
+      await this.feishu.sendDirect(ownerId, card(title, detail), stableId('startup-alert', fingerprint));
+      this.store.setMeta('startupAlertFingerprint', fingerprint);
+      this.log('startup.alert.sent', { fingerprint });
+    } catch (e) {
+      this.log('startup.alert.failed', { kind: errorCode(e) });
+    }
+  }
+  private async clearStartupAlert(info: { version: string; environmentId: string }): Promise<void> {
+    const prev = this.store.meta('startupAlertFingerprint');
+    if (!prev) return;
+    this.store.setMeta('startupAlertFingerprint', '');
+    const ownerId = this.config.feishu.ownerId;
+    if (!ownerId || !this.feishu.sendDirect) return;
+    try {
+      await this.feishu.sendDirect(
+        ownerId,
+        card('T3 连接已恢复', `t3-feishu 已重新连接到本地 T3（版本 \`${info.version}\`），消息与会话同步已恢复。`),
+        stableId('startup-recovered', prev, String(Date.now())),
+      );
+      this.log('startup.alert.recovered');
+    } catch (e) {
+      this.log('startup.alert.recovery_failed', { kind: errorCode(e) });
+    }
+  }
   async start(): Promise<void> {
-    const info=await this.t3.info();
+    let info: { version: string; environmentId: string };
+    try {
+      info = await this.t3.info();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/expected orchestration protocol/i.test(msg)) {
+        await this.notifyStartupAlert(
+          `protocol:${msg}`,
+          'T3 连接异常',
+          `本地 T3 编排协议版本与当前 t3-feishu 不兼容，服务已暂停同步。\n\n- 原因：\`${msg}\`\n- 处理建议：请升级 t3-feishu 以适配新版 T3 协议（同一故障仅通知一次）。`,
+        );
+      }
+      throw e;
+    }
     const environment=this.store.meta('environmentId');
-    if(environment && environment!==info.environmentId) throw new Error('State belongs to another T3 environment');
+    if(environment && environment!==info.environmentId){
+      await this.notifyStartupAlert(
+        `env:${info.environmentId}`,
+        'T3 连接异常',
+        `本地 T3 环境标识与历史状态库不一致，服务已拒绝启动以防串群。\n\n- 历史环境：\`${environment}\`\n- 当前环境：\`${info.environmentId}\``,
+      );
+      throw new Error('State belongs to another T3 environment');
+    }
     this.store.setMeta('environmentId',info.environmentId);
     await this.t3.connect();
+    await this.clearStartupAlert(info);
     await this.feishu.start(m=>this.accept(m),c=>this.acceptClick(c));
     // 保留 threadId：单个会话的 T3 变更只增量同步该会话，整体变更才触发全量。
     this.unsubscribe=this.t3.onChange((threadId)=>{this.scheduleTick(threadId?'thread':'shell',threadId)});

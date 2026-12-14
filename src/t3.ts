@@ -431,8 +431,9 @@ export class T3Client implements T3Port {
     const data = await this.#json('/.well-known/t3/environment', 'environment', undefined, false);
     const environmentId = string(data.environmentId);
     const serverVersion = string(data.serverVersion) || 'unknown';
-    if (String(data.orchestrationProtocolVersion) !== protocol || !environmentId) {
-      throw new T3Error('environment', `expected orchestration protocol ${protocol}`);
+    const actualProtocol = data.orchestrationProtocolVersion === undefined ? 'unknown' : String(data.orchestrationProtocolVersion);
+    if (actualProtocol !== protocol || !environmentId) {
+      throw new T3Error('environment', `expected orchestration protocol ${protocol} (got protocol ${actualProtocol}, server ${serverVersion})`);
     }
     if (this.#identity && this.#identity.environmentId !== environmentId) {
       throw new T3Error('environment', 'server identity changed');

@@ -2097,3 +2097,33 @@ test('newly activated subagent topics sync their CoT immediately without waiting
   assert(f.feishu.cotEvents.some(event => event.content.includes('子任务实时思考')));
   await f.bridge.stop();
 });
+
+test('notifies owner once via direct message on protocol mismatch and sends recovery when reconnected', async t => {
+  const f = fixture(t);
+  const directMessages: Array<{ openId: string; message: PlatformMessage; uuid: string }> = [];
+  f.feishu.sendDirect = async (openId, msg, uuid) => {
+    directMessages.push({ openId, message: msg, uuid });
+    return `om_dm_${directMessages.length}`;
+  };
+  f.t3.info = async () => {
+    throw new Error('T3 environment: expected orchestration protocol 2 (got protocol 3, server 0.2.0)');
+  };
+
+  await assert.rejects(() => f.bridge.start(), /expected orchestration protocol 2/);
+  assert.equal(directMessages.length, 1);
+  assert.equal(directMessages[0]?.openId, owner);
+  assert(directMessages[0]?.message.content.includes('T3 连接异常'));
+  assert(directMessages[0]?.message.content.includes('got protocol 3'));
+
+  // 模拟 systemd 重启后再次失败：同一故障不重复刷屏。
+  await assert.rejects(() => f.bridge.start(), /expected orchestration protocol 2/);
+  assert.equal(directMessages.length, 1);
+
+  // 恢复兼容后重新启动成功：发送恢复通知并清除故障指纹。
+  f.t3.info = async () => ({ version: '0.2.0', environmentId: 'one-environment' });
+  await f.bridge.start();
+  await f.bridge.stop();
+  assert.equal(directMessages.length, 2);
+  assert(directMessages[1]?.message.content.includes('T3 连接已恢复'));
+  assert.equal(f.store.meta('startupAlertFingerprint'), '');
+});

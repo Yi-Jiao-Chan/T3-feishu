@@ -35,6 +35,7 @@ export interface FeishuPort {
   createGroup(ownerId: string, title: string, uuid: string): Promise<string>;
   renameGroup(chatId: string, title: string): Promise<void>;
   send(target: Target, message: PlatformMessage, uuid: string): Promise<string>;
+  sendDirect?(openId: string, message: PlatformMessage, uuid: string): Promise<string>;
   update(messageId: string, message: PlatformMessage): Promise<void>;
   addReaction(messageId: string, emoji: string): Promise<string>;
   deleteReaction(messageId: string, reactionId: string): Promise<void>;
