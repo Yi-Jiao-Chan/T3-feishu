@@ -26,7 +26,7 @@ test('uses the same footer layout for user messages and replies and keeps native
   assert.equal(input.body.padding,'0px');
   assert.equal(input.body.elements[0].tag,'column_set');
   assert.equal(input.body.elements[0].background_style,'blue-100');
-  assert.equal(input.body.elements[0].margin,'-6px');
+  assert.equal(input.body.elements[0].margin,'0px');
   const inputChildren=input.body.elements[0].columns[0].elements;
   assert.deepEqual(inputChildren.map((element:any)=>element.tag),['markdown','markdown','markdown']);
   assert.equal(inputChildren[0].content,'介绍如下');
