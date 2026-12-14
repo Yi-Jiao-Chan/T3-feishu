@@ -80,6 +80,27 @@ function effortDescriptor(model: Json): { id: string; choices: { id: string; isD
   return choices.length ? { id: string(descriptor.id), choices } : undefined;
 }
 type ThreadHistory = {messages: Json[]; items: Json[]; subagents: Json[]};
+type CachedProjection = { sequence: number; projection: Json; historyCursor?: string; hasMoreHistory: boolean };
+
+// Housekeeping events never touch the conversation projection; acknowledging
+// them in place must not wake the whole synchronization pipeline for nothing.
+const projectionNoise = new Set([
+  'node.created', 'node.updated', 'checkpoint.captured', 'checkpoint-scope.created',
+  'checkpoint-scope.updated', 'thread.visit-recorded', 'context-handoff.created', 'context-transfer.created',
+]);
+// Entity events that can be merged into the in-memory projection directly.
+const projectionCollections: Record<string, string> = {
+  'message.created': 'messages', 'message.updated': 'messages',
+  'turn-item.created': 'turnItems', 'turn-item.updated': 'turnItems',
+  'run.created': 'runs', 'run.updated': 'runs',
+  'run-attempt.created': 'attempts', 'run-attempt.updated': 'attempts',
+  'provider-thread.created': 'providerThreads', 'provider-thread.updated': 'providerThreads',
+  'provider-turn.created': 'providerTurns', 'provider-turn.updated': 'providerTurns',
+  'provider-session.created': 'providerSessions', 'provider-session.updated': 'providerSessions',
+  'subagent.created': 'subagents', 'subagent.updated': 'subagents',
+  'runtime-request.created': 'runtimeRequests', 'runtime-request.updated': 'runtimeRequests',
+  'runtime-request.resolved': 'runtimeRequests',
+};
 
 function toAttachment(value: Json): Attachment | undefined {
   const id = string(value.id);
@@ -342,6 +363,7 @@ export class T3Client implements T3Port {
   #projects = new Map<string, Json>();
   #sideChatParents = new Map<string,string>();
   #history = new Map<string, {cursor: string} & ThreadHistory>();
+  #projections = new Map<string, CachedProjection>();
   #itemBodies = new Map<string, { revision: string; item: Json }>();
   #providerLabels = new Map<string, string>();
   #modelLabels = new Map<string, string>();
@@ -479,6 +501,7 @@ export class T3Client implements T3Port {
     if (this.#heartbeat) clearInterval(this.#heartbeat);
     this.#heartbeat = undefined;
     this.#subscriptions.clear();
+    this.#projections.clear();
     this.#rejectPending();
     if (!this.#closed) this.#scheduleReconnect();
   }
@@ -505,6 +528,56 @@ export class T3Client implements T3Port {
 
   #notify(threadId?: string) {
     for (const listener of this.#listeners) listener(threadId);
+  }
+
+  #hasThreadSubscription(threadId: string): boolean {
+    return this.#socket?.readyState === WebSocket.OPEN &&
+      [...this.#subscriptions.values()].some(subscription => subscription.threadId === threadId);
+  }
+
+  #upsertProjectionRow(entry: CachedProjection, collection: string, payload: Json): void {
+    const list = rows(entry.projection[collection]);
+    const id = string(payload.id);
+    const index = list.findIndex(row => string(row.id) === id);
+    if (index >= 0) list[index] = payload;
+    else list.push(payload);
+    entry.projection[collection] = list;
+  }
+
+  // Merge one thread event into the cached projection. 'ignored' keeps the
+  // cached snapshot untouched and must not wake the synchronization loop;
+  // 'invalidate' drops the cache so the next snapshot() refetches from HTTP.
+  #applyThreadEvent(threadId: string, event: Json, sequence?: number): 'applied' | 'ignored' | 'invalidate' {
+    const type = string(event.type);
+    const entry = this.#projections.get(threadId);
+    if (projectionNoise.has(type)) {
+      if (entry && sequence !== undefined) entry.sequence = Math.max(entry.sequence, sequence);
+      return 'ignored';
+    }
+    if (type === 'checkpoint.rollback-requested') return 'invalidate';
+    if (!entry) return 'invalidate';
+    if (sequence !== undefined && sequence < entry.sequence) return 'invalidate';
+    const payload = record(event.payload);
+    if (type === 'thread.updated') {
+      entry.projection.thread = {...record(entry.projection.thread), ...payload};
+    } else {
+      const collection = projectionCollections[type];
+      if (!collection || !string(payload.id)) return 'invalidate';
+      this.#upsertProjectionRow(entry, collection, payload);
+      if (collection === 'turnItems') {
+        const visible = rows(entry.projection.visibleTurnItems);
+        const index = visible.findIndex(row => row.sourceThreadId === threadId && row.visibility === 'local' &&
+          string(record(row.item).id) === string(payload.id));
+        const existing = index >= 0 ? visible[index] : undefined;
+        if (existing) existing.item = payload;
+        else if (payload.threadId === threadId) {
+          visible.push({sourceThreadId: threadId, visibility: 'local', item: payload});
+        }
+        entry.projection.visibleTurnItems = visible;
+      }
+    }
+    if (sequence !== undefined) entry.sequence = Math.max(entry.sequence, sequence);
+    return 'applied';
   }
 
   #subscribe(threadId?: string) {
@@ -553,11 +626,32 @@ export class T3Client implements T3Port {
             if (subscription.threadId === undefined) this.#shellSequence = cursor;
             else this.#watchedThreads.set(subscription.threadId, cursor);
           }
-          if (subscription.threadId !== undefined &&
-            (value.kind === 'snapshot' || record(value.event).type === 'checkpoint.rollback-requested')) {
-            this.#history.delete(subscription.threadId);
+          if (subscription.threadId === undefined) {
+            if (value.kind !== 'synchronized' && value.kind !== 'cursor') invalidated = true;
+            continue;
           }
-          if (value.kind !== 'synchronized' && value.kind !== 'cursor') invalidated = true;
+          const threadId = subscription.threadId;
+          if (value.kind === 'snapshot') {
+            this.#history.delete(threadId);
+            const incoming = record(value.projection);
+            if (record(incoming.thread).id === threadId) {
+              this.#projections.set(threadId, {
+                sequence: typeof sequence === 'number' ? sequence : 0,
+                projection: incoming,
+                historyCursor: optional(value.historyCursor),
+                hasMoreHistory: value.hasMoreHistory === true,
+              });
+            }
+            invalidated = true;
+          } else if (value.kind === 'event') {
+            const event = record(value.event);
+            if (string(event.type) === 'checkpoint.rollback-requested') this.#history.delete(threadId);
+            const outcome = this.#applyThreadEvent(threadId, event, typeof sequence === 'number' ? sequence : undefined);
+            if (outcome === 'invalidate') this.#projections.delete(threadId);
+            if (outcome !== 'ignored') invalidated = true;
+          } else if (value.kind !== 'synchronized' && value.kind !== 'cursor') {
+            invalidated = true;
+          }
         }
         if (invalidated) this.#notify(subscription.threadId);
       }
@@ -566,6 +660,7 @@ export class T3Client implements T3Port {
       const subscription = this.#subscriptions.get(requestId);
       if (subscription) {
         this.#subscriptions.delete(requestId);
+        if (subscription.threadId !== undefined) this.#projections.delete(subscription.threadId);
         this.#notify(subscription.threadId);
         if (subscription.threadId === undefined) socket.terminate();
       }
@@ -772,11 +867,26 @@ export class T3Client implements T3Port {
 
   async snapshot(threadId: string): Promise<ThreadSnapshot> {
     const path = `/api/orchestration/threads/${encodeURIComponent(threadId)}`;
-    const data = await this.#json(`${path}/bounded`, 'thread snapshot');
+    // A live WebSocket subscription keeps an incrementally patched projection;
+    // reuse it instead of refetching the near-1MB bounded JSON every poll.
+    const cached = this.#hasThreadSubscription(threadId) ? this.#projections.get(threadId) : undefined;
+    const data = cached ? {
+      snapshotSequence: cached.sequence,
+      projection: cached.projection,
+      ...(cached.historyCursor === undefined ? {} : {historyCursor: cached.historyCursor}),
+      ...(cached.hasMoreHistory ? {hasMoreHistory: true} : {}),
+    } : await this.#json(`${path}/bounded`, 'thread snapshot');
     const sequence = number(data.snapshotSequence);
     const projection = record(data.projection);
     const rawThread = record(projection.thread);
     if (rawThread.id !== threadId) throw new T3Error('thread snapshot', 'missing thread');
+    if (!cached) {
+      this.#projections.set(threadId, {
+        sequence, projection,
+        historyCursor: optional(data.historyCursor),
+        hasMoreHistory: data.hasMoreHistory === true,
+      });
+    }
     if (!this.#watchedThreads.has(threadId)) this.#watchedThreads.set(threadId, sequence);
     this.#subscribe(threadId);
 

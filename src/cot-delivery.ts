@@ -11,6 +11,8 @@ interface Stream {
   message_id: string | null; cot_id: string | null;
 }
 
+interface CotItemRow { item_id: string; position: number; payload: string; hash: string }
+
 // Native CoT has no documented idempotency/readback cursor. Unknown mutations
 // remain quarantined; only a confirmed initial rejection permits card fallback.
 export class CotDelivery {
@@ -35,13 +37,58 @@ export class CotDelivery {
     return this.store.db.prepare('SELECT * FROM cot_streams WHERE key=?').get(key) as unknown as Stream | undefined;
   }
 
+  // cot_streams.document only stores lightweight metadata; item bodies live in
+  // cot_items so an incremental delta never re-serializes hundreds of KB.
+  private loadDocument(row: Stream): CotDocument {
+    const meta=JSON.parse(row.document) as CotDocument;
+    const rows=this.store.db.prepare('SELECT payload FROM cot_items WHERE stream_key=? ORDER BY position').all(row.key);
+    const items=rows.map(entry=>JSON.parse(String(entry.payload)) as CotItem);
+    if(items.length||!meta.items.length)return {...meta,items};
+    // Legacy rows from before the split keep their items inline. Migrate them
+    // once inside a transaction, then slim the stored document.
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try{
+      const insert=this.store.db.prepare('INSERT INTO cot_items(stream_key,item_id,position,payload,hash) VALUES(?,?,?,?,?)');
+      meta.items.forEach((item,position)=>{const payload=JSON.stringify(item);insert.run(row.key,item.id,position,payload,stableId(payload));});
+      this.store.db.prepare('UPDATE cot_streams SET document=? WHERE key=?').run(JSON.stringify({...meta,items:[]}),row.key);
+      this.store.db.exec('COMMIT');
+    }catch(error){this.store.db.exec('ROLLBACK');throw error;}
+    return meta;
+  }
+
+  // Computes the cot_items rows an incremental write must touch: brand-new
+  // items, moved positions, or changed payloads.
+  private diffItems(streamKey: string, items: CotItem[]): CotItemRow[] {
+    const current=new Map(this.store.db.prepare('SELECT item_id,position,hash FROM cot_items WHERE stream_key=?').all(streamKey)
+      .map(entry=>[String(entry.item_id),{position:Number(entry.position),hash:String(entry.hash)}]));
+    return items.map((item,position)=>{
+      const payload=JSON.stringify(item),hash=stableId(payload),prior=current.get(item.id);
+      return !prior||prior.position!==position||prior.hash!==hash?{item_id:item.id,position,payload,hash}:undefined;
+    }).filter((entry):entry is CotItemRow=>Boolean(entry));
+  }
+
+  private applyItems(streamKey: string, entries: CotItemRow[]): void {
+    const upsert=this.store.db.prepare(`INSERT INTO cot_items(stream_key,item_id,position,payload,hash) VALUES(?,?,?,?,?)
+      ON CONFLICT(stream_key, item_id) DO UPDATE SET position=excluded.position, payload=excluded.payload, hash=excluded.hash`);
+    for(const entry of entries)upsert.run(streamKey,entry.item_id,entry.position,entry.payload,entry.hash);
+  }
+
+  upsertItems(streamKey: string, items: CotItem[]): boolean {
+    const pending=this.diffItems(streamKey,items);
+    if(!pending.length)return false;
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try{this.applyItems(streamKey,pending);this.store.db.exec('COMMIT');}
+    catch(error){this.store.db.exec('ROLLBACK');throw error;}
+    return true;
+  }
+
   hasRun(threadId: string, runId: string): boolean {
     return Boolean(this.store.db.prepare('SELECT 1 FROM cot_streams WHERE key=?').get(stableId('cot',threadId,runId)));
   }
 
   progressMessageIds(threadId: string, runId: string): Set<string> {
     const stream=this.get(stableId('cot',threadId,runId));
-    return new Set(stream?(JSON.parse(stream.document) as CotDocument).items.flatMap(item=>item.messageId??[]):[]);
+    return new Set(stream?this.loadDocument(stream).items.flatMap(item=>item.messageId??[]):[]);
   }
 
   stage(doc: CotDocument, target: Target): {key: string; messageIds: string[]} | undefined {
@@ -61,13 +108,13 @@ export class CotDelivery {
           // was already delivered there. Freeze the stream where it lives
           // instead of failing the whole thread sync forever; later runs open
           // fresh streams at the new target.
-          return staged(JSON.parse(previous.document) as CotDocument);
+          return staged(this.loadDocument(previous));
         }
         // Nothing was delivered yet, so redirect the pending stream.
         this.store.db.prepare('UPDATE cot_streams SET chat_id=?,root_id=? WHERE key=?')
           .run(target.chatId,target.rootId??'',key);
       }
-      const old=JSON.parse(previous.document) as CotDocument;
+      const old=this.loadDocument(previous);
       const items=new Map(old.items.map(item=>[item.id,item]));
       const confirmed=previous.confirmed?JSON.parse(previous.confirmed) as CotState:undefined;
       const mergeItems = (): CotItem[] => {
@@ -92,23 +139,36 @@ export class CotDelivery {
         const merged={...doc,items:mergeItems()};
         const next=nextCotSegment(merged,confirmed,true);
         next.lastSteerMessageId=merged.steerMessageId;
-        this.store.db.prepare("UPDATE cot_streams SET state='ready',document=?,confirmed=?,message_id=NULL,cot_id=NULL,origin_id='' WHERE key=?")
-          .run(JSON.stringify(merged),JSON.stringify(next),key);
+        this.store.db.exec('BEGIN IMMEDIATE');
+        try{
+          this.applyItems(key,this.diffItems(key,merged.items));
+          this.store.db.prepare("UPDATE cot_streams SET state='ready',document=?,confirmed=?,message_id=NULL,cot_id=NULL,origin_id='' WHERE key=?")
+            .run(JSON.stringify({...merged,items:[]}),JSON.stringify(next),key);
+          this.store.db.exec('COMMIT');
+        }catch(error){this.store.db.exec('ROLLBACK');throw error;}
         return staged(merged);
       }
       doc={...doc,items:mergeItems()};
     }
-    const raw=JSON.stringify(doc);
-    this.store.db.prepare(`INSERT INTO cot_streams(key,thread_id,run_id,chat_id,root_id,document,created_at) VALUES(?,?,?,?,?,?,?)
-      ON CONFLICT(key) DO UPDATE SET document=excluded.document,
-      state=CASE WHEN cot_streams.document<>excluded.document AND cot_streams.state='active' THEN 'ready' ELSE cot_streams.state END`)
-      .run(key,doc.threadId,doc.runId,target.chatId,target.rootId??'',raw,new Date().toISOString());
+    // Metadata and item bodies go to their tables in one transaction; an
+    // unchanged document no longer masks item deltas, so the wake-up condition
+    // also considers whether any cot_items row was touched.
+    const pending=this.diffItems(key,doc.items);
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try{
+      this.applyItems(key,pending);
+      this.store.db.prepare(`INSERT INTO cot_streams(key,thread_id,run_id,chat_id,root_id,document,created_at) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(key) DO UPDATE SET document=excluded.document,
+        state=CASE WHEN cot_streams.state='active' AND (cot_streams.document<>excluded.document OR ?<>0) THEN 'ready' ELSE cot_streams.state END`)
+        .run(key,doc.threadId,doc.runId,target.chatId,target.rootId??'',JSON.stringify({...doc,items:[]}),new Date().toISOString(),pending.length?1:0);
+      this.store.db.exec('COMMIT');
+    }catch(error){this.store.db.exec('ROLLBACK');throw error;}
     if(previous?.state==='fallback')this.fallback(this.get(key)!);
     return staged(doc);
   }
 
   private fallback(row: Stream): void {
-    const doc=JSON.parse(row.document) as CotDocument;
+    const doc=this.loadDocument(row);
     const body=doc.items.map(item=>item.kind==='reasoning'?item.text??'':[
       `${item.title??'工具'} · ${item.status??'unknown'}`,
       item.input?'执行内容：\n'+item.input:'',item.output?'结果：\n'+item.output:'',
@@ -142,7 +202,7 @@ export class CotDelivery {
     for(const entry of rows){
       for(let step=0;step<6&&budget>0;step++){
         const row=this.get(String(entry.key));if(!row||row.state!=='ready')break;
-        const doc=JSON.parse(row.document) as CotDocument;
+        const doc=this.loadDocument(row);
         const state=row.confirmed?JSON.parse(row.confirmed) as CotState:undefined;
         let phase:string,pending:unknown,after:CotState|undefined=state;
         let origin: string | undefined;

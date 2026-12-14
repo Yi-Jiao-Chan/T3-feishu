@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { Store } from '../src/store.js';
+import { Store, stableId } from '../src/store.js';
 import { CotDelivery } from '../src/cot-delivery.js';
 import type { CotState } from '../src/cot.js';
-import { CotRejectedError, UncertainWriteError, type CotDocument, type CotEvent, type CotMessage, type FeishuPort } from '../src/types.js';
+import { CotRejectedError, UncertainWriteError, type CotDocument, type CotEvent, type CotItem, type CotMessage, type FeishuPort } from '../src/types.js';
 
 function fixture(t:TestContext){
   const dir=mkdtempSync(join(tmpdir(),'t3-native-cot-'));
@@ -181,8 +181,8 @@ test('new items or a resumed run reopen a closed stream as a fresh segment',asyn
   const deltas=continuation!.events.filter(event=>event.event_type==='REASONING_MESSAGE_CONTENT')
     .map(event=>JSON.parse(event.content).delta);
   assert.equal(deltas.join(''),'resumed work');
-  const row=f.store.db.prepare('SELECT document FROM cot_streams WHERE key=?').get(key)!;
-  assert.deepEqual((JSON.parse(String(row.document)) as CotDocument).items.map(item=>item.id),['thought','follow']);
+  const itemRows=f.store.db.prepare('SELECT item_id FROM cot_items WHERE stream_key=? ORDER BY position').all(key)!;
+  assert.deepEqual(itemRows.map(row=>String(row.item_id)),['thought','follow']);
   const count=f.calls.length;
   f.delivery.stage(f.doc,f.target);await f.delivery.flush();
   assert.equal(f.calls.length,count,'an idempotent restage emits nothing new');
@@ -230,9 +230,10 @@ test('a rebinding after delivery freezes the old stream instead of failing sync'
   f.doc.items[0]!.text='new delta after the move';
   const staged=f.delivery.stage(f.doc,moved);
   assert(staged,'staging must not throw after a rebinding');
-  const row=f.store.db.prepare('SELECT chat_id,document FROM cot_streams WHERE key=?').get(key)!;
+  const row=f.store.db.prepare('SELECT chat_id FROM cot_streams WHERE key=?').get(key)!;
   assert.equal(row.chat_id,'oc_test','the delivered stream stays at its original target');
-  assert(!(row.document as string).includes('new delta after the move'),'the frozen stream absorbs no new deltas');
+  assert(!f.store.db.prepare('SELECT 1 FROM cot_items WHERE stream_key=? AND instr(payload,?)>0').get(key,'new delta after the move'),
+    'the frozen stream absorbs no new deltas');
   await f.delivery.flush();
   assert.equal(f.calls.length,count,'no further native calls for the frozen stream');
 });
@@ -243,7 +244,50 @@ test('an undelivered stream redirects to the rebound target',t=>{
   f.doc.items[0]!.text='redirected delta';
   const staged=f.delivery.stage(f.doc,moved);
   assert(staged,'staging must not throw after a rebinding');
-  const row=f.store.db.prepare('SELECT chat_id,root_id,document FROM cot_streams WHERE key=?').get(key)!;
+  const row=f.store.db.prepare('SELECT chat_id,root_id FROM cot_streams WHERE key=?').get(key)!;
   assert.equal(row.chat_id,'oc_moved','the pending stream follows the thread');
-  assert((row.document as string).includes('redirected delta'),'the redirected stream keeps absorbing deltas');
+  assert(f.store.db.prepare('SELECT 1 FROM cot_items WHERE stream_key=? AND instr(payload,?)>0').get(key,'redirected delta'),
+    'the redirected stream keeps absorbing deltas');
+});
+
+test('legacy inline documents migrate into cot_items and slim their stream document',t=>{
+  const f=fixture(t);
+  const key=stableId('cot','thread','run');
+  const legacy:CotDocument={...f.doc,status:'completed',items:[
+    {id:'thought',kind:'reasoning',text:'legacy inline',complete:true,timestamp:Date.now()},
+    {id:'tool',kind:'tool',title:'Tool',status:'completed',output:'legacy output',timestamp:Date.now()}]};
+  // Simulate a row written by the pre-split storage format.
+  f.store.db.prepare('INSERT INTO cot_streams(key,thread_id,run_id,chat_id,root_id,document,created_at) VALUES(?,?,?,?,?,?,?)')
+    .run(key,'thread','run','oc_test','',JSON.stringify(legacy),new Date().toISOString());
+  f.reopen();
+  // A plain read already performs the migration.
+  assert.deepEqual([...f.delivery.progressMessageIds('thread','run')],[]);
+  const metaDoc=()=>String(f.store.db.prepare('SELECT document FROM cot_streams WHERE key=?').get(key)!.document);
+  assert.deepEqual((JSON.parse(metaDoc()) as CotDocument).items,[],'cot_streams.document is slimmed to items:[]');
+  const rows=f.store.db.prepare('SELECT item_id,position,payload FROM cot_items WHERE stream_key=? ORDER BY position').all(key);
+  assert.deepEqual(rows.map(row=>String(row.item_id)),['thought','tool']);
+  assert.equal((JSON.parse(String(rows[0]!.payload)) as CotItem).text,'legacy inline');
+  assert.equal((JSON.parse(String(rows[1]!.payload)) as CotItem).output,'legacy output');
+  // Staging the same snapshot afterwards stays merged and idempotent.
+  f.delivery.stage(legacy,f.target);
+  assert.equal(f.store.db.prepare('SELECT COUNT(*) AS n FROM cot_items WHERE stream_key=?').get(key)!.n,2);
+  assert.deepEqual((JSON.parse(metaDoc()) as CotDocument).items,[]);
+});
+
+test('staging keeps cot_streams.document lightweight and unchanged items stable',t=>{
+  const f=fixture(t);
+  const key=stableId('cot','thread','run');
+  const metaDoc=()=>String(f.store.db.prepare('SELECT document FROM cot_streams WHERE key=?').get(key)!.document);
+  const itemRows=()=>f.store.db.prepare('SELECT item_id,position,payload,hash FROM cot_items WHERE stream_key=? ORDER BY position').all(key);
+  f.delivery.stage(f.doc,f.target);
+  assert(!(metaDoc().includes('visible')),'the metadata never carries item bodies');
+  assert.deepEqual((JSON.parse(metaDoc()) as CotDocument).items,[]);
+  const before=itemRows();
+  f.doc.items.push({id:'follow',kind:'reasoning',text:'more work',complete:false,timestamp:Date.now()+5});
+  f.delivery.stage(f.doc,f.target);
+  const after=itemRows();
+  assert.deepEqual(after.map(row=>String(row.item_id)),['thought','follow']);
+  assert.deepEqual(after[0],before[0],'the unchanged item keeps its payload, hash and position');
+  assert((JSON.parse(String(after[1]!.payload)) as CotItem).text==='more work');
+  assert(!(metaDoc().includes('more work')),'appending an item still leaves the metadata lightweight');
 });

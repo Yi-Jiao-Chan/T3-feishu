@@ -30,6 +30,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS attachments(key TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS origins(message_id TEXT PRIMARY KEY,inbox_id TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cot_streams(key TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT NOT NULL,chat_id TEXT NOT NULL,root_id TEXT NOT NULL,origin_id TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,confirmed TEXT,state TEXT NOT NULL DEFAULT 'ready',phase TEXT,pending TEXT,message_id TEXT,cot_id TEXT,created_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS cot_items(stream_key TEXT NOT NULL,item_id TEXT NOT NULL,position INTEGER NOT NULL,payload TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(stream_key,item_id));
+      CREATE INDEX IF NOT EXISTS cot_items_stream_pos ON cot_items(stream_key, position);
     `);
     if(!this.db.prepare('PRAGMA table_info(bindings)').all().some(row=>row.name==='subagent_parent_id')){
       this.db.exec('ALTER TABLE bindings ADD COLUMN subagent_parent_id TEXT');

@@ -344,7 +344,7 @@ test('reads only authoritative resolved approval decisions and matches commands 
 test('loads omitted public tool bodies generically, retains real output and caches settled revisions',async t=>{
   const command={id:'cmd',threadId:'thread',runId:'r',type:'command_execution',status:'completed',input:'pwd',outputOmitted:true,updatedAt:time};
   const fullItems:Record<string,Json>={cmd:{...command,outputOmitted:false,output:'/workspace\n',exitCode:0}};
-  const {client,requests}=await mock(t,3000,'0.1.15',{
+  const {client,requests,push}=await mock(t,3000,'0.1.15',{
     turnItems:[command,
       {id:'read',threadId:'thread',runId:'r',type:'dynamic_tool',status:'completed',toolName:'Read',input:{file_path:'a.ts',api_key:'test-secret-value'},output:{text:'file contents'},nativeItemRef:{secret:'do not publish'}},
       {id:'patch',threadId:'thread',runId:'r',type:'file_change',status:'completed',fileName:'a.ts',diffStr:'-before\n+after'},
@@ -362,6 +362,15 @@ test('loads omitted public tool bodies generically, retains real output and cach
   await client.snapshot('thread');
   assert.equal(requests.filter(r=>r.tag==='orchestration.getTurnItem'&&(r.payload as Json).itemId==='cmd').length,1);
   command.updatedAt='2026-12-08T01:02:00Z';fullItems.cmd={...fullItems.cmd,updatedAt:command.updatedAt,output:'corrected output'};
+  // A live subscription serves snapshot() from the in-memory projection, so a
+  // remote change reaches it as a turn-item event instead of an HTTP refetch.
+  await waitFor(() => requests.some(request => request.tag === 'orchestration.subscribeThread'));
+  const subId = String(requests.find(request => request.tag === 'orchestration.subscribeThread')?.id);
+  const acksBefore = requests.filter(frame => frame._tag === 'Ack').length;
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 15, event: { type: 'turn-item.updated', payload: {...command, outputOmitted: true} } },
+  ] });
+  await waitFor(() => requests.filter(frame => frame._tag === 'Ack').length > acksBefore);
   assert.equal((await client.snapshot('thread')).cotRuns![0]!.items.find(i=>i.id==='cmd')?.output,'corrected output');
 });
 
@@ -735,4 +744,79 @@ test('mirrors a direct side-chat handoff from bounded history without exposing i
     ['historical','user',true],['current','user',true],
   ]);
   assert(snap.messages.filter(m=>m.sideChatHandoff).every(m=>m.text==='Delivered to parent'));
+});
+
+test('serves snapshots from the WebSocket projection cache and patches incremental events in place', async t => {
+  const { client, paths, requests, push } = await mock(t);
+  const changes: (string | undefined)[] = [];
+  client.onChange(threadId => changes.push(threadId));
+  const bounded = () => paths.filter(path => path.endsWith('/bounded')).length;
+  const threadChanges = () => changes.filter(id => id === 'thread').length;
+  const acks = () => requests.filter(frame => frame._tag === 'Ack').length;
+  await client.snapshot('thread');
+  await waitFor(() => requests.some(request => request.tag === 'orchestration.subscribeThread'));
+  const subId = String(requests.find(request => request.tag === 'orchestration.subscribeThread')?.id);
+  // The default subscribe reply carries a payload-less message.updated, which
+  // must have dropped the HTTP-seeded cache before the WS snapshot arrives.
+  await waitFor(() => acks() >= 2 && threadChanges() >= 1);
+  assert.equal(bounded(), 1);
+
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'snapshot', snapshotSequence: 20, projection: {
+      thread: { ...mainThread, worktreePath: '/worktree' },
+      runs: [{ id: 'r', status: 'running', ordinal: 3, modelSelection: { instanceId: 'claude-work' } }],
+      messages: [{ id: 'ws-msg', threadId: 'thread', role: 'assistant', text: 'before', streaming: true, runId: 'r', createdAt: time }],
+    }, hasMoreHistory: false },
+  ] });
+  await waitFor(() => acks() >= 3);
+  let snap = await client.snapshot('thread');
+  assert.equal(bounded(), 1, 'a live subscription must serve snapshot() from memory');
+  assert.equal(snap.sequence, 20);
+  assert.equal(snap.messages.find(message => message.id === 'ws-msg')?.text, 'before');
+
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 21, event: { type: 'message.updated', payload:
+      { id: 'ws-msg', threadId: 'thread', role: 'assistant', text: 'after', streaming: true, runId: 'r', createdAt: time } } },
+    { kind: 'event', sequence: 22, event: { type: 'turn-item.updated', payload:
+      { id: 'ws-item', threadId: 'thread', type: 'command_execution', status: 'running', runId: 'r', input: 'echo hi', ordinal: 5 } } },
+    { kind: 'event', sequence: 23, event: { type: 'run.updated', payload:
+      { id: 'r', status: 'running', ordinal: 3, modelSelection: { instanceId: 'claude-work' } } } },
+    { kind: 'event', sequence: 24, event: { type: 'thread.updated', payload: { title: 'Renamed' } } },
+  ] });
+  await waitFor(() => acks() >= 4);
+  snap = await client.snapshot('thread');
+  assert.equal(bounded(), 1, 'incremental events patch the projection without HTTP refetches');
+  assert.equal(snap.sequence, 24);
+  assert.equal(snap.messages.find(message => message.id === 'ws-msg')?.text, 'after');
+  assert.equal(snap.thread.title, 'Renamed');
+  assert.deepEqual(snap.progress, ['命令进行中']);
+  assert(snap.cotRuns?.[0]?.items.some(item =>
+    item.id === 'ws-item' && item.kind === 'tool' && item.title === '命令执行' && item.status === 'inProgress'));
+
+  // Housekeeping noise updates the cached sequence but must not wake onChange.
+  const noiseChanges = threadChanges();
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 25, event: { type: 'node.updated', payload: { id: 'node' } } },
+    { kind: 'event', sequence: 26, event: { type: 'thread.visit-recorded' } },
+  ] });
+  await waitFor(() => acks() >= 5);
+  assert.equal(threadChanges(), noiseChanges, 'noise events must not notify listeners');
+  assert.equal((await client.snapshot('thread')).sequence, 26);
+  assert.equal(bounded(), 1);
+
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 27, event: { type: 'mystery.event', payload: { id: 'x' } } },
+  ] });
+  await waitFor(() => acks() >= 6);
+  snap = await client.snapshot('thread');
+  assert.equal(bounded(), 2, 'unknown events invalidate the cache and refetch');
+  assert.equal(snap.sequence, 13);
+
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 28, event: { type: 'checkpoint.rollback-requested' } },
+  ] });
+  await waitFor(() => acks() >= 7);
+  snap = await client.snapshot('thread');
+  assert.equal(bounded(), 3, 'rollback requests invalidate the cache and refetch');
+  assert.equal(snap.sequence, 13);
 });
