@@ -2127,3 +2127,30 @@ test('notifies owner once via direct message on protocol mismatch and sends reco
   assert(directMessages[1]?.message.content.includes('T3 连接已恢复'));
   assert.equal(f.store.meta('startupAlertFingerprint'), '');
 });
+
+test('embeds mirrored image attachments in the message card and sends file attachments in its reply thread', async t => {
+  const f = fixture(t);
+  f.t3.active.get('main')!.messages.push(message('msg-mixed', 'user', '帮忙看下这张图和日志', {
+    attachments: [
+      { id: 'img-1', name: 'screen.png', mimeType: 'image/png', sizeBytes: 16, reference: {} },
+      { id: 'file-1', name: 'debug.log', mimeType: 'text/plain', sizeBytes: 32, reference: {} },
+    ],
+  }));
+
+  await f.bridge.tick();
+
+  const cardMsg = findSent(f.feishu, '帮忙看下这张图和日志');
+  assert(cardMsg, '用户消息卡片应已发出');
+  assert.deepEqual(cardMsg.target, { chatId: chat, rootId: undefined });
+  const doc = JSON.parse(cardMsg.message.content);
+  const imgNode = doc.body.elements.find((el: any) => el.tag === 'img');
+  assert(imgNode, '图片应直接内嵌在卡片中');
+  assert.equal(imgNode.preview, true);
+  assert(doc.body.elements.some((el: any) => el.tag === 'markdown' && String(el.content).includes('附件（见回复话题）：`debug.log`')));
+
+  const sentList = [...f.feishu.sent.values()];
+  assert.equal(sentList.filter(s => s.message.type === 'image').length, 0, '不应再发送独立的图片消息');
+  const fileMsg = sentList.find(s => s.message.type === 'file');
+  assert(fileMsg, '非图片文件应作为独立文件消息发出');
+  assert.deepEqual(fileMsg.target, { chatId: chat, rootId: cardMsg.id }, '非图片文件应回复到该用户消息卡片的话题中');
+});

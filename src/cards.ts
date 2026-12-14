@@ -1,10 +1,14 @@
 import { markdown, markdownBody, safe, rewriteReferences } from './message-body.js';
 import type { AnsweredRequest, Json, PlatformMessage, PendingRequest, Subagent, Target } from './types.js';
 
+export type CardImage = { key: string; name: string };
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
   model?: string; effort?: string; context?: string; mention?: string;
   bodyElements?: Json[];
+  images?: CardImage[];
+  files?: string[];
+  filesInThread?: boolean;
 };
 type CardButton = { label: string; token: string };
 
@@ -212,6 +216,50 @@ function buttonType(label: string): 'primary' | 'danger' | 'default' {
   return 'default';
 }
 
+function imageElements(images: CardImage[]): Json[] {
+  const nodes: Json[] = [];
+  let i = 0;
+  while (i < images.length) {
+    const remaining = images.length - i;
+    if (remaining === 1) {
+      const img = images[i]!;
+      nodes.push({
+        tag: 'img',
+        img_key: img.key,
+        alt: { tag: 'plain_text', content: img.name.slice(0, 100) || '图片' },
+        preview: true,
+        margin: '0px',
+      });
+      i += 1;
+    } else if (remaining === 2) {
+      nodes.push({
+        tag: 'img_combination',
+        combination_mode: 'double',
+        img_list: images.slice(i, i + 2).map(img => ({ img_key: img.key })),
+        margin: '0px',
+      });
+      i += 2;
+    } else if (remaining === 4) {
+      nodes.push({
+        tag: 'img_combination',
+        combination_mode: 'bisect',
+        img_list: images.slice(i, i + 4).map(img => ({ img_key: img.key })),
+        margin: '0px',
+      });
+      i += 4;
+    } else {
+      nodes.push({
+        tag: 'img_combination',
+        combination_mode: 'triple',
+        img_list: images.slice(i, i + 3).map(img => ({ img_key: img.key })),
+        margin: '0px',
+      });
+      i += 3;
+    }
+  }
+  return nodes;
+}
+
 export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
   const reply = title === 'T3 回复' || title === 'Agy / T3 回复' || title === 'T3 正在回复';
   const input = title === '用户消息';
@@ -242,7 +290,17 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       const color = label.startsWith('侧聊回传') ? 'purple' : 'wathet';
       elements.push({ tag: 'markdown', content: `<text_tag color='${color}'>${safe(label)}</text_tag>`, margin: '0px' });
     }
-    elements.push(...(reply||input?(options.bodyElements?.length ? options.bodyElements : markdownBody(body)):[markdown(body)]));
+    const hasAttachments = Boolean(options.images?.length || options.files?.length);
+    const bodyNodes = reply || input
+      ? (options.bodyElements?.length ? options.bodyElements : (text || !hasAttachments ? markdownBody(body) : []))
+      : [markdown(body)];
+    elements.push(...bodyNodes);
+    if (options.images?.length) elements.push(...imageElements(options.images));
+    if (options.files?.length) {
+      const names = options.files.map(name => `\`${footerText(name.slice(0, 80))}\``).join('、');
+      const prefix = options.filesInThread ? '附件（见回复话题）：' : '附件：';
+      elements.push({ tag: 'markdown', content: `<font color='grey'>${prefix}${names}</font>`, text_size: 'notation', margin: '0px' });
+    }
     if (options.details) elements.push(panel('详情', options.details));
     if (sideChat) {
       elements.push({ tag: 'hr', margin: '0px' });

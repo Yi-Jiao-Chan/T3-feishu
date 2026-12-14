@@ -3,7 +3,7 @@ import { relative, isAbsolute, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, splitText, subagentBoardCard, subagentCard } from './cards.js';
+import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, splitText, subagentBoardCard, subagentCard, type CardImage } from './cards.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
@@ -924,55 +924,82 @@ export class Bridge {
     const rootInputId=target.rootId?this.topicRoute(desktopSideKey(binding.thread_id))?.rootInputId:undefined;
     for(const message of snapshot.messages){
       if(message.createdAt<binding.cutoff||this.store.isOrigin(message.id))continue;
-      if(message.id!==rootInputId&&!commentary.has(message.id)){
-        const key=`message:${binding.thread_id}:${message.id}`;
+      const key=`message:${binding.thread_id}:${message.id}`;
+      const old=existingMirror.get(`${key}:0`)?.created_at;
+      const willStageBody=message.id!==rootInputId&&!commentary.has(message.id)&&!(message.replyPlacement==='pending'&&!old);
+      const legacyLayout=typeof old==='string'&&old<bodyLayoutSince;
+      const embedInCard=willStageBody&&!legacyLayout;
+      const cardImages:CardImage[]=[];
+      const cardFiles:string[]=[];
+      const deferredOutbox:{key:string;record:PlatformMessage;replyInCardThread:boolean}[]=[];
+      for(const attachment of message.attachments){
+        const attKey=stableId('out-file',binding.thread_id,message.id,attachment.id);
+        const outboxKey=`attachment:${attKey}`;
+        const standalone=Boolean(this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(outboxKey));
+        let cached=this.store.attachment(attKey);
+        if(!cached&&Number(this.store.meta(`attachmentRetry:${attKey}`)??0)<=Date.now()){
+          try{
+            const bytes=await this.t3.download(binding.thread_id,attachment,this.config.maxAttachmentBytes);
+            const kind=attachment.mimeType.startsWith('image/')&&bytes.byteLength<=10*1024*1024?'image':'file';
+            const resourceKey=await this.feishu.upload(kind,bytes,attachment.name);
+            const record={type:kind,content:JSON.stringify(kind==='image'?{image_key:resourceKey}:{file_key:resourceKey})};
+            this.store.cacheAttachment(attKey,record);cached=JSON.stringify(record);
+          }catch(e){
+            this.store.setMeta(`attachmentRetry:${attKey}`,String(Date.now()+300000));
+            const tooLarge=e instanceof Error&&/size limit|exceeds/i.test(e.message);
+            const limitMb=Math.round((this.config.maxAttachmentBytes/(1024*1024))*10)/10;
+            const detail=tooLarge
+              ?`附件「${attachment.name.slice(0,200)}」超过同步大小限制（当前上限 ${limitMb} MB）。请在 T3 打开原附件；其他消息会继续同步。`
+              :`附件「${attachment.name.slice(0,200)}」暂时无法读取或上传，稍后会自动重试。请在 T3 打开原附件；其他消息会继续同步。`;
+            deferredOutbox.push({key:`attachment-error:${attKey}`,record:card('附件暂未同步',detail),replyInCardThread:embedInCard&&!target.rootId});
+            this.log('attachment.deferred',errorFields(e));
+            continue;
+          }
+        }
+        if(!cached)continue;
+        const record=JSON.parse(cached) as PlatformMessage;
+        if(record.type==='image'&&embedInCard&&!standalone){
+          const imageKey=(JSON.parse(record.content) as {image_key?:string}).image_key;
+          if(imageKey){
+            cardImages.push({key:imageKey,name:attachment.name});
+            continue;
+          }
+        }
+        if(record.type==='file'&&embedInCard){
+          cardFiles.push(attachment.name);
+          deferredOutbox.push({key:outboxKey,record,replyInCardThread:!target.rootId});
+          continue;
+        }
+        deferredOutbox.push({key:outboxKey,record,replyInCardThread:false});
+      }
+      if(willStageBody){
         const input=message.role==='user';
-        const old=existingMirror.get(`${key}:0`)?.created_at;
-        if(message.replyPlacement==='pending'&&!old)continue;
         const run=message.runId?replyRuns.get(message.runId):undefined;
         const footer=input?{source:message.sideChatHandoff?'侧聊回传':'用户消息',mention:undefined}:this.replyFooter(binding,message,run,managedGroup,run&&steered.get(run.id));
         if(footer.mention)footer.mention=this.pendingReplyMention(`${key}:0`,footer.mention,run?.completedAt);
         const label=input?'用户消息':message.complete?'T3 回复':'T3 正在回复';
         const cotKey=!input&&message.runId?cotKeys.get(message.runId):undefined;
-        if(typeof old==='string'&&old<bodyLayoutSince){
+        if(legacyLayout){
           // Existing outbox indices keep their original 6,000-character boundaries.
           const parts=splitText(message.text);
           for(let i=0;i<parts.length;i++)this.store.stage(`${key}:${i}`,target,
             card(label,parts[i]!,[],undefined,{...footer,mention:i===0?footer.mention:undefined}),cotKey);
         }else{
-          // 已完成且已投递过的正文，内容和 footer 未变时跳过重复的分页、
+          // 已完成且已投递过的正文，内容、附件和 footer 未变时跳过重复的分页、
           // Markdown AST 解析与字节测量；有变化则重算并刷新签名缓存。
+          const bodyAttachments=cardImages.length||cardFiles.length
+            ?{images:cardImages,files:cardFiles,filesInThread:!target.rootId}:undefined;
           const stable=Boolean(input||message.complete)&&Boolean(existingMirror.get(`${key}:0`));
-          const sig=stable?JSON.stringify([message.text,label,footer,cotKey??'']):undefined;
+          const sig=stable?JSON.stringify([message.text,label,footer,cotKey??'',bodyAttachments??null]):undefined;
           if(sig===undefined||this.bodyStageCache.get(key)!==sig){
-            await this.stageBody(key,target,message.text,Boolean(input||message.complete),label,footer,cotKey);
+            await this.stageBody(key,target,message.text,Boolean(input||message.complete),label,footer,cotKey,bodyAttachments);
             if(sig!==undefined)this.rememberBodyStage(key,sig);
           }
         }
       }
-      for(const attachment of message.attachments){
-        const key=stableId('out-file',binding.thread_id,message.id,attachment.id);
-        if(Number(this.store.meta(`attachmentRetry:${key}`)??0)>Date.now())continue;
-        try{
-        let cached=this.store.attachment(key);
-        if(!cached){
-          const bytes=await this.t3.download(binding.thread_id,attachment,this.config.maxAttachmentBytes);
-          const kind=attachment.mimeType.startsWith('image/')&&bytes.byteLength<=10*1024*1024?'image':'file';
-          const resourceKey=await this.feishu.upload(kind,bytes,attachment.name);
-          const record={type:kind,content:JSON.stringify(kind==='image'?{image_key:resourceKey}:{file_key:resourceKey})};
-          this.store.cacheAttachment(key,record);cached=JSON.stringify(record);
-        }
-        this.store.stage(`attachment:${key}`,target,JSON.parse(cached));
-        }catch(e){
-          this.store.setMeta(`attachmentRetry:${key}`,String(Date.now()+300000));
-          const tooLarge=e instanceof Error&&/size limit|exceeds/i.test(e.message);
-          const limitMb=Math.round((this.config.maxAttachmentBytes/(1024*1024))*10)/10;
-          const detail=tooLarge
-            ?`附件「${attachment.name.slice(0,200)}」超过同步大小限制（当前上限 ${limitMb} MB）。请在 T3 打开原附件；其他消息会继续同步。`
-            :`附件「${attachment.name.slice(0,200)}」暂时无法读取或上传，稍后会自动重试。请在 T3 打开原附件；其他消息会继续同步。`;
-          this.store.stage(`attachment-error:${key}`,target,card('附件暂未同步',detail));
-          this.log('attachment.deferred',errorFields(e));
-        }
+      for(const item of deferredOutbox){
+        const afterKey=willStageBody?`${key}:0`:undefined;
+        this.store.stage(item.key,target,item.record,undefined,afterKey,item.replyInCardThread);
       }
     }
     const priorRun=this.store.meta(`activeRun:${binding.thread_id}`);
@@ -1097,12 +1124,15 @@ export class Bridge {
   private async stageBody(
     key:string,target:Target,text:string,complete:boolean,label:string,
     footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'mention'>&{source?:string},cotKey?:string,
+    attachments?:{images:CardImage[];files:string[];filesInThread:boolean},
   ):Promise<void>{
-    const build=(elements:Json[],first:boolean)=>card(label,'',[],undefined,{
+    const build=(elements:Json[],first:boolean,last:boolean)=>card(label,'',[],undefined,{
       ...footer,mention:first?footer.mention:undefined,bodyElements:elements,
+      ...(last&&attachments?.images.length?{images:attachments.images}:{}),
+      ...(last&&attachments?.files.length?{files:attachments.files,filesInThread:attachments.filesInThread}:{}),
     });
     const measure=(elements:Json[],first:boolean)=>Buffer.byteLength(JSON.stringify(
-      feishuSendBody(target,build(elements,first),'00000000-0000-4000-8000-000000000000'),
+      feishuSendBody(target,build(elements,first,true),'00000000-0000-4000-8000-000000000000'),
     ));
     const {pages,overflow}=paginateBody(text,measure,complete);
     const file=overflow&&complete?await this.fullBodyFile(key,text):undefined;
@@ -1112,7 +1142,7 @@ export class Bridge {
       pages[0]!.push(markdown(note,'notation'));
     }
     for(const [index,elements] of pages.entries()){
-      this.store.stage(`${key}:${index}`,target,build(elements,index===0),cotKey,
+      this.store.stage(`${key}:${index}`,target,build(elements,index===0,index===pages.length-1),cotKey,
         index>0?`${key}:${index-1}`:undefined);
     }
     if(file)this.store.stage(`${key}:full-markdown`,target,file,cotKey,`${key}:0`);
@@ -1216,23 +1246,33 @@ export class Bridge {
     await this.flushCards();
   }
   private async flushCards():Promise<void>{
-    for(const pending of this.store.deliveries()){
-      const row=this.applyReplyNotification(pending);
-      if(row.hash===row.sent_hash){this.store.delivered(row.key,row.message_id!,row.hash);continue;}
-      const wirePayload=row.message_id?row.payload:(row.attempt_payload??row.payload),wireHash=row.message_id?row.hash:(row.attempt_hash??row.hash);
-      this.store.delivering(row.key,wirePayload,wireHash);
-      try{
-        let id=row.message_id;const payload=JSON.parse(wirePayload);
-        if(id)await this.feishu.update(id,payload);
-        else id=await this.feishu.send({chatId:row.chat_id,rootId:row.root_id||undefined},payload,row.nonce);
-        this.store.delivered(row.key,id,wireHash);
-        if(managedTopicKey(row.key))this.activateTopic(row.key,row.chat_id,id);
-      }catch(e){
-        // A limit on a retry cannot resolve an earlier unknown send.
-        if(e instanceof FeishuRateLimitError&&row.state!=='unknown')this.store.rateLimited(row);
-        else this.store.uncertain(row.key);
-        this.log('delivery.deferred',errorFields(e));
+    for(let pass=0;pass<4;pass++){
+      const rows=this.store.deliveries();
+      if(!rows.length)break;
+      let progressed=false;
+      for(const pending of rows){
+        const row=this.applyReplyNotification(pending);
+        if(row.hash===row.sent_hash){this.store.delivered(row.key,row.message_id!,row.hash);progressed=true;continue;}
+        const wirePayload=row.message_id?row.payload:(row.attempt_payload??row.payload),wireHash=row.message_id?row.hash:(row.attempt_hash??row.hash);
+        this.store.delivering(row.key,wirePayload,wireHash);
+        try{
+          let id=row.message_id;const payload=JSON.parse(wirePayload);
+          if(id)await this.feishu.update(id,payload);
+          else{
+            const rootId=row.root_id||(row.reply_to_after&&row.after_key?this.store.deliveredId(row.after_key):undefined)||undefined;
+            id=await this.feishu.send({chatId:row.chat_id,rootId},payload,row.nonce);
+          }
+          this.store.delivered(row.key,id,wireHash);
+          progressed=true;
+          if(managedTopicKey(row.key))this.activateTopic(row.key,row.chat_id,id);
+        }catch(e){
+          // A limit on a retry cannot resolve an earlier unknown send.
+          if(e instanceof FeishuRateLimitError&&row.state!=='unknown')this.store.rateLimited(row);
+          else this.store.uncertain(row.key);
+          this.log('delivery.deferred',errorFields(e));
+        }
       }
+      if(!progressed)break;
     }
   }
 }

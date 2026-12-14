@@ -299,3 +299,47 @@ test('errorFields extracts numeric status and platform code without exposing mes
   assert.deepEqual(errorFields(new TypeError('bad')), { kind: 'TypeError' });
   assert.deepEqual(errorFields('raw'), { kind: 'UnknownError' });
 });
+
+test('embeds images and file attachment annotations inside user and reply cards', () => {
+  const single = render('用户消息', '看图', [], undefined, {
+    source: '用户消息',
+    images: [{ key: 'img_v3_1', name: 'shot.png' }],
+    files: ['trace.log'],
+    filesInThread: true,
+  });
+  assert.equal(single.body.elements[2].tag, 'img');
+  assert.equal(single.body.elements[2].img_key, 'img_v3_1');
+  assert.equal(single.body.elements[2].preview, true);
+  assert.match(single.body.elements[3].content, /附件（见回复话题）：`trace\.log`/);
+
+  const imageOnly = render('用户消息', '', [], undefined, {
+    source: '用户消息',
+    bodyElements: [],
+    images: [
+      { key: 'img_v3_1', name: '1.png' },
+      { key: 'img_v3_2', name: '2.png' },
+      { key: 'img_v3_3', name: '3.png' },
+      { key: 'img_v3_4', name: '4.png' },
+    ],
+  });
+  assert.equal(imageOnly.body.elements.length, 2);
+  assert.equal(imageOnly.body.elements[1].tag, 'img_combination');
+  assert.equal(imageOnly.body.elements[1].combination_mode, 'bisect');
+  assert.equal(imageOnly.body.elements[1].img_list.length, 4);
+
+  const five = render('用户消息', '五张图', [], undefined, {
+    source: '用户消息',
+    images: [
+      { key: 'img_v3_1', name: '1.png' },
+      { key: 'img_v3_2', name: '2.png' },
+      { key: 'img_v3_3', name: '3.png' },
+      { key: 'img_v3_4', name: '4.png' },
+      { key: 'img_v3_5', name: '5.png' },
+    ],
+    files: ['a.txt'],
+    filesInThread: false,
+  });
+  assert.equal(five.body.elements[2].combination_mode, 'triple');
+  assert.equal(five.body.elements[3].combination_mode, 'double');
+  assert.match(five.body.elements[4].content, /附件：`a\.txt`/);
+});
