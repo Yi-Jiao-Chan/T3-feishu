@@ -97,6 +97,16 @@ export class Bridge {
   private timer?: ReturnType<typeof setInterval>;
   private unsubscribe?: () => void;
   private stopped = false;
+  // 事件驱动的增量调度状态：唤醒来源先记入标记，再由 drain 合并消费，
+  // 避免 T3 事件或飞书输入白等下一次轮询。
+  private readonly dirtyThreads = new Set<string>();
+  private readonly activeBindings = new Set<string>();
+  private readonly bodyStageCache = new Map<string, string>();
+  private fullSyncNeeded = false;
+  private inboxWake = false;
+  private lastFullSyncAt = 0;
+  private flushScheduled = false;
+  private activeLoop?: Promise<void>;
   constructor(readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,private log:Log=()=>{}) {
     this.cot=new CotDelivery(store,feishu,event=>this.log(event));
     this.queue=new QueueFeedback(store,feishu,log);
@@ -114,8 +124,9 @@ export class Bridge {
     this.store.setMeta('environmentId',info.environmentId);
     await this.t3.connect();
     await this.feishu.start(m=>this.accept(m),c=>this.acceptClick(c));
-    this.unsubscribe=this.t3.onChange(()=>{void this.tick()});
-    this.timer=setInterval(()=>{void this.tick()},this.config.pollMs);
+    // 保留 threadId：单个会话的 T3 变更只增量同步该会话，整体变更才触发全量。
+    this.unsubscribe=this.t3.onChange((threadId)=>{this.scheduleTick(threadId?'thread':'shell',threadId)});
+    this.timer=setInterval(()=>{this.scheduleTick('poll')},this.config.pollMs);
     await this.tick();
   }
   async stop(): Promise<void> {
@@ -141,11 +152,14 @@ export class Bridge {
     const accepted=this.store.accept('message',stableId('in',message.appId,message.id),message);
     this.log('input.received',{messageId:message.id,chatId:message.chatId,accepted,mentioned:message.mentioned});
     // Only durable intake here. Platform ACK must not wait for T3 or Feishu I/O.
+    // 运行态下新入站消息立即唤醒消费，不再等下一次轮询。
+    if(accepted&&this.timer)this.scheduleTick('inbox');
   }
   async acceptClick(click:CardClick): Promise<boolean> {
     if(!this.authorized(click)) {this.log('card.ignored',{reason:'unauthorized'});return false;}
     const accepted=this.store.accept('action',stableId('click',click.appId,click.id),click);
     this.log('card.received',{accepted,messageId:click.messageId});
+    if(accepted&&this.timer)this.scheduleTick('inbox');
     return true;
   }
   private authorized(event:Incoming|CardClick):boolean{
@@ -164,39 +178,121 @@ export class Bridge {
     return !!action&&action.chat_id===event.chatId&&this.store.isAllowedGroupMember(event.chatId,event.senderId)&&
       (JSON.parse(action.payload) as {queue?:QueueAction}).queue?.kind==='steer';
   }
+  // 向后兼容的公开入口：直接调用仍执行完整一轮（消费 inbox + discover +
+  // 全部未归档 bindings + flush），并刷新全量对账时钟。
   async tick(): Promise<void> {
-    if(this.running || this.stopped)return;
+    // 事件驱动的 drain 可能正在执行；先等它收尾（含其后续增量轮），
+    // 再跑本轮，保证显式调用 await tick() 返回时 pending 工作全部完成。
+    while(this.running&&!this.stopped){
+      await this.activeLoop?.catch(()=>{});
+      if(this.running)await new Promise(resolve=>setImmediate(resolve));
+    }
+    await this.round(true);
+  }
+  // 运行中或已排队的唤醒只更新标记；空闲时用微任务合并触发一次 drain，
+  // 保证同一时刻最多只有一个轮次在执行。
+  private wake():void{
+    if(this.stopped||this.running||this.flushScheduled)return;
+    this.flushScheduled=true;
+    const loop=(async()=>{this.flushScheduled=false;await this.drain()})();
+    this.activeLoop=loop;
+    loop.catch(()=>{}).then(()=>{if(this.activeLoop===loop)this.activeLoop=undefined});
+  }
+  private scheduleTick(kind:'inbox'|'thread'|'shell'|'poll',threadId?:string):void{
+    if(kind==='inbox')this.inboxWake=true;
+    else if(kind==='thread'&&threadId)this.dirtyThreads.add(threadId);
+    else if(kind==='shell')this.fullSyncNeeded=true;
+    else if(kind==='poll'){
+      // 定时器只做保底：距上次全量对账满一分钟才升级为全量，否则只同步
+      // 仍活跃的会话，让几十个空闲旧会话退出轮询热路径。
+      if(Date.now()-this.lastFullSyncAt>=60_000)this.fullSyncNeeded=true;
+      else for(const id of this.activeBindings)this.dirtyThreads.add(id);
+    }
+    this.wake();
+  }
+  private async drain():Promise<void>{
+    for(let rounds=0;rounds<8;rounds++){
+      if(this.stopped||this.running)break;
+      if(!this.inboxWake&&!this.fullSyncNeeded&&!this.dirtyThreads.size)break;
+      await this.round(this.fullSyncNeeded);
+    }
+  }
+  private async round(full:boolean):Promise<void>{
+    if(this.running||this.stopped)return;
     this.running=true;
-    try {
-      const threads=await this.t3.threads();
-      if(this.config.discovery.enabled&&this.config.feishu.ownerId){try{await this.discover(threads)}catch(e){this.log('discovery.deferred',{kind:errorCode(e)})}}
-      for(const row of this.store.pending()) {
-        const event=JSON.parse(row.payload) as Incoming|CardClick;
-        if(!this.authorized(event)){this.store.state(row.id,'ignored');continue;}
-        try {
-          if(row.kind==='message') await this.handleMessage(row,threads); else await this.handleClick(row);
-          const resolved=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state;
-          if(row.kind==='message'&&resolved==='done'&&this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(`error:${row.id}`)){
-            const m=event as Incoming;this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},card('输入已确认','已恢复连接并确认处理，请继续在此会话中查看回复。'));
-          }
-        }
-        catch(e){
-          this.log('input.deferred',{kind:errorCode(e)});
-          if(row.kind==='message'){
-            const m=JSON.parse(row.payload) as Incoming;
-            const failed=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state==='failed';
-            this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},failed?card('输入未被接受','T3 或飞书拒绝了这次操作，桥已停止自动重试。请在 T3 核对会话和配置后再提交。'):card('输入尚未确认','这条输入暂未完成。桥会核对持久收据；请勿重复发送同一任务。可在 T3 查看当前状态。'));
-          }
-        }
+    try{
+      if(full){
+        this.inboxWake=false;this.fullSyncNeeded=false;this.dirtyThreads.clear();
+        await this.fullRound();
+        this.lastFullSyncAt=Date.now();
+      }else{
+        this.inboxWake=false;
+        await this.incrementalRound();
       }
-      await this.discoverDesktopSides(threads);
-      for(const binding of this.store.bindings()) {
-        try {await this.sync(binding)}catch(e){this.log('sync.deferred',{kind:errorCode(e),thread:binding.thread_id,detail:String((e as Error)?.message??'').slice(0,160)})}
-      }
-      await this.flush();
-      this.store.setMeta('lastSuccessfulPoll',new Date().toISOString());
     }catch(e){this.log('poll.deferred',{kind:errorCode(e)})}
-    finally{this.running=false}
+    finally{this.running=false;this.wake()}
+  }
+  private async processInboxRow(row:Inbox,threads:ThreadInfo[]):Promise<void>{
+    const event=JSON.parse(row.payload) as Incoming|CardClick;
+    if(!this.authorized(event)){this.store.state(row.id,'ignored');return;}
+    try {
+      if(row.kind==='message') await this.handleMessage(row,threads); else await this.handleClick(row);
+      const resolved=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state;
+      if(row.kind==='message'&&resolved==='done'&&this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(`error:${row.id}`)){
+        const m=event as Incoming;this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},card('输入已确认','已恢复连接并确认处理，请继续在此会话中查看回复。'));
+      }
+    }
+    catch(e){
+      this.log('input.deferred',{kind:errorCode(e)});
+      if(row.kind==='message'){
+        const m=JSON.parse(row.payload) as Incoming;
+        const failed=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state==='failed';
+        this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},failed?card('输入未被接受','T3 或飞书拒绝了这次操作，桥已停止自动重试。请在 T3 核对会话和配置后再提交。'):card('输入尚未确认','这条输入暂未完成。桥会核对持久收据；请勿重复发送同一任务。可在 T3 查看当前状态。'));
+      }
+    }
+  }
+  private async fullRound():Promise<void>{
+    const threads=await this.t3.threads();
+    if(this.config.discovery.enabled&&this.config.feishu.ownerId){try{await this.discover(threads)}catch(e){this.log('discovery.deferred',{kind:errorCode(e)})}}
+    for(const row of this.store.pending())await this.processInboxRow(row,threads);
+    await this.discoverDesktopSides(threads);
+    // 已归档会话不会再变化：连同以其为父会话的子任务绑定一起跳过，
+    // 不再为它们发起 snapshot 请求。
+    const archivedIds=new Set(threads.filter(value=>value.archived).map(value=>value.id));
+    const bindings=this.store.bindings().filter(binding=>
+      !archivedIds.has(binding.thread_id)&&!(binding.subagent_parent_id&&archivedIds.has(binding.subagent_parent_id)));
+    await this.syncBindings(bindings);
+    await this.flush();
+    this.store.setMeta('lastSuccessfulPoll',new Date().toISOString());
+  }
+  private async incrementalRound():Promise<void>{
+    const dirty=new Set(this.dirtyThreads);this.dirtyThreads.clear();
+    const pending=this.store.pending();
+    if(pending.length){
+      const threads=await this.t3.threads();
+      for(const row of pending){
+        await this.processInboxRow(row,threads);
+        const handled=this.store.db.prepare('SELECT thread_id FROM inbox WHERE id=?').get(row.id) as {thread_id:string|null}|undefined;
+        if(handled?.thread_id)dirty.add(handled.thread_id);
+      }
+    }
+    for(const threadId of dirty){
+      const binding=this.store.binding(threadId);
+      if(!binding){this.activeBindings.delete(threadId);continue;}
+      try{await this.sync(binding)}catch(e){this.log('sync.deferred',{kind:errorCode(e),thread:threadId,detail:String((e as Error)?.message??'').slice(0,160)})}
+    }
+    await this.flush();
+  }
+  // 有界并发的全量对账：并发度 6 的简单 worker pool 替代完全串行扫描。
+  private async syncBindings(bindings:Binding[]):Promise<void>{
+    let cursor=0;
+    const worker=async():Promise<void>=>{
+      while(cursor<bindings.length){
+        const binding=bindings[cursor++]!;
+        try{await this.sync(binding)}catch(e){this.log('sync.deferred',{kind:errorCode(e),thread:binding.thread_id,detail:String((e as Error)?.message??'').slice(0,160)})}
+      }
+    };
+    await Promise.all(Array.from({length:Math.min(6,bindings.length)},()=>worker()));
   }
   private allowed(thread:ThreadInfo):boolean {
     const d=this.config.discovery;
@@ -641,8 +737,9 @@ export class Bridge {
       await this.performResponse(row,a.thread_id,req,{answers});
     }
   }
-  private async sync(binding:Binding):Promise<void>{
-    const snapshot=await this.t3.snapshot(binding.thread_id);if(!this.allowedBinding(binding,snapshot.thread))return;
+  private async sync(binding:Binding):Promise<ThreadSnapshot>{
+    const snapshot=await this.t3.snapshot(binding.thread_id);
+    if(!this.allowedBinding(binding,snapshot.thread)){this.activeBindings.delete(binding.thread_id);return snapshot;}
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
     this.queue.sync(binding,snapshot);
     const missingQueueRuns=this.queue.missingRunIds(binding,snapshot);
@@ -751,7 +848,14 @@ export class Bridge {
           for(let i=0;i<parts.length;i++)this.store.stage(`${key}:${i}`,target,
             card(label,parts[i]!,[],undefined,{...footer,mention:i===0?footer.mention:undefined}),cotKey);
         }else{
-          await this.stageBody(key,target,message.text,Boolean(input||message.complete),label,footer,cotKey);
+          // 已完成且已投递过的正文，内容和 footer 未变时跳过重复的分页、
+          // Markdown AST 解析与字节测量；有变化则重算并刷新签名缓存。
+          const stable=Boolean(input||message.complete)&&Boolean(existingMirror.get(`${key}:0`));
+          const sig=stable?JSON.stringify([message.text,label,footer,cotKey??'']):undefined;
+          if(sig===undefined||this.bodyStageCache.get(key)!==sig){
+            await this.stageBody(key,target,message.text,Boolean(input||message.complete),label,footer,cotKey);
+            if(sig!==undefined)this.rememberBodyStage(key,sig);
+          }
         }
       }
       for(const attachment of message.attachments){
@@ -806,6 +910,27 @@ export class Bridge {
     for(const id of old.filter(id=>!pendingIds.includes(id)&&!answeredIds.has(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
     this.syncSubagents(binding,snapshot);
+    this.trackActivity(binding.thread_id,snapshot);
+    return snapshot;
+  }
+  // 轻量轮询只复查活跃会话：执行中的轮次、待处理请求、未完成的流式或
+  // 待分类消息、排队任务和未结束的子任务都算活跃，其余会话退出热路径。
+  private trackActivity(threadId:string,snapshot:ThreadSnapshot):void{
+    const live=Boolean(snapshot.activeRunId||snapshot.requests.length||
+      snapshot.messages.some(m=>!m.complete||m.replyPlacement==='pending')||
+      snapshot.queueRuns?.some(r=>r.status==='queued')||
+      snapshot.subagents?.some(a=>a.status==='pending'||a.status==='running'||a.status==='waiting'));
+    if(live)this.activeBindings.add(threadId);else this.activeBindings.delete(threadId);
+  }
+  private rememberBodyStage(key:string,sig:string):void{
+    if(this.bodyStageCache.size>4000){
+      let evicted=0;
+      for(const cached of this.bodyStageCache.keys()){
+        this.bodyStageCache.delete(cached);
+        if(++evicted>=1000)break;
+      }
+    }
+    this.bodyStageCache.set(key,sig);
   }
   private syncSubagents(binding:Binding,snapshot:ThreadSnapshot):void{
     const since=this.store.meta('subagentTopicsSince')!;

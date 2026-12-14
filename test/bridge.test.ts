@@ -363,6 +363,8 @@ class T3Stub implements T3Port {
   } satisfies import('../src/types.js').SessionChoices;
   loseNextSendAck = false;
   exposeSideChats = false;
+  readonly snapshotCalls: string[] = [];
+  listener?: (threadId?: string) => void;
 
   async connect() {}
   async close() {}
@@ -371,6 +373,7 @@ class T3Stub implements T3Port {
     return [...this.active.values()].map(snapshot => snapshot.thread).filter(value => this.exposeSideChats||!value.sideChat);
   }
   async snapshot(threadId: string) {
+    this.snapshotCalls.push(threadId);
     const snapshot = this.active.get(threadId);
     assert(snapshot, `unknown test thread ${threadId}`);
     return structuredClone(snapshot);
@@ -422,7 +425,8 @@ class T3Stub implements T3Port {
     if (!this.active.has(threadId)) this.active.set(threadId, thread(threadId, { title }));
   }
   async sessionCreationChoices() { return structuredClone(this.choices); }
-  onChange() { return () => {}; }
+  onChange(listener: (threadId?: string) => void) { this.listener = listener; return () => { this.listener = undefined; }; }
+  fire(threadId?: string) { this.listener?.(threadId); }
 }
 
 type Sent = { id: string; target: Target; message: PlatformMessage };
@@ -617,7 +621,8 @@ test('renders and updates one Feishu queue card and sends native steer for its a
   snap.messages.push(message('final-steer-reply','assistant','Final answer',{runId:'active-second'}));
   await f.bridge.tick();
   await f.bridge.tick();
-  assert.match(delivered?.message.content??'',/已追加引导 · 已完成/);
+  // 兼容状态卡的纯文本与 text_tag 两种标题渲染，验证终态落卡即可。
+  assert.match(delivered?.message.content??'',/已追加引导(?:<\/text_tag>)?\s*(?:<font color='grey'>)?· 已完成/);
   assert.deepEqual(f.feishu.reactions.at(-1),{messageId:'om_queued_origin',emoji:'CheckMark'});
   assert.equal(f.store.deliveredId(key),cardId);
 });
@@ -1135,7 +1140,8 @@ test('approval callbacks retain every supported decision in the original readonl
     assert.equal(app.feishu.sent.size,before);
     const doc=JSON.parse(sent.message.content);
     assert.equal(doc.config.width_mode,'default');
-    assert.equal(doc.body.elements[0].content,'审批已处理');
+    // 兼容状态卡的纯文本与 text_tag 两种标题渲染。
+    assert(['审批已处理',"<text_tag color='green'>审批已处理</text_tag>"].includes(doc.body.elements[0].content));
     assert.equal(doc.body.elements[1].content,`Ran command\n\n命令：pwd\n\n你的选择：${label}`);
     assert(doc.body.elements.every((e:{tag:string})=>e.tag==='markdown'));
     const count=app.t3.responses.length;
@@ -1988,4 +1994,69 @@ test('publishes visible replies between T3 steering messages while CoT is still 
   doc.status='completed';
   await f.bridge.tick();
   assert.equal(f.feishu.sent.size,4);
+});
+
+// 事件驱动的 drain 由微任务驱动；setImmediate 每轮让出事件循环，
+// 足以让若干轮增量同步和投递全部落定。
+const settle = async (): Promise<void> => {
+  for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve));
+};
+
+test('a T3 thread change wakes an incremental sync of only that thread', async t => {
+  const f = fixture(t);
+  f.store.bind('idle', { chatId: 'oc_idle' }, 'idle', oldTimestamp);
+  f.t3.active.set('idle', thread('idle'));
+  await f.bridge.start();
+  assert.equal(f.t3.snapshotCalls.filter(id => id === 'main').length, 1, '首次全量对每个绑定各拉取一次 snapshot');
+  assert.equal(f.t3.snapshotCalls.filter(id => id === 'idle').length, 1);
+  f.t3.snapshotCalls.length = 0;
+  f.t3.active.get('main')!.messages.push(message('incremental-answer', 'assistant', '增量回复'));
+  f.t3.fire('main');
+  await settle();
+  assert.deepEqual(f.t3.snapshotCalls, ['main'], '增量唤醒只拉取变更会话的 snapshot，不再扫描空闲绑定');
+  assert(findSent(f.feishu, '增量回复'), '增量轮次完成同步并投递新回复');
+});
+
+test('an accepted Feishu message submits to T3 immediately without waiting for the poll timer', async t => {
+  // Mock 掉 setInterval：pollMs 定时器在测试内永远不触发。
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = fixture(t);
+  await f.bridge.start();
+  assert(f.feishu.onMessage);
+  await f.feishu.onMessage(incoming('om_instant', '立刻提交的任务'));
+  await settle();
+  assert.deepEqual(f.t3.submissions.map(call => call.submission.text), ['立刻提交的任务'],
+    'accept 即唤醒消费并提交到 T3，无需等待 pollMs 定时器');
+});
+
+test('a full tick skips snapshots for archived threads and their subagent bindings', async t => {
+  const f = fixture(t);
+  f.t3.active.set('archived-old', thread('archived-old', { archived: true }));
+  f.t3.active.set('child-of-archived', thread('child-of-archived', { parentId: 'archived-old', subagentParentId: 'archived-old' }));
+  f.t3.active.set('live-thread', thread('live-thread'));
+  f.store.bind('archived-old', { chatId: 'oc_old' }, 'old', oldTimestamp);
+  f.store.bind('child-of-archived', { chatId: 'oc_old', rootId: 'om_old_topic' }, 'child', oldTimestamp, 'archived-old');
+  f.store.bind('live-thread', { chatId: 'oc_live' }, 'live', oldTimestamp);
+  await f.bridge.tick();
+  assert.deepEqual([...f.t3.snapshotCalls].sort(), ['live-thread', 'main'],
+    '已归档会话及其子任务绑定被跳过，不再发起 snapshot 请求');
+});
+
+test('a completed unchanged message skips repeat pagination work on later rounds', async t => {
+  const f = fixture(t);
+  f.t3.active.get('main')!.messages.push(message('stable-answer', 'assistant', '稳定的已完成回复'));
+  // 首轮建立镜像；次轮镜像已存在，计算签名并写入缓存。
+  await f.bridge.tick();
+  assert(findSent(f.feishu, '稳定的已完成回复'));
+  await f.bridge.tick();
+  const bridge = f.bridge as unknown as { stageBody: (...args: unknown[]) => Promise<void> };
+  const original = bridge.stageBody.bind(f.bridge);
+  let stageCalls = 0;
+  bridge.stageBody = async (...args: unknown[]) => { stageCalls++; return original(...args); };
+  await f.bridge.tick();
+  assert.equal(stageCalls, 0, '内容和 footer 未变时不重复执行 stageBody 分页计算');
+  f.t3.active.get('main')!.messages[0]!.text = '内容更新后的回复';
+  await f.bridge.tick();
+  assert.equal(stageCalls, 1, '内容变化时重新分页并刷新卡片');
+  assert(findSent(f.feishu, '内容更新后的回复'));
 });

@@ -148,16 +148,57 @@ export function feishuSendBody(target:Target,message:PlatformMessage,uuid:string
   return target.rootId?{...data,reply_in_thread:true}:{...data,receive_id:target.chatId};
 }
 
+const titleTagColors: Record<string, string> = {
+  'T3 侧聊': 'purple',
+  '需要审批': 'orange',
+  '需要回答': 'blue',
+  '新建 T3 会话': 'blue',
+  '审批已处理': 'green',
+  '已回答': 'green',
+  '会话已创建': 'green',
+  '输入已确认': 'green',
+  '请求已结束': 'neutral',
+  '输入未被接受': 'red',
+  '附件暂未同步': 'red',
+  '输入尚未确认': 'orange',
+  'T3 飞书': 'turquoise',
+  '已排队': 'orange',
+  '队列已暂停': 'orange',
+  '正在追加引导': 'orange',
+  '已追加引导': 'blue',
+  '已进入会话': 'blue',
+  '已完成': 'green',
+  '执行失败': 'red',
+  '追加引导未送达': 'red',
+  '任务中断': 'neutral',
+  '已移除': 'neutral',
+};
+
+function taggedTitle(title: string): string {
+  const color = titleTagColors[title];
+  return color ? `<text_tag color='${color}'>${safe(title)}</text_tag>` : safe(title);
+}
+
+function buttonType(label: string): 'primary' | 'danger' | 'default' {
+  if (/^(?:允许一次|同意|提交回答|提交|创建会话|追加引导|继续执行)$/.test(label)) return 'primary';
+  if (/^(?:拒绝|取消|移除)$/.test(label)) return 'danger';
+  return 'default';
+}
+
 export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
   const reply = title === 'T3 回复' || title === 'Agy / T3 回复' || title === 'T3 正在回复';
   const input = title === '用户消息';
+  const sideChat = title === 'T3 侧聊';
   const progress = title === '执行进度';
   const thinking = title === '思考过程';
   const interaction = title === '需要审批' || title === '需要回答' || title === '已回答' || title === '审批已处理';
   const elements: Json[] = [];
   const body = text || '（无文字内容）';
   if (options.statusOnly) {
-    elements.push(markdown([title,text].filter(Boolean).join(' · '),'notation'));
+    const line = text
+      ? `${taggedTitle(title)} <font color='grey'>· ${safe(text)}</font>`
+      : taggedTitle(title);
+    elements.push({ tag: 'markdown', content: line, text_size: 'notation', margin: '0px' });
   } else if (thinking) {
     elements.push(panel(options.complete ? '思考过程' : '思考中', body));
   } else if (progress) {
@@ -166,9 +207,15 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     Object.assign(history.header as Json,{width:'auto_when_fold',icon_position:'follow_text'});
     elements.push(history);
   } else {
-    if (!reply && !input) elements.push(markdown(title,'notation'));
+    if (!reply && !input) {
+      elements.push({ tag: 'markdown', content: taggedTitle(title), margin: '0px' });
+    }
     elements.push(...(reply||input?(options.bodyElements?.length ? options.bodyElements : markdownBody(body)):[markdown(body)]));
     if (options.details) elements.push(panel('详情', options.details));
+    if (sideChat) {
+      elements.push({ tag: 'hr', margin: '0px' });
+      elements.push({ tag: 'markdown', content: `<font color='grey'>在「回复话题」中继续侧聊</font>`, text_size: 'notation', margin: '0px' });
+    }
     if (reply || input) {
       const runtime=options.model?`**${footerText(options.model)}**`:undefined;
       const effort=options.effort?`(${footerText(options.effort)})`:undefined;
@@ -181,7 +228,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     }
   }
   const button = (b: CardButton): Json => ({
-    tag:'button',text:{tag:'plain_text',content:b.label},type:'text',size:'small',
+    tag:'button',text:{tag:'plain_text',content:b.label},type:buttonType(b.label),size:'small',
     behaviors:[{type:'callback',value:{token:b.token}}],
   });
   if (questions?.length && buttons[0]) {
@@ -202,7 +249,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     });
     // Card 2.0 drops the legacy top-level value on form buttons. Match
     // FeiRelay's callback behavior and retain the token in the form button name.
-    fields.push({tag:'button',text:{tag:'plain_text',content:buttons[0].label},type:'text',size:'small',
+    fields.push({tag:'button',text:{tag:'plain_text',content:buttons[0].label},type:buttonType(buttons[0].label),size:'small',
       name:`submit_${buttons[0].token}`,form_action_type:'submit',
       behaviors:[{type:'callback',value:{token:buttons[0].token}}]});
     elements.push({tag:'form',name:'answers',elements:fields});

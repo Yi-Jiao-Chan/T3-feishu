@@ -108,7 +108,7 @@ test('answered cards preserve each question and answer without interactive contr
   ],answers:{one:['Alpha'],many:['A','B'],open:['<at id="all">\nplain text']}});
   const doc=JSON.parse(message.content);
   assert.equal(doc.config.width_mode,'default');
-  assert.equal(doc.body.elements[0].content,'已回答');
+  assert.equal(doc.body.elements[0].content,"<text_tag color='green'>已回答</text_tag>");
   assert.equal(doc.body.elements[1].content,'请选择 Alpha 或 Beta\n\n你的回答：Alpha\n\nPick several\n\n你的回答：A、B\n\nExplain\n\n你的回答：&lt;at id="all"&gt;\nplain text');
   assert(doc.body.elements.every((element:any)=>element.tag==='markdown'));
 });
@@ -242,4 +242,27 @@ test('aggregates read-only subagents into one compact progress board',()=>{
   assert(text.includes('x'.repeat(69)+'…'),'超长详情截断为 70 字内');
   assert(!text.includes('x'.repeat(70)));
   assert.match(text,/只读子任务仅同步进度/);
+});
+
+test('styles side chat, approval buttons and queue status pills with semantic tags',()=>{
+  const side=render('T3 侧聊','帮忙申请 ACL 权限');
+  assert.equal(side.body.elements[0].content,"<text_tag color='purple'>T3 侧聊</text_tag>");
+  assert.equal(side.body.elements[2].tag,'hr');
+  assert.match(side.body.elements[3].content,/在「回复话题」中继续侧聊/);
+
+  const approval=render('需要审批','执行命令',[
+    {label:'允许一次',token:'t1'},
+    {label:'本会话允许',token:'t2'},
+    {label:'拒绝',token:'t3'},
+  ]);
+  assert.equal(approval.body.elements[0].content,"<text_tag color='orange'>需要审批</text_tag>");
+  const types=approval.body.elements[2].columns.map((col:any)=>col.elements[0].type);
+  assert.deepEqual(types,['primary','default','danger']);
+
+  const queue=render('已排队','队列第 1 条',[
+    {label:'追加引导',token:'q1'},
+    {label:'移除',token:'q2'},
+  ],undefined,{statusOnly:true});
+  assert.equal(queue.body.elements[0].content,"<text_tag color='orange'>已排队</text_tag> <font color='grey'>· 队列第 1 条</font>");
+  assert.deepEqual(queue.body.elements[1].columns.map((col:any)=>col.elements[0].type),['primary','danger']);
 });

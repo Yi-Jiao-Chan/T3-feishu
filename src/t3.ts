@@ -215,7 +215,12 @@ function publicProgress(item: Json, message: ChatMessage | undefined, credential
   return publicToolText([string(item.explanation), ...steps].filter(Boolean).join('\n'), credentials);
 }
 
+// Agy reasoning 压缩是对同一批已完成历史条目的重复纯函数计算；有界缓存
+// 让后续轮次不再反复执行 Markdown AST 解析。
+const agyReasoningCache = new Map<string, string>();
 function compactAgyReasoning(text: string): string {
+  const cached = agyReasoningCache.get(text);
+  if (cached !== undefined) return cached;
   const blocks = fromMarkdown(text).children;
   const blockText = (block: typeof blocks[number]) =>
     text.slice(block.position?.start.offset, block.position?.end.offset);
@@ -228,7 +233,10 @@ function compactAgyReasoning(text: string): string {
       (prose.match(/\b[A-Za-z]{2,}\b/g)?.length ?? 0) < 16;
   });
   if (visible.length === blocks.length) return text;
-  return visible.map(blockText).join('\n\n');
+  const result = visible.map(blockText).join('\n\n');
+  if (agyReasoningCache.size >= 1024) agyReasoningCache.delete(agyReasoningCache.keys().next().value!);
+  agyReasoningCache.set(text, result);
+  return result;
 }
 
 function questionsFor(item: Json): PendingRequest['questions'] {
@@ -754,7 +762,7 @@ export class T3Client implements T3Port {
         if (item.type === 'reasoning' ? full.streaming === false :
             ['completed', 'failed', 'declined', 'cancelled'].includes(string(full.status))) {
           this.#itemBodies.set(key, { revision, item: full });
-          if (this.#itemBodies.size > 512) this.#itemBodies.delete(this.#itemBodies.keys().next().value!);
+          if (this.#itemBodies.size > 4096) this.#itemBodies.delete(this.#itemBodies.keys().next().value!);
         }
         return full;
       }
