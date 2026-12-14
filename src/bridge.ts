@@ -3,7 +3,7 @@ import { relative, isAbsolute, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, feishuSendBody, finishedSubagentStatuses, splitText, subagentBoardCard, subagentCard } from './cards.js';
+import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, splitText, subagentBoardCard, subagentCard } from './cards.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
@@ -112,7 +112,7 @@ export class Bridge {
   private debounceTimer?: ReturnType<typeof setTimeout>;
   private activeLoop?: Promise<void>;
   constructor(readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,private log:Log=()=>{}) {
-    this.cot=new CotDelivery(store,feishu,event=>this.log(event));
+    this.cot=new CotDelivery(store,feishu,(event,fields)=>this.log(event,fields));
     this.queue=new QueueFeedback(store,feishu,log);
     const app=this.store.meta('appId');if(app&&app!==config.feishu.appId)throw new Error('State belongs to another Feishu application');
     this.store.setMeta('appId',config.feishu.appId);
@@ -129,7 +129,7 @@ export class Bridge {
       this.store.setMeta('startupAlertFingerprint', fingerprint);
       this.log('startup.alert.sent', { fingerprint });
     } catch (e) {
-      this.log('startup.alert.failed', { kind: errorCode(e) });
+      this.log('startup.alert.failed', errorFields(e));
     }
   }
   private async clearStartupAlert(info: { version: string; environmentId: string }): Promise<void> {
@@ -146,7 +146,7 @@ export class Bridge {
       );
       this.log('startup.alert.recovered');
     } catch (e) {
-      this.log('startup.alert.recovery_failed', { kind: errorCode(e) });
+      this.log('startup.alert.recovery_failed', errorFields(e));
     }
   }
   async start(): Promise<void> {
@@ -463,7 +463,7 @@ export class Bridge {
         catch(e){this.store.groupState(thread.id,'unknown');throw e}
       }
       this.store.bind(thread.id,{chatId},group.chat_id||group.state==='unknown' ? snap.thread.title : name,thread.createdAt);
-      }catch(e){this.store.setMeta(`discoverRetry:${thread.id}`,String(Date.now()+30000));this.log('discovery.thread.deferred',{kind:errorCode(e)});}
+      }catch(e){this.store.setMeta(`discoverRetry:${thread.id}`,String(Date.now()+30000));this.log('discovery.thread.deferred',errorFields(e));}
     }
   }
   private reply(row:Inbox,target:Target,text:string):void {this.store.stage(`reply:${row.id}`,target,card('T3 飞书',text));}
@@ -592,7 +592,7 @@ export class Bridge {
   private async isTopicGroup(chatId:string):Promise<boolean>{
     if(!this.topicGroups.has(chatId)){
       try{this.topicGroups.set(chatId,await this.feishu.isTopicGroup(chatId));}
-      catch(e){this.log('topic-group.deferred',{kind:errorCode(e)});return false;}
+      catch(e){this.log('topic-group.deferred',errorFields(e));return false;}
     }
     return this.topicGroups.get(chatId)!;
   }
@@ -903,7 +903,7 @@ export class Bridge {
     const managedGroup=!binding.root_id&&group?.chat_id===binding.chat_id;
     const groupName=managedGroupName(snapshot.thread);
     if(managedGroup&&groupName!==binding.title){
-      try{await this.feishu.renameGroup(binding.chat_id,groupName);this.store.title(binding.thread_id,groupName)}catch(e){this.log('rename.deferred',{kind:errorCode(e)})}
+      try{await this.feishu.renameGroup(binding.chat_id,groupName);this.store.title(binding.thread_id,groupName)}catch(e){this.log('rename.deferred',errorFields(e))}
     }
     for(const thought of snapshot.reasoning??[]){
       if(thought.createdAt<binding.cutoff)continue;
@@ -971,7 +971,7 @@ export class Bridge {
             ?`附件「${attachment.name.slice(0,200)}」超过同步大小限制（当前上限 ${limitMb} MB）。请在 T3 打开原附件；其他消息会继续同步。`
             :`附件「${attachment.name.slice(0,200)}」暂时无法读取或上传，稍后会自动重试。请在 T3 打开原附件；其他消息会继续同步。`;
           this.store.stage(`attachment-error:${key}`,target,card('附件暂未同步',detail));
-          this.log('attachment.deferred',{kind:errorCode(e)});
+          this.log('attachment.deferred',errorFields(e));
         }
       }
     }
@@ -1131,7 +1131,7 @@ export class Bridge {
       return file;
     }catch(e){
       this.store.setMeta(retryKey,String(Date.now()+300000));
-      this.log('reply.attachment.deferred',{kind:errorCode(e)});
+      this.log('reply.attachment.deferred',errorFields(e));
     }
   }
   private replyRecipient(binding:Binding,inputId:string,managedGroup:boolean):string|undefined{
@@ -1231,7 +1231,7 @@ export class Bridge {
         // A limit on a retry cannot resolve an earlier unknown send.
         if(e instanceof FeishuRateLimitError&&row.state!=='unknown')this.store.rateLimited(row);
         else this.store.uncertain(row.key);
-        this.log('delivery.deferred',{kind:errorCode(e)});
+        this.log('delivery.deferred',errorFields(e));
       }
     }
   }

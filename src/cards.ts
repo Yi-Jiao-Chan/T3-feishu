@@ -121,8 +121,16 @@ const panel = (title: string, content: string, expanded = false): Json => ({
   elements:[markdown(content,'notation')],
 });
 
+const EMAIL_RE = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+
+export function maskEmails(text: string): string {
+  return text.includes('@') ? text.replace(EMAIL_RE, '$1<A>$2') : text;
+}
+
 export function normalizeCardContent(content: string): string {
-  if (!content.includes('t3-context://')) return content;
+  const hasRef = content.includes('t3-context://');
+  const hasAt = content.includes('@');
+  if (!hasRef && !hasAt) return content;
   let changed = false;
   const document = JSON.parse(content, (_key, value: unknown) => {
     if (value && typeof value === 'object' && !Array.isArray(value)) {
@@ -130,9 +138,26 @@ export function normalizeCardContent(content: string): string {
       if (element.tag === 'markdown' && typeof element.content === 'string') {
         // Mac's composer embeds local attachment references in its Markdown.
         // Feishu treats image URLs as image keys; the actual files are sent separately.
-        const text = rewriteReferences(element.content, true);
+        let text = hasRef ? rewriteReferences(element.content, true) : element.content;
+        if (hasAt) text = maskEmails(text);
         changed ||= text !== element.content;
         element.content = text;
+      } else if ((element.tag === 'plain_text' || element.tag === 'lark_md') && typeof element.content === 'string' && hasAt) {
+        const text = maskEmails(element.content);
+        changed ||= text !== element.content;
+        element.content = text;
+      } else if (element.tag === 'table' && Array.isArray(element.rows) && hasAt) {
+        for (const row of element.rows) {
+          if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+          for (const [col, cell] of Object.entries(row as Json)) {
+            if (typeof cell !== 'string') continue;
+            const text = maskEmails(cell);
+            if (text !== cell) {
+              changed = true;
+              (row as Json)[col] = text;
+            }
+          }
+        }
       }
     }
     return value;
@@ -279,4 +304,14 @@ export function splitText(text: string, limit = 6000): string[] {
 export function errorCode(error: unknown): string {
   // Errors from either platform may embed tokens, URLs or message bodies.
   return error instanceof Error ? error.constructor.name : 'UnknownError';
+}
+
+export function errorFields(error: unknown): { kind: string; status?: number; code?: number } {
+  const fields: { kind: string; status?: number; code?: number } = { kind: errorCode(error) };
+  if (error && typeof error === 'object') {
+    const { status, code } = error as { status?: unknown; code?: unknown };
+    if (typeof status === 'number' && Number.isSafeInteger(status)) fields.status = status;
+    if (typeof code === 'number' && Number.isSafeInteger(code)) fields.code = code;
+  }
+  return fields;
 }

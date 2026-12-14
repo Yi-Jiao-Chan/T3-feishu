@@ -1,5 +1,5 @@
 import { Store, stableId } from './store.js';
-import { card, splitText } from './cards.js';
+import { card, errorFields, splitText } from './cards.js';
 import { planCot, closeCotSegment, nextCotSegment, type CotState } from './cot.js';
 import { CotRejectedError, type CotDocument, type CotItem, type CotMessage, type FeishuPort, type Target } from './types.js';
 
@@ -19,7 +19,7 @@ export class CotDelivery {
   // 缓存已关闭且未发生变化的 CoT 签名，避免每次同步活跃会话时重复从 SQLite
   // 读出几百 KB 的历史 document 做 JSON.parse/stringify。
   private readonly closedCache = new Map<string, { sig: string; messageIds: string[] }>();
-  constructor(private store: Store, private feishu: FeishuPort, private log: (event: string) => void) {}
+  constructor(private store: Store, private feishu: FeishuPort, private log: (event: string, fields?: Record<string, unknown>) => void) {}
 
   private closedSignature(doc: CotDocument, target: Target): string {
     return JSON.stringify([
@@ -262,7 +262,7 @@ export class CotDelivery {
           const fallback=rejected&&phase==='create'&&!state?.started&&!(state?.segment);
           this.store.db.prepare('UPDATE cot_streams SET state=? WHERE key=?').run(fallback?'fallback':rejected?'rejected':'unknown',row.key);
           if(fallback)this.fallback(this.get(row.key)!);
-          this.log(fallback?'cot.card-fallback':rejected?'cot.rejected':'cot.unknown');
+          this.log(fallback?'cot.card-fallback':rejected?'cot.rejected':'cot.unknown',errorFields(error));
           break;
         }
       }

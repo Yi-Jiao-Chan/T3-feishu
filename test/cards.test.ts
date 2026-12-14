@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answeredCard, card, feishuSendBody, normalizeCardContent, subagentBoardCard, subagentCard } from '../src/cards.js';
+import { answeredCard, card, errorFields, feishuSendBody, maskEmails, normalizeCardContent, subagentBoardCard, subagentCard } from '../src/cards.js';
 import { MAX_CARD_REQUEST_BYTES, paginateBody } from '../src/message-body.js';
 import type { Json } from '../src/types.js';
 
@@ -269,4 +269,33 @@ test('styles side chat, approval buttons and queue status pills with semantic ta
   ],undefined,{statusOnly:true});
   assert.equal(queue.body.elements[0].content,"<text_tag color='orange'>已排队</text_tag> <font color='grey'>· 队列第 1 条</font>");
   assert.deepEqual(queue.body.elements[1].columns.map((col:any)=>col.elements[0].type),['primary','danger']);
+});
+
+test('masks email addresses with <A> in card content while preserving scoped packages and tags', () => {
+  assert.equal(maskEmails('61978764+Yi-Jiao-Chan@users.noreply.github.com'), '61978764+Yi-Jiao-Chan<A>users.noreply.github.com');
+  assert.equal(maskEmails('@larksuiteoapi/node-sdk and <at id="ou_123"></at>'), '@larksuiteoapi/node-sdk and <at id="ou_123"></at>');
+
+  const doc = render('T3 回复', '邮箱 `alice+dev@example.com` 和包 `@scope/pkg`');
+  assert.match(doc.body.elements[0].content, /alice\+dev<A>example\.com/);
+  assert.match(doc.body.elements[0].content, /@scope\/pkg/);
+
+  const raw = JSON.stringify({
+    schema: '2.0',
+    body: {
+      elements: [
+        { tag: 'markdown', content: 'old payload user@test.io' },
+        { tag: 'table', rows: [{ c0: 'Bob', c1: 'bob.smith@sub.domain.org' }] },
+      ],
+    },
+  });
+  const normalized = JSON.parse(normalizeCardContent(raw));
+  assert.equal(normalized.body.elements[0].content, 'old payload user<A>test.io');
+  assert.equal(normalized.body.elements[1].rows[0].c1, 'bob.smith<A>sub.domain.org');
+});
+
+test('errorFields extracts numeric status and platform code without exposing messages', () => {
+  const apiErr = Object.assign(new Error('sensitive body'), { status: 400, code: 230028 });
+  assert.deepEqual(errorFields(apiErr), { kind: 'Error', status: 400, code: 230028 });
+  assert.deepEqual(errorFields(new TypeError('bad')), { kind: 'TypeError' });
+  assert.deepEqual(errorFields('raw'), { kind: 'UnknownError' });
 });
