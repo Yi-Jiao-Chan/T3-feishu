@@ -117,6 +117,24 @@ test('tool completion records the observed outcome and leaves declined calls unc
   assert.match(result.content!, /执行失败/);
 });
 
+test('in-progress tool title or input changes stay silent until the terminal result', () => {
+  const start = planCot(document([tool('build', 'inProgress', '构建')]), undefined, timestamp);
+  assert.deepEqual(types(start.events), ['RUN_STARTED', 'TOOL_CALL_START', 'TOOL_CALL_ARGS', 'TOOL_CALL_END']);
+  const renamed = planCot(document([tool('build', 'inProgress', '部署')]), start.state, timestamp);
+  assert.deepEqual(renamed.events, []);
+  const detailed = planCot(document([{ ...tool('build', 'inProgress', '部署'), input: 'ls' }]), renamed.state, timestamp);
+  assert.deepEqual(detailed.events, []);
+  const done = planCot(document([{ ...tool('build', 'completed', '部署'), input: 'ls', output: 'ok' }]), detailed.state, timestamp);
+  assert.equal(text(done.events), '');
+  assert.equal(bodies(done.events, 'TOOL_CALL_START').length, 0);
+  const result = bodies(done.events, 'TOOL_CALL_RESULT')[0]!;
+  assert.match(result.content!, /当前动作：部署/);
+  assert.match(result.content!, /执行内容：/);
+  assert.match(result.content!, /ls/);
+  assert.match(result.content!, /ok/);
+  assert.equal(planCot(document([{ ...tool('build', 'completed', '部署'), input: 'ls', output: 'ok' }]), done.state, timestamp).events.length, 0);
+});
+
 test('native tool arguments and results contain real command/output and survive persisted cursors',()=>{
   const item={...tool('cmd','inProgress','命令执行'),input:'printf hello'};
   const first=drain(document([item]));

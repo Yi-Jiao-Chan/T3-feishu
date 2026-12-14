@@ -32,6 +32,8 @@ const toolLabels = new Map([
   ['command_execution', '命令执行'], ['file_change', '文件修改'], ['file_search', '文件搜索'],
   ['web_search', '网页搜索'], ['dynamic_tool', '工具调用'], ['subagent', '子任务'],
 ]);
+// Pure housekeeping tools carry no user-visible progress; keep them out of CoT.
+const housekeepingTool = /(?:^|[._:/-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize)$/i;
 const MiB = 1024 * 1024;
 
 interface Options {
@@ -846,15 +848,31 @@ export class T3Client implements T3Port {
     // turn and timeline boundaries before publishing it as a separate reply.
     const placements=replyPlacements(orderedItems,messages,projectedRuns,item=>driverForItem(item)==='antigravity');
     for(const [id,placement] of placements)messages.get(id)!.replyPlacement=placement;
+    const subagents = this.#subagents(threadId, [...history.subagents, ...rows(projection.subagents)]);
+    const hasLiveSubagent = subagents.some(agent =>
+      agent.status === 'pending' || agent.status === 'running' || agent.status === 'waiting');
+    // A finished message still waiting for placement must not swallow its
+    // mirror slot: with a live delegated agent, or once the message has stayed
+    // silent long enough, it belongs in the run's progress stream until the
+    // timeline reclassifies it as an answer.
+    const pendingAsProgress=(projected:Json):boolean=>{
+      if(placements.get(string(projected.messageId))!=='pending')return false;
+      const message=messages.get(string(projected.messageId));
+      if(message?.role!=='assistant'||!message.complete)return false;
+      if(hasLiveSubagent)return true;
+      const silentSince=Date.parse(message.createdAt)||Date.parse(string(projected.updatedAt)||string(projected.startedAt));
+      return Date.now()-silentSince>=5000;
+    };
     const reasoning: Reasoning[] = [];
     const itemsByRun = new Map<string, CotItem[]>();
     const credentials = [this.#token()];
     for (const projected of orderedItems) {
       if(!isCotItem(projected)&&!(projected.type==='assistant_message'&&
-          placements.get(string(projected.messageId))==='progress'))continue;
+          (placements.get(string(projected.messageId))==='progress'||pendingAsProgress(projected))))continue;
       const runId = optional(projected.runId);
       const label = toolLabels.get(string(projected.type));
       if (projected.type !== 'reasoning' && (!runId || !runProviders.has(runId))) continue;
+      if (projected.type === 'dynamic_tool' && housekeepingTool.test(string(projected.toolName))) continue;
       const driver = driverForItem(projected);
       const compact = projected.type === 'reasoning' && driver === 'antigravity';
       // Decide on the completed reasoning entry so the leading words of a
@@ -875,6 +893,7 @@ export class T3Client implements T3Port {
         reasoning.push({id,runId,text,createdAt,complete,...detail});
         cot = {id,kind:'reasoning',text,complete,timestamp,...detail};
       } else if (label) {
+        if (item.type === 'dynamic_tool' && housekeepingTool.test(string(item.toolName))) continue;
         const title = item.type === 'dynamic_tool' && string(item.toolName)
           ? publicToolText(string(item.toolName), credentials).slice(0,256) : label;
         const status: CotItem['status'] = item.status === 'completed' ? 'completed' : item.status === 'failed' ? 'failed'
@@ -897,8 +916,14 @@ export class T3Client implements T3Port {
     }
     const cotRuns:CotDocument[]=projectedRuns.filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').map(run=>{
       const runId=string(run.id),createdAt=string(run.requestedAt)||string(run.startedAt)||thread.createdAt;
+      // Keep the ordinal order from orderedItems; only nudge timestamps so
+      // they stay strictly monotonic for the CoT wire clock.
       const items=itemsByRun.get(runId)??[];
-      items.sort((a,b)=>a.timestamp-b.timestamp);
+      let previous=0;
+      for(const item of items){
+        if(item.timestamp<=previous)item.timestamp=previous+1;
+        previous=item.timestamp;
+      }
       const status:CotDocument['status']=run.status==='completed'?'completed':run.status==='failed'?'failed':run.status==='interrupted'||run.status==='cancelled'?'interrupted':'inProgress';
       return {threadId,runId,userMessageId:optional(run.userMessageId),createdAt,status,items};
     });
@@ -919,7 +944,7 @@ export class T3Client implements T3Port {
       thread, sequence, activeRunId, heldQueueCount, queueRuns, promotedSteers, steerTargetRunId, requests, reasoning, cotRuns, answeredRequests, resolvedApprovals,
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
-      subagents: this.#subagents(threadId, [...history.subagents, ...rows(projection.subagents)]),
+      subagents,
     };
   }
 

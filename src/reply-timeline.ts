@@ -8,6 +8,7 @@ type Entry = {
 const settledStatuses=new Set(['completed','failed','interrupted','cancelled']);
 const pauses=new Set(['user_input_request','approval_request','secret_request','link_request','feedback_request','handoff_request']);
 const interimNarration=/^(?:now )?(?:let me (?:check|inspect|run|look|work|search)|i(?:['’]ll| will| am|['’]m) (?:now |still |going to )?(?:check|read|look|inspect|run|search|edit|update|fix|test|verify|start|write|build|wait|continue|watch|review|try))/i;
+const zhInterimNarration=/^(?:好的|明白|收到|了解|行|嗯|没问题)?[，,。！!：:\s]*(?:我先|让我|接下来|下面我|现在我|正在|我去|我来|先帮你|先帮您|先看|先查|稍等|已分派|已经分派|正在等待)/;
 const richText=/(?:^#{1,6}\s+\S|^```|^\|.+\|\s*$)/m;
 const listLine=/^\s*(?:[-*+]|\d+\.)\s+\S/gm;
 const housekeeping=/(?:^|[._:/-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize)$/i;
@@ -32,7 +33,8 @@ function asEntry(item:Json,messages:ReadonlyMap<string,ChatMessage>,deferFinal:(
 }
 
 function shortNarration(text:string):boolean{
-  return text.length<320&&!text.includes('\n\n')&&!richText.test(text)&&!text.match(listLine)&&interimNarration.test(text);
+  return text.length<320&&!text.includes('\n\n')&&!richText.test(text)&&!text.match(listLine)&&
+    (interimNarration.test(text)||zhInterimNarration.test(text));
 }
 
 function priorAnswer(entries:Entry[],index:number,skip:(entry:Entry)=>boolean){

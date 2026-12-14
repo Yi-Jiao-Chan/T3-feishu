@@ -1,7 +1,7 @@
 import { Store, stableId } from './store.js';
 import { card, splitText } from './cards.js';
 import { planCot, closeCotSegment, nextCotSegment, type CotState } from './cot.js';
-import { CotRejectedError, type CotDocument, type CotMessage, type FeishuPort, type Target } from './types.js';
+import { CotRejectedError, type CotDocument, type CotItem, type CotMessage, type FeishuPort, type Target } from './types.js';
 
 const ORIGIN_WAIT_MS=30_000;
 
@@ -49,24 +49,28 @@ export class CotDelivery {
       const old=JSON.parse(previous.document) as CotDocument;
       const items=new Map(old.items.map(item=>[item.id,item]));
       const confirmed=previous.confirmed?JSON.parse(previous.confirmed) as CotState:undefined;
+      const mergeItems = (): CotItem[] => {
+        const fresh = doc.items.map(item => {
+          const prior = items.get(item.id);
+          return item.detailOmitted && prior && !prior.detailOmitted ? prior : item;
+        });
+        const present = new Set(doc.items.map(item => item.id));
+        return [...old.items.filter(item => !present.has(item.id)), ...fresh];
+      };
       if(confirmed?.finished && ['ready','active','closed'].includes(previous.state)){
         // A confirmed terminal event freezes this segment, including during completion.
         if(previous.state!=='closed')return staged(old);
-        const recovered=doc.items.filter(item=>items.get(item.id)?.detailOmitted && !item.detailOmitted);
-        if(!recovered.length)return staged(old);
-        for(const item of recovered)items.set(item.id,item);
-        const revised={...old,items:[...items.values()]};
-        const next=nextCotSegment(revised,confirmed,true);
-        this.store.db.prepare("UPDATE cot_streams SET state='ready',document=?,confirmed=?,message_id=NULL,cot_id=NULL WHERE key=?")
-          .run(JSON.stringify(revised),JSON.stringify(next),key);
-        return staged(revised);
+        const recovered=doc.items.some(item=>items.get(item.id)?.detailOmitted && !item.detailOmitted);
+        const added=doc.items.some(item=>!items.has(item.id));
+        if(!recovered&&!added&&doc.status!=='inProgress')return staged(old);
+        const merged={...doc,items:mergeItems()};
+        const next=nextCotSegment(merged,confirmed,true);
+        next.lastSteerMessageId=merged.steerMessageId;
+        this.store.db.prepare("UPDATE cot_streams SET state='ready',document=?,confirmed=?,message_id=NULL,cot_id=NULL,origin_id='' WHERE key=?")
+          .run(JSON.stringify(merged),JSON.stringify(next),key);
+        return staged(merged);
       }
-      for(const item of doc.items){
-        // A temporary source failure must not replace a previously loaded full body.
-        if(item.detailOmitted && items.has(item.id) && !items.get(item.id)?.detailOmitted) continue;
-        items.set(item.id,item);
-      }
-      doc={...doc,items:[...items.values()].sort((a,b)=>a.timestamp-b.timestamp)};
+      doc={...doc,items:mergeItems()};
     }
     const raw=JSON.stringify(doc);
     this.store.db.prepare(`INSERT INTO cot_streams(key,thread_id,run_id,chat_id,root_id,document,created_at) VALUES(?,?,?,?,?,?,?)
@@ -89,7 +93,7 @@ export class CotDelivery {
 
   private origin(row:Stream,doc:CotDocument):{id?:string;pending?:true}{
     if(row.root_id||row.origin_id)return {id:row.root_id||row.origin_id};
-    for(const messageId of [doc.userMessageId,doc.handoffMessageId]){
+    for(const messageId of [doc.steerMessageId,doc.userMessageId,doc.handoffMessageId]){
       if(!messageId)continue;
       const source=this.store.db.prepare('SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id WHERE o.message_id=?').get(messageId);
       if(source){
@@ -135,7 +139,11 @@ export class CotDelivery {
         }else{
           let batch;
           try{
-            batch=state?.closingSegment?closeCotSegment(doc,state,Date.now()):planCot(doc,state,Date.now());
+            // A steer input on a live run closes the current segment first;
+            // the next one opens bound to the new steer message.
+            const steerClose=state?.started&&!state.finished&&!state.segmentFinished&&!state.closingSegment&&
+              !!doc.steerMessageId&&doc.steerMessageId!==state.lastSteerMessageId;
+            batch=state?.closingSegment||steerClose?closeCotSegment(doc,state,Date.now()):planCot(doc,state,Date.now());
             if(batch.rollover&&!batch.events.length)batch=closeCotSegment(doc,batch.state,Date.now());
           }catch{this.store.db.prepare("UPDATE cot_streams SET state='rejected' WHERE key=?").run(row.key);this.log('cot.planner-rejected');break;}
           if(!batch.events.length){this.store.db.prepare("UPDATE cot_streams SET state='active' WHERE key=?").run(row.key);break;}
@@ -154,7 +162,10 @@ export class CotDelivery {
               .run(result.messageId,result.cotId,origin??'',row.key);
           }else if(phase==='complete'&&state?.segmentFinished&&!state.finished){
             const next=nextCotSegment(doc,state);
-            this.store.db.prepare("UPDATE cot_streams SET state='ready',confirmed=?,message_id=NULL,cot_id=NULL WHERE key=?")
+            next.lastSteerMessageId=doc.steerMessageId;
+            // Clear the stored origin so the next segment re-resolves it —
+            // potentially the fresh steer message instead of the old input.
+            this.store.db.prepare("UPDATE cot_streams SET state='ready',confirmed=?,message_id=NULL,cot_id=NULL,origin_id='' WHERE key=?")
               .run(JSON.stringify(next),row.key);
           }else{
             this.store.db.prepare('UPDATE cot_streams SET state=?,confirmed=? WHERE key=?')

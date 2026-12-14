@@ -81,3 +81,22 @@ test('treats Agy final tags during continuing work as progress and preserves tru
     setup:'progress','before-steer':'boundary-answer','background-notice':'answer',final:'answer',
   });
 });
+
+test('classes Chinese interim narration as progress and keeps structured Chinese answers at boundaries',()=>{
+  const f=feed();
+  // Long enough that only shortNarration can keep it out of boundary answers.
+  const narration='好的，我先梳理这两个模块的依赖关系，逐个确认它们的调用链路、共享状态和事件订阅，再检查最近一次发布引入的配置变更是否影响了它们的初始化顺序，同时排查上一轮遗留的定时任务是否存在重复触发或资源竞争的问题，避免遗漏任何隐藏的边界情况，稍等片刻，我马上回来汇报初步结论。';
+  const structured='排查已完成，结论如下：\n\n- 部署队列整体正常，未发现消息积压、重复消费或长时间卡在执行中的迹象。\n- 失败集中在对象存储配额不足，扩容请求已经提交，等待平台审批通过后再观察一轮。\n- 通知服务的投递延迟已经回到正常水位，历史积压的告警也全部补发完成。';
+  assert(narration.length>=120&&structured.length>=120);
+  f.add('zh-narration','assistant',narration);
+  f.add('steer-1','user','优先看第一个模块',{inputIntent:'steer'});
+  f.add('zh-structured','assistant',structured);
+  f.add('steer-2','user','顺便补发历史告警',{inputIntent:'steer'});
+  f.add('zh-final','assistant','两个问题都已处理完成。');
+  assert.deepEqual(f.place('running'),{
+    'zh-narration':'progress','zh-structured':'boundary-answer','zh-final':'pending',
+  });
+  assert.deepEqual(f.place('completed'),{
+    'zh-narration':'progress','zh-structured':'boundary-answer','zh-final':'answer',
+  });
+});

@@ -5,18 +5,20 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Store } from '../src/store.js';
 import { CotDelivery } from '../src/cot-delivery.js';
+import type { CotState } from '../src/cot.js';
 import { CotRejectedError, UncertainWriteError, type CotDocument, type CotEvent, type CotMessage, type FeishuPort } from '../src/types.js';
 
 function fixture(t:TestContext){
   const dir=mkdtempSync(join(tmpdir(),'t3-native-cot-'));
   let store=new Store(dir);
   const calls:{phase:string;events?:CotEvent[]}[]=[];
+  const origins:(string|undefined)[]=[];
   const messages = new Map<string, {events: CotEvent[]; complete: boolean}>();
   let fail:{phase:string;error:Error}|undefined;
   const step=(phase:string,events?:CotEvent[])=>{calls.push({phase,events});if(fail?.phase===phase)throw fail.error;};
   const gateway={
-    async createCot(){
-      step('create');
+    async createCot(_target:unknown, origin:string|undefined){
+      step('create');origins.push(origin);
       const message = {messageId:'om_'+calls.length,cotId:'cot_'+calls.length};
       messages.set(message.messageId, {events: [], complete: false});
       return message;
@@ -34,7 +36,7 @@ function fixture(t:TestContext){
   const doc:CotDocument={threadId:'thread',runId:'run',createdAt:new Date().toISOString(),status:'inProgress',items:[{id:'thought',kind:'reasoning',text:'visible',complete:false,timestamp:Date.now()}]};
   const target={chatId:'oc_test'};
   t.after(()=>{store.close();rmSync(dir,{recursive:true,force:true});});
-  return{doc,target,calls,messages,get store(){return store},get delivery(){return delivery},fail(phase:string,error:Error){fail={phase,error}},reopen(){store.close();store=new Store(dir);delivery=new CotDelivery(store,gateway,()=>{});}};
+  return{doc,target,calls,origins,messages,get store(){return store},get delivery(){return delivery},fail(phase:string,error:Error){fail={phase,error}},reopen(){store.close();store=new Store(dir);delivery=new CotDelivery(store,gateway,()=>{});}};
 }
 
 test('native CoT streams deltas, closes once, and never reopens on a later snapshot',async t=>{
@@ -155,6 +157,69 @@ test('an omitted body recovered after closure gets one new native segment across
   assert(initial?.complete&&continuation?.complete);
   assert(continuation.events.some(event=>event.event_type==='REASONING_MESSAGE_CONTENT'&&JSON.parse(event.content).delta==='complete reasoning'));
   assert(continuation.events.some(event=>event.event_type==='TOOL_CALL_RESULT'&&JSON.parse(event.content).content.includes('complete tool output')));
+});
+
+test('new items or a resumed run reopen a closed stream as a fresh segment',async t=>{
+  const f=fixture(t);
+  f.doc.status='completed';f.doc.items[0]!.complete=true;
+  const {key}=f.delivery.stage(f.doc,f.target)!;
+  await f.delivery.flush();
+  assert.deepEqual(f.calls.map(c=>c.phase),['create','append','complete']);
+  assert.equal(f.messages.size,1);
+  f.reopen();
+  f.doc.status='inProgress';f.doc.items[0]!.complete=false;
+  // The resumed item is newer by ordinal but older by timestamp: the merged
+  // snapshot must keep its ordinal order instead of a timestamp sort.
+  f.doc.items.push({id:'follow',kind:'reasoning' as const,text:'resumed work',complete:false,timestamp:Date.now()-1000});
+  f.delivery.stage(f.doc,f.target);
+  await f.delivery.flush();
+  assert.deepEqual(f.calls.map(c=>c.phase),['create','append','complete','create','append']);
+  assert.equal(f.messages.size,2);
+  const [initial,continuation]=[...f.messages.values()];
+  assert(initial?.complete&&!continuation?.complete);
+  assert.equal(continuation!.events[0]?.event_type,'RUN_STARTED');
+  const deltas=continuation!.events.filter(event=>event.event_type==='REASONING_MESSAGE_CONTENT')
+    .map(event=>JSON.parse(event.content).delta);
+  assert.equal(deltas.join(''),'resumed work');
+  const row=f.store.db.prepare('SELECT document FROM cot_streams WHERE key=?').get(key)!;
+  assert.deepEqual((JSON.parse(String(row.document)) as CotDocument).items.map(item=>item.id),['thought','follow']);
+  const count=f.calls.length;
+  f.delivery.stage(f.doc,f.target);await f.delivery.flush();
+  assert.equal(f.calls.length,count,'an idempotent restage emits nothing new');
+});
+
+test('a steer input closes the live segment and binds the next one to the steer message',async t=>{
+  const f=fixture(t);
+  f.store.db.prepare('INSERT INTO inbox(id,kind,payload,state,created_at) VALUES(?,?,?,?,?)')
+    .run('inbox-steer','message',JSON.stringify({id:'om_steer',chatId:'oc_test'}),'sent',new Date().toISOString());
+  f.store.db.prepare('INSERT INTO origins(message_id,inbox_id) VALUES(?,?)').run('om_steer','inbox-steer');
+  const {key}=f.delivery.stage(f.doc,f.target)!;
+  await f.delivery.flush();
+  assert.deepEqual(f.calls.map(c=>c.phase),['create','append']);
+  assert.deepEqual(f.origins,[undefined]);
+  const firstMessageId=[...f.messages.keys()][0]!;
+  f.doc.steerMessageId='om_steer';
+  f.doc.items=[{...f.doc.items[0]!,complete:true},
+    {id:'after',kind:'reasoning' as const,text:'after steer',complete:false,timestamp:Date.now()+5}];
+  f.delivery.stage(f.doc,f.target);
+  await f.delivery.flush();
+  assert.deepEqual(f.calls.map(c=>c.phase),['create','append','append','complete','create','append']);
+  assert.deepEqual(f.origins,[undefined,'om_steer'],'the next segment re-resolves the origin from the steer input');
+  assert.equal(f.messages.size,2);
+  const [initial,continuation]=[...f.messages.values()];
+  assert(initial?.complete&&!continuation?.complete);
+  assert.deepEqual([...f.messages.keys()][0],firstMessageId);
+  assert.equal(continuation!.events[0]?.event_type,'RUN_STARTED');
+  const deltas=continuation!.events.filter(event=>event.event_type==='REASONING_MESSAGE_CONTENT')
+    .map(event=>JSON.parse(event.content).delta);
+  assert.equal(deltas.join(''),'after steer');
+  assert.notEqual(continuation!.events.at(-1)?.event_type,'RUN_FINISHED');
+  const row=f.store.db.prepare('SELECT origin_id,confirmed FROM cot_streams WHERE key=?').get(key)!;
+  assert.equal(row.origin_id,'om_steer');
+  assert.equal((JSON.parse(String(row.confirmed)) as CotState).lastSteerMessageId,'om_steer');
+  const count=f.calls.length;
+  f.delivery.stage(f.doc,f.target);await f.delivery.flush();
+  assert.equal(f.calls.length,count,'the consumed steer does not split again');
 });
 
 test('a rebinding after delivery freezes the old stream instead of failing sync',async t=>{

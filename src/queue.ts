@@ -95,7 +95,11 @@ export class QueueFeedback {
       if(!origin)continue;
       const reactionKey=`queueReaction:${origin.id}`, priorReaction=this.reaction(reactionKey);
       const receipt=run?this.cardReceipt(binding.thread_id,run):this.savedReceipt(binding.thread_id,userMessageId);
-      const queueCard=receipt&&(run?.status==='queued'||this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(receipt.key));
+      const existingCard=Boolean(receipt&&this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(receipt.key));
+      // 已有卡片仍原地更新以移除旧按钮、落到终态；没有卡片时，仅剩 Emoji 表达状态的
+      // 无按钮排队项（如 steerPending）不再新建纯状态卡。
+      const queueCard=Boolean(receipt&&(existingCard||run&&run.status==='queued'&&
+        (queueActions(snapshot,run,origin).length>0||run.held)));
       // T3 can start or finish a turn before a poll ever sees it queued.
       // Still acknowledge the original message, without creating a queue card.
       if(!queueCard&&!priorReaction&&origin.receivedAt<directSince)continue;

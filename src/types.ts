@@ -23,7 +23,9 @@ export interface CotItem {
   complete?: boolean; timestamp: number;
 }
 export interface CotDocument {
-  threadId: string; runId: string; userMessageId?: string; handoffMessageId?:string; createdAt: string;
+  threadId: string; runId: string; userMessageId?: string; handoffMessageId?:string;
+  // The Feishu input that most recently steered this run; a change splits the stream.
+  steerMessageId?: string; createdAt: string;
   status: 'inProgress' | 'completed' | 'failed' | 'interrupted'; items: CotItem[];
 }
 export interface FeishuPort {

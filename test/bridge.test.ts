@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { Bridge } from '../src/bridge.js';
+import { card } from '../src/cards.js';
 import { decodeCardClick } from '../src/feishu.js';
 import type { Config } from '../src/config.js';
-import { Store } from '../src/store.js';
+import { Store, stableId } from '../src/store.js';
 import {
   FeishuRateLimitError,
   UncertainWriteError,
@@ -876,7 +877,7 @@ test('only backfills recent direct reactions when T3 already completed before th
   assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM outbox WHERE key LIKE 'queue:%'").get()?.n,0);
 });
 
-test('skips finished historical agents and never forwards an unbound subagent topic to the parent',async t=>{
+test('skips finished historical agents and never forwards an unbound board card to the parent',async t=>{
   const f=fixture(t);
   const now=new Date().toISOString();
   const parent=f.t3.active.get('main')!;
@@ -887,17 +888,153 @@ test('skips finished historical agents and never forwards an unbound subagent to
   f.feishu.loseNextSendAck=true;
   await f.bridge.tick();
   assert.equal(findSent(f.feishu,'Historical agent'),undefined);
-  const native=findSent(f.feishu,'Provider task')!;
-  assert.match(native.message.content,/仅同步状态/);
-  await f.bridge.accept({...incoming('om_native_topic','This must never reach the parent'),rootId:native.id,isPrivate:false});
+  const board=findSent(f.feishu,'Provider task')!;
+  assert.match(board.message.content,/仅同步进度/);
+  assert(!f.store.deliveredId(`subagent-board:${JSON.parse(f.store.meta('subagentBoards:main')!)[0].boardId}`),
+    '丢失回执的发送在重试对账前保持未知状态');
+  await f.bridge.accept({...incoming('om_native_topic','This must never reach the parent'),rootId:board.id,isPrivate:false});
   await f.bridge.tick();
   assert.equal(f.t3.submissions.length,0);
-  assert.equal(findSent(f.feishu,'此子 Agent 的话题仅同步状态'),undefined);
-  f.store.db.prepare("UPDATE outbox SET retry_at=0 WHERE key LIKE 'subagent:%'").run();
+  assert.equal(findSent(f.feishu,'子任务看板仅同步进度'),undefined,'发送尚未确认时回复先等待对账');
+  f.store.db.prepare("UPDATE outbox SET retry_at=0 WHERE key LIKE 'subagent%'").run();
   await f.bridge.tick();
   await f.bridge.tick();
   assert.equal(f.t3.submissions.length,0);
-  assert.equal(findSent(f.feishu,'此子 Agent 的话题仅同步状态')?.target.rootId,native.id);
+  assert.equal(findSent(f.feishu,'子任务看板仅同步进度')?.target.rootId,board.id);
+});
+
+test('pre-upgrade read-only cards keep updating in place while fresh agents use the board',async t=>{
+  const f=fixture(t);
+  const now=new Date().toISOString();
+  const main=f.t3.active.get('main')!;
+  const legacyKey=`subagent:${stableId('main','legacy')}`;
+  f.store.stage(legacyKey,{chatId:chat},card('子 Agent','Legacy read-only'));
+  await f.bridge.flush();
+  const legacyId=f.store.deliveredId(legacyKey)!;
+  assert.equal(typeof legacyId,'string');
+  main.subagents=[
+    {id:'legacy',title:'Legacy read-only',status:'running',startedAt:now,updatedAt:now},
+    {id:'fresh',title:'Fresh read-only',status:'running',startedAt:now,updatedAt:now},
+  ];
+  await f.bridge.tick();
+  const legacy=[...f.feishu.sent.values()].find(sent=>sent.id===legacyId)!;
+  assert.match(legacy.message.content,/此任务仅同步状态/);
+  assert.match(legacy.message.content,/运行中/);
+  const boards=[...f.feishu.sent.values()].filter(sent=>sent.message.content.includes('子任务进度'));
+  assert.equal(boards.length,1,'新只读子任务仍聚合到看板卡');
+  const stored=JSON.parse(f.store.meta('subagentBoards:main')!) as {agentIds:string[]}[];
+  assert.deepEqual(stored[0]?.agentIds,['fresh']);
+  await f.bridge.accept({...incoming('om_legacy_reply','进度如何'),isPrivate:false,rootId:legacyId});
+  await f.bridge.tick();
+  assert.equal(f.t3.submissions.length,0);
+  assert.equal(findSent(f.feishu,'此子 Agent 的话题仅同步状态')?.target.rootId,legacyId);
+});
+
+test('parallel read-only subagents share one board card and a later round opens a new one',async t=>{
+  const f=fixture(t);
+  const now=new Date().toISOString();
+  const main=f.t3.active.get('main')!;
+  const agent=(id:string,extra:Partial<Subagent>={}):Subagent=>({
+    id,title:`任务 ${id}`,status:'running',detail:'正在执行',startedAt:now,updatedAt:now,...extra});
+  main.subagents=[agent('a'),agent('b'),agent('c')];
+  await f.bridge.tick();
+  const boards=()=>[...f.feishu.sent.values()].filter(sent=>sent.message.content.includes('子任务进度'));
+  assert.equal(boards().length,1,'同一轮并行派发的只读子任务只发一张看板卡');
+  const board=boards()[0]!;
+  assert.deepEqual(board.target,{chatId:chat,rootId:undefined});
+  assert.match(board.message.content,/本轮子任务（已完成 0 \/ 共 3 · 运行中 3）/);
+  for(const id of ['a','b','c'])assert.match(board.message.content,new RegExp(`任务 ${id}`));
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM outbox WHERE key LIKE 'subagent:%'").get()?.n,0);
+  const batches=()=>JSON.parse(f.store.meta('subagentBoards:main')!) as {boardId:string;agentIds:string[];active:boolean}[];
+  assert.deepEqual(batches()[0]?.agentIds,['a','b','c']);
+  assert.equal(batches()[0]?.active,true);
+
+  main.subagents[0]!.status='completed';
+  main.subagents[0]!.completedAt=new Date(Date.parse(now)+60000).toISOString();
+  await f.bridge.tick();
+  assert.equal(f.feishu.updates.filter(update=>update.id===board.id).length,1,'状态变化原地更新同一张看板卡');
+  assert.match(board.message.content,/本轮子任务（已完成 1 \/ 共 3 · 运行中 2）/);
+  assert.match(board.message.content,/耗时 1 分 0 秒/);
+
+  for(const agent of main.subagents){
+    agent.status='completed';
+    agent.completedAt=new Date(Date.parse(now)+120000).toISOString();
+  }
+  await f.bridge.tick();
+  assert.match(board.message.content,/本轮子任务（已完成 3 \/ 共 3）/);
+  assert.equal(batches()[0]?.active,false);
+
+  // 下一轮新派只读子任务：开启新看板卡，而不是覆盖已结束的旧看板。
+  main.activeRunId='round-2';
+  main.subagents=[...main.subagents,agent('d',{detail:'下一轮任务'})];
+  await f.bridge.tick();
+  assert.equal(boards().length,2);
+  assert(!board.message.content.includes('任务 d'),'已结束的看板不再追加新子任务');
+  assert.match(boards()[1]!.message.content,/本轮子任务（已完成 0 \/ 共 1 · 运行中 1）/);
+  assert.match(boards()[1]!.message.content,/下一轮任务/);
+  assert.equal(batches().length,2);
+  assert.deepEqual(batches()[1]?.agentIds,['d']);
+  assert.equal(batches()[1]?.active,true);
+  assert.equal(batches()[0]?.active,false);
+  assert.equal(f.store.deliveredId(`subagent-board:${batches()[0]!.boardId}`),board.id);
+  assert.equal(f.feishu.updates.filter(update=>update.id===board.id).length,2,'旧看板的最后一次更新是本轮终态');
+});
+
+test('an interactive subagent keeps its topic root while read-only peers share the board',async t=>{
+  const f=fixture(t);
+  const now=new Date().toISOString();
+  const main=f.t3.active.get('main')!;
+  const interactive:Subagent={id:'agent-live',childThreadId:'child-live',title:'可交互任务',
+    status:'running',startedAt:now,updatedAt:now};
+  const readOnly=(id:string):Subagent=>({id,title:`只读任务 ${id}`,status:'running',startedAt:now,updatedAt:now});
+  main.subagents=[readOnly('r1'),interactive,readOnly('r2')];
+  const child=thread('child-live',{parentId:'main',subagentParentId:'main',provider:'claudeAgent'});
+  f.t3.active.set('child-live',child);
+  await f.bridge.tick();
+  const root=findSent(f.feishu,'可交互任务')!;
+  assert.deepEqual(root.target,{chatId:chat,rootId:undefined});
+  assert.equal(f.store.binding('child-live')?.root_id,root.id,'可交互子任务仍激活独立话题');
+  const boards=[...f.feishu.sent.values()].filter(sent=>sent.message.content.includes('子任务进度'));
+  assert.equal(boards.length,1);
+  assert.match(boards[0]!.message.content,/本轮子任务（已完成 0 \/ 共 2 · 运行中 2）/);
+  assert(!boards[0]!.message.content.includes('可交互任务'));
+  const stored=JSON.parse(f.store.meta('subagentBoards:main')!) as {agentIds:string[]}[];
+  assert.deepEqual(stored[0]?.agentIds,['r1','r2']);
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM outbox WHERE key LIKE 'subagent:%'").get()?.n,1);
+});
+
+test('queue cards only appear while they still offer controls',async t=>{
+  const f=fixture(t);
+  await f.bridge.accept(incoming('om_light_queue','Guide the current run'));
+  await f.bridge.tick();
+  const snap=f.t3.active.get('main')!;
+  const messageId=f.t3.submissions[0]!.submission.messageId;
+  const key=`queue:main:${messageId}`;
+  snap.activeRunId='live-run';
+  snap.steerTargetRunId='live-run';
+  snap.queueRuns=[{id:'light',userMessageId:messageId,status:'queued',position:1,held:false,steerPending:true,freshContext:false}];
+  await f.bridge.tick();
+  assert.equal(f.store.deliveredId(key),undefined,'无按钮的 steerPending 排队项不再新建纯状态卡');
+  assert.equal(f.store.db.prepare("SELECT count(*) AS n FROM outbox WHERE key LIKE 'queue:%'").get()?.n,0);
+  assert.deepEqual(f.feishu.reactions,[{messageId:'om_light_queue',emoji:'OneSecond'}]);
+
+  snap.queueRuns![0]!.steerPending=false;
+  await f.bridge.tick();
+  const cardId=f.store.deliveredId(key)!;
+  assert.equal(typeof cardId,'string','有可操作按钮的排队项仍正常建卡');
+  const token=f.store.db.prepare("SELECT token FROM actions WHERE request_id='light' AND json_extract(payload,'$.queue.kind')='steer'").get()?.token;
+  assert.equal(typeof token,'string');
+  const operations:QueueAction[]=[];
+  f.t3.queueAction=async (_threadId,_runId,action)=>{operations.push(action);};
+  await f.bridge.acceptClick({id:'light-steer',token:String(token),messageId:cardId,senderId:owner,appId,chatId:chat});
+  await f.bridge.tick();
+  assert.deepEqual(operations,[{kind:'steer',targetRunId:'live-run'}]);
+
+  snap.queueRuns![0]!.steerPending=true;
+  await f.bridge.tick();
+  const card=[...f.feishu.sent.values()].find(sent=>sent.id===cardId);
+  assert.match(card?.message.content??'',/正在追加引导/);
+  assert(!card?.message.content.includes('callback'),'已有卡片原地更新并移除旧按钮');
 });
 
 function cardToken(sent: Sent): string {
@@ -1143,6 +1280,56 @@ test('keeps standalone cards suppressed when known CoT progress is paged out or 
   await f.bridge.tick();
   assert.equal(f.feishu.sent.size,1);
   assert(findSent(f.feishu,second.text));
+});
+
+test('a pending message folded into CoT still posts its final answer card when the run settles',async t=>{
+  const f=fixture(t),snap=f.t3.active.get('main')!;
+  const now=new Date().toISOString();
+  const runId='pending-run';
+  snap.activeRunId=runId;
+  snap.subagents=[{id:'agent',title:'Delegated work',status:'running',startedAt:now,updatedAt:now}];
+  const trapped=message('trapped','assistant','已完成初步排查，等待子任务返回结论。',{runId,replyPlacement:'pending'});
+  snap.messages.push(trapped);
+  snap.cotRuns=[{threadId:'main',runId,createdAt:now,status:'inProgress',items:[
+    {id:'trapped-item',kind:'reasoning' as const,messageId:'trapped',text:trapped.text,complete:true,timestamp:Date.parse(now)},
+  ]}];
+  await f.bridge.tick();
+  assert(f.feishu.cotEvents.some(event=>event.content.includes('已完成初步排查')));
+  assert(!findSent(f.feishu,'已完成初步排查'),'a pending message folded into CoT must not open a chat mirror');
+
+  // The run settles and T3 promotes the pending message to the final answer.
+  snap.cotRuns![0]!.status='completed';
+  snap.cotRuns![0]!.items=[];
+  trapped.replyPlacement='answer';
+  await f.bridge.tick();
+  const card=findSent(f.feishu,'已完成初步排查');
+  assert(card,'the promoted answer must still reach the chat as a reply card');
+  assert(card!.message.content.includes("<font color='grey'>"),'it keeps the reply-card layout instead of a progress card');
+});
+
+test('a completed steer closes the current CoT segment and anchors the next one under its Feishu message',async t=>{
+  const f=fixture(t),snap=f.t3.active.get('main')!;
+  await f.bridge.accept(incoming('om_steer_input','换个方向试试'));
+  await f.bridge.tick();
+  const steerMessageId=f.t3.submissions[0]!.submission.messageId;
+  assert(f.store.isOrigin(steerMessageId),'the steer input keeps its Feishu origin receipt');
+  snap.messages.find(value=>value.id===steerMessageId)!.runId='cot-run';
+  snap.activeRunId='cot-run';
+  const created:{origin?:string}[]=[];
+  f.feishu.createCot=async(_target,origin)=>{created.push({origin});return {messageId:`om_cot_${created.length}`,cotId:`cot_${created.length}`};};
+  snap.cotRuns=[{threadId:'main',runId:'cot-run',userMessageId:'seed-input',createdAt:new Date().toISOString(),
+    status:'inProgress',items:[{id:'segment-one',kind:'reasoning' as const,text:'第一段执行进展',complete:true,timestamp:Date.now()}]}];
+  await f.bridge.tick();
+  assert.deepEqual(created,[{origin:undefined}],'the first segment opens without a Feishu anchor');
+
+  // The queue input is promoted into a completed steer of the live run.
+  snap.promotedSteers=[{userMessageId:steerMessageId,runId:'cot-run',status:'completed'}];
+  snap.cotRuns![0]!.items.push({id:'segment-two',kind:'reasoning' as const,text:'第二段执行进展',complete:true,timestamp:Date.now()});
+  await f.bridge.tick();
+  assert.deepEqual(created.map(entry=>entry.origin),[undefined,'om_steer_input']);
+  assert(f.feishu.cotEvents.some(event=>event.content.includes('第二段执行进展')));
+  await f.bridge.tick();
+  assert.equal(created.length,2,'later ticks keep appending to the steered segment');
 });
 
 test('reconciles a committed T3 message after ACK loss and a SQLite reopen', async t => {

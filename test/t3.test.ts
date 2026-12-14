@@ -466,6 +466,58 @@ test('compacts completed English Agy reasoning while preserving public progress 
   assert.equal(agy.get('provider-attempt')?.text,long);
 });
 
+test('keeps ordinal order in cotRuns and drops pure housekeeping tools',async t=>{
+  const base={threadId:'thread',runId:'r',status:'completed',updatedAt:time};
+  const {client}=await mock(t,3000,'0.1.15',{
+    turnItems:[
+      // 'second' has a later ordinal but an earlier timestamp than 'first'.
+      {...base,id:'second',type:'dynamic_tool',toolName:'Read',ordinal:2,startedAt:'2026-12-08T00:00:00Z'},
+      {...base,id:'guard',type:'dynamic_tool',toolName:'mcp__t3-code__watch_pull_request',ordinal:3,startedAt:'2026-12-08T03:00:00Z'},
+      {...base,id:'wait',type:'dynamic_tool',toolName:'t3_background_wait',ordinal:4,startedAt:'2026-12-08T03:00:00Z'},
+      {...base,id:'links',type:'dynamic_tool',toolName:'Bridge.link_pull_request',ordinal:5,startedAt:'2026-12-08T03:00:00Z'},
+      {...base,id:'first',type:'dynamic_tool',toolName:'Bash',ordinal:1,startedAt:'2026-12-08T02:00:00Z'},
+    ],
+  });
+  const snapshot=await client.snapshot('thread');
+  const items=snapshot.cotRuns![0]!.items;
+  assert.deepEqual(items.map(item=>item.id),['first','second']);
+  // Equal-or-inverted timestamps are nudged to stay strictly monotonic.
+  assert.equal(items[0]!.timestamp,Date.parse('2026-12-08T02:00:00Z'));
+  assert.equal(items[1]!.timestamp,Date.parse('2026-12-08T02:00:00Z')+1);
+  assert(!JSON.stringify(snapshot.cotRuns).includes('watch_pull_request'));
+  assert(!JSON.stringify(snapshot.cotRuns).includes('t3_background_wait'));
+});
+
+test('folds settled pending messages into CoT while a subagent is live or the message stays silent',async t=>{
+  const base={threadId:'thread',runId:'r',status:'completed',updatedAt:time};
+  const scenario=(messageId:string,createdAt:string,subagents:Json[])=>({
+    ...(subagents.length?{subagents}:{}),
+    messages:[{...base,id:messageId,role:'assistant',text:`${messageId} interim`,createdAt,complete:true}],
+    turnItems:[{...base,id:`${messageId}-item`,type:'assistant_message',messageId,ordinal:1}],
+  });
+  const agent=[{id:'agent',threadId:'thread',status:'running',updatedAt:new Date().toISOString(),
+    driver:'claudeAgent',providerInstanceId:'claude-work'}];
+  // A live delegated agent: a settled pending message joins CoT immediately.
+  const live=await (await mock(t,3000,'0.1.15',scenario('fresh-msg',new Date().toISOString(),agent))).client;
+  const withAgent=await live.snapshot('thread');
+  assert.equal(withAgent.subagents?.length,1);
+  const folded=withAgent.cotRuns![0]!.items;
+  assert.deepEqual(folded.map(item=>item.id),['fresh-msg-item']);
+  assert(folded[0]!.messageId==='fresh-msg'&&folded[0]!.complete&&folded[0]!.text.startsWith('**执行进展**'));
+
+  // Without it, a fresh pending message still waits for the timeline to classify it.
+  const quiet=await (await mock(t,3000,'0.1.15',scenario('fresh-msg',new Date().toISOString(),[]))).client;
+  const withoutAgent=await quiet.snapshot('thread');
+  assert.deepEqual(withoutAgent.cotRuns![0]!.items,[]);
+  assert.equal(withoutAgent.messages.find(value=>value.id==='fresh-msg')?.replyPlacement,'pending');
+
+  // A message silent for 5s escapes the pending slot even without a subagent.
+  const silent=await (await mock(t,3000,'0.1.15',scenario('old-msg',time,[]))).client;
+  const afterSilence=await silent.snapshot('thread');
+  assert.deepEqual(afterSilence.cotRuns![0]!.items.map(item=>item.id),['old-msg-item']);
+  assert.equal(afterSilence.messages.find(value=>value.id==='old-msg')?.replyPlacement,'pending');
+});
+
 test('does not cache an omitted or mismatched reasoning body and retries the same revision',async t=>{
   const preview={id:'thought',threadId:'thread',runId:'r',type:'reasoning',text:'T3 preview…',textOmitted:true,
     status:'completed',streaming:false,updatedAt:time};

@@ -45,6 +45,8 @@ export interface CotState {
   lastTimestamp: number;
   items: Record<string, ItemCursor>;
   segmentNotice?: ReasoningCursor;
+  // The steer input this segment was opened for; a different one closes it.
+  lastSteerMessageId?: string;
 }
 
 export interface CotBatch {
@@ -263,13 +265,10 @@ class Planner {
 
     const result = status === 'inProgress' ? undefined : JSON.stringify([status, title, item.input, item.output, item.exitCode]);
     const moved = cursor.call !== undefined && cursor.call.segment !== this.state.segment;
-    const summary = '工具动作摘要更新：' + title + (item.input ? '\n\n执行内容：\n' + item.input : '');
-    const syncSummary = status === 'inProgress' && cursor.call !== undefined &&
-      (cursor.call.title !== title || cursor.call.input !== item.input || cursor.note !== undefined);
-    if (moved && (result === undefined || cursor.result === result)) {
-      return !syncSummary || this.note(item.id, cursor, summary, item.timestamp);
-    }
-    if (!syncSummary && cursor.note && !this.closeReasoning(item.id, 'tool-note', cursor.note, item.timestamp)) return false;
+    // Live title/input updates stay silent; the terminal result event carries
+    // the final title (as a prefix) together with the input and outcome once.
+    if (moved && (result === undefined || cursor.result === result)) return true;
+    if (cursor.note && !this.closeReasoning(item.id, 'tool-note', cursor.note, item.timestamp)) return false;
     const toolCallId = this.id('tool', item.id);
     if (!cursor.call || moved) {
       const start = { toolCallId, toolCallName: 'tool', title, icon: 'default' };
@@ -277,9 +276,7 @@ class Planner {
       cursor.call = { segment: this.state.segment, phase: 'started', title, ...(item.input ? { input: item.input } : {}) };
     }
     if (!this.closeTool(item.id, cursor, item.timestamp)) return false;
-    if (status === 'inProgress') {
-      return !syncSummary || this.note(item.id, cursor, summary, item.timestamp);
-    }
+    if (status === 'inProgress') return true;
     if (cursor.result === result) return true;
     const detail = {
       toolCallId, messageId: this.id('tool-result', item.id), role: 'tool',
@@ -338,6 +335,7 @@ export function planCot(doc: CotDocument, confirmed: CotState | undefined, now: 
   if (!state.started) {
     if (!p.emit('RUN_STARTED', p.runContent(), doc.items[0]?.timestamp ?? now)) return p.batch();
     state.started = true;
+    state.lastSteerMessageId = doc.steerMessageId;
   }
 
   const terminal = doc.status !== 'inProgress';

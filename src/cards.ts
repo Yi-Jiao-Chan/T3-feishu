@@ -13,16 +13,38 @@ const subagentStatus: Record<Subagent['status'], string> = {
   idle:'空闲 · 可继续', pending:'排队中', running:'运行中', waiting:'等待中',
   completed:'已完成', failed:'失败', cancelled:'已停止', interrupted:'已停止',
 };
+// 结束态之外的子任务让看板批次保持活跃，新派发的只读子任务才会并入同一张看板。
+export const finishedSubagentStatuses = new Set<Subagent['status']>(['completed','failed','cancelled','interrupted']);
 
-export function subagentCard(agent: Subagent, interactive: boolean): PlatformMessage {
+const subagentDuration=(agent:Subagent):string|undefined=>{
   const elapsed = Date.parse(agent.completedAt??'') - Date.parse(agent.startedAt??'');
   const seconds = Math.floor(elapsed / 1000);
-  const duration = seconds >= 0 ? `耗时 ${seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ` : ''}${seconds % 60} 秒` : undefined;
-  const metadata = [agent.harness, agent.model, subagentStatus[agent.status], duration]
-    .filter((value):value is string=>Boolean(value)).map(footerText).join(' · ');
+  return seconds >= 0 ? `耗时 ${seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ` : ''}${seconds % 60} 秒` : undefined;
+};
+const subagentMeta=(agent:Subagent):string=>[agent.harness, agent.model, subagentStatus[agent.status], subagentDuration(agent)]
+  .filter((value):value is string=>Boolean(value)).map(footerText).join(' · ');
+
+export function subagentCard(agent: Subagent, interactive: boolean): PlatformMessage {
   const hint = interactive ? '在「回复话题」中继续，发送 `/stop` 停止任务。' : '此任务仅同步状态。';
-  return card('子 Agent', [`**${footerText(agent.title)}**`, metadata, agent.detail && footerText(agent.detail), hint]
+  return card('子 Agent', [`**${footerText(agent.title)}**`, subagentMeta(agent), agent.detail && footerText(agent.detail), hint]
     .filter(Boolean).join('\n\n'));
+}
+
+// 不可交互的只读子任务聚合在主群的一张看板卡里，避免每派发一个子任务就单独发一张卡刷屏。
+export function subagentBoardCard(agents: Subagent[]): PlatformMessage {
+  const finished = agents.filter(agent=>finishedSubagentStatuses.has(agent.status)).length;
+  const ongoing = ([['running','运行中'],['pending','排队中'],['waiting','等待中']] as const).flatMap(([status,label]) => {
+    const count = agents.filter(agent=>agent.status===status).length;
+    return count ? [`${label} ${count}`] : [];
+  });
+  const summary = `**本轮子任务（已完成 ${finished} / 共 ${agents.length}${ongoing.length?` · ${ongoing.join(' · ')}`:''}）**`;
+  const entries = agents.map((agent,index) => {
+    // 每个只读子任务一段：编号 + 加粗标题 + 状态/模型/耗时；详情先截断再转义，保证不超过 160 字。
+    const detail = agent.detail && agent.detail.length > 160 ? `${agent.detail.slice(0,159)}…` : agent.detail;
+    return [`${index+1}. **${footerText(agent.title)}**`, subagentMeta(agent), detail && footerText(detail)]
+      .filter(Boolean).join('\n');
+  });
+  return card('子任务进度', [summary, ...entries, '只读子任务仅同步进度。'].join('\n\n'));
 }
 const panel = (title: string, content: string, expanded = false): Json => ({
   tag:'collapsible_panel',expanded,padding:'0px',vertical_spacing:'4px',margin:'0px',

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answeredCard, card, feishuSendBody, normalizeCardContent } from '../src/cards.js';
+import { answeredCard, card, feishuSendBody, normalizeCardContent, subagentBoardCard } from '../src/cards.js';
 import { MAX_CARD_REQUEST_BYTES, paginateBody } from '../src/message-body.js';
 import type { Json } from '../src/types.js';
 
@@ -194,4 +194,24 @@ test('repeats a Markdown table header across pages without splitting rows',()=>{
     return content.slice(header.length+1).split('\n');
   });
   assert.deepEqual(rendered,rows);
+});
+
+test('aggregates read-only subagents into one compact progress board',()=>{
+  const start='2026-01-01T00:00:00.000Z';
+  const doc=JSON.parse(subagentBoardCard([
+    {id:'a',title:'整理纪要',status:'completed',model:'glm-4.5',detail:'x'.repeat(300),
+      startedAt:'2025-12-31T23:59:00.000Z',completedAt:start,updatedAt:start},
+    {id:'b',title:'第二项调查',status:'running',harness:'Agy',detail:'进行中',startedAt:start,updatedAt:start},
+    {id:'c',title:'第三项调查',status:'waiting',updatedAt:start},
+  ]).content);
+  assert.equal(doc.config.width_mode,'compact');
+  assert.equal(doc.body.elements[0].content,'子任务进度');
+  const text=doc.body.elements.map((element:any)=>element.content).join('\n');
+  assert.match(text,/本轮子任务（已完成 1 \/ 共 3 · 运行中 1 · 等待中 1）/);
+  assert.match(text,/1\. \*\*整理纪要\*\*\nglm-4\.5 · 已完成 · 耗时 1 分 0 秒/);
+  assert.match(text,/2\. \*\*第二项调查\*\*\nAgy · 运行中/);
+  assert.match(text,/3\. \*\*第三项调查\*\*\n等待中/);
+  assert(text.includes('x'.repeat(159)+'…'),'超长详情截断为 160 字内');
+  assert(!text.includes('x'.repeat(160)));
+  assert.match(text,/只读子任务仅同步进度。/);
 });

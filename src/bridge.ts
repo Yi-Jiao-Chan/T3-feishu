@@ -3,12 +3,12 @@ import { relative, isAbsolute, sep } from 'node:path';
 import { realpathSync } from 'node:fs';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, feishuSendBody, splitText, subagentCard } from './cards.js';
+import { answeredCard, card, errorCode, feishuSendBody, finishedSubagentStatuses, splitText, subagentBoardCard, subagentCard } from './cards.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type Submission, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
+import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type Submission, type Subagent, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
 
 const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [首轮输入]` 弹出选择卡：选项目和模型（优先展示收藏）并填写首轮输入，确认后创建会话、提交首轮输入并绑定当前群；在话题里创建则绑定该话题，与群互不影响；私聊里创建会新建一个群承载会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊。已绑定会话在 T3 客户端发起的侧聊也会在这里生成话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
 
@@ -72,6 +72,18 @@ type NewSessionDraft = {
 };
 const desktopSideKey=(threadId:string)=>`desktop-side:${threadId}`;
 const managedTopicKey=(key:string)=>key.startsWith('subagent:')||key.startsWith('desktop-side:');
+// 只读子任务的看板批次：同一轮并行派发的子任务聚合在主群的一张卡片里，
+// 最多保留最近 20 个批次，已全部结束的批次不再吸收新派发的子任务。
+type SubagentBoard={boardId:string;agentIds:string[];active:boolean};
+const parseSubagentBoards=(raw:string|undefined):SubagentBoard[]=>{
+  if(!raw)return[];
+  try{
+    const parsed:unknown=JSON.parse(raw);
+    return Array.isArray(parsed)?parsed.filter((entry):entry is SubagentBoard=>
+      !!entry&&typeof entry==='object'&&typeof (entry as Json).boardId==='string'&&
+      Array.isArray((entry as Json).agentIds)&&typeof (entry as Json).active==='boolean'):[];
+  }catch{return[]}
+};
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
   return count ? `\n还有 ${count} 条任务暂停在队列中。` : '';
@@ -281,6 +293,10 @@ export class Bridge {
         if(topic.message_id)binding=this.activateTopic(topic.key,m.chatId,m.rootId);
         else if(topic.state!=='needs-review')return;
         if(!binding){
+          if(topic.key.startsWith('subagent-board:')){
+            this.reply(row,target,'子任务看板仅同步进度。如需输入或提问，请直接在主会话中发送消息。');
+            this.store.state(row.id,'done');return;
+          }
           const readOnly=topic.message_id&&topic.key.startsWith('subagent:');
           this.reply(row,target,readOnly?'此子 Agent 的话题仅同步状态，请在 T3 中操作。':'暂时无法确认该话题的归属，请在 T3 中操作。');
           this.store.state(row.id,'done');return;
@@ -646,14 +662,36 @@ export class Bridge {
         handoffs.set(message.runId,message.id);
       }
     }
+    // The newest completed steer input opens the next CoT segment right under
+    // its Feishu message; entries missing from the bounded snapshot fall back
+    // to promotion order.
+    const latestSteer=new Map<string,{id:string;createdAt?:string}>();
+    for(const steer of snapshot.promotedSteers??[]){
+      if(steer.status!=='completed')continue;
+      const candidate={id:steer.userMessageId,createdAt:snapshot.messages.find(message=>message.id===steer.userMessageId)?.createdAt};
+      const prior=latestSteer.get(steer.runId);
+      if(!prior||
+          (candidate.createdAt!==undefined&&(prior.createdAt===undefined||candidate.createdAt>=prior.createdAt))||
+          (candidate.createdAt===undefined&&prior.createdAt===undefined)){
+        latestSteer.set(steer.runId,candidate);
+      }
+    }
+    const placementsById=new Map(snapshot.messages.map(message=>[message.id,message.replyPlacement]));
     for(const run of snapshot.cotRuns??[]){
       if(run.createdAt<binding.cutoff)continue;
       const items=run.items.filter(item=>!item.messageId||!existingMirror.get(`message:${binding.thread_id}:${item.messageId}:0`));
-      const staged=this.cot.stage({...run,items,handoffMessageId:handoffs.get(run.runId)},target);
+      const staged=this.cot.stage({...run,items,handoffMessageId:handoffs.get(run.runId),steerMessageId:latestSteer.get(run.runId)?.id},target);
       if(staged){
         cotKeys.set(run.runId,staged.key);
         const stagedIds=new Set(staged.messageIds);
-        for(const item of items)if(item.messageId&&stagedIds.has(item.messageId))commentary.add(item.messageId);
+        for(const item of items){
+          if(!item.messageId||!stagedIds.has(item.messageId))continue;
+          // A pending message mirrored into CoT keeps its mirror slot free:
+          // once the timeline promotes it to an answer it must still post as
+          // a regular reply instead of staying trapped in the progress stream.
+          const placement=placementsById.get(item.messageId);
+          if(placement!=='answer'&&placement!=='pending')commentary.add(item.messageId);
+        }
       }
     }
     const pastProgress=new Map<string,Set<string>>();
@@ -661,7 +699,7 @@ export class Bridge {
       if(message.role!=='assistant'||message.createdAt<binding.cutoff)continue;
       if(message.replyPlacement==='progress'){
         commentary.add(message.id);
-      }else if(message.replyPlacement!=='answer'&&message.runId&&!commentary.has(message.id)){
+      }else if(message.replyPlacement!=='answer'&&message.replyPlacement!=='pending'&&message.runId&&!commentary.has(message.id)){
         // A steering boundary can infer an answer from prior progress. Keep
         // the recorded CoT placement unless T3 confirms an actual answer.
         let ids=pastProgress.get(message.runId);
@@ -771,6 +809,11 @@ export class Bridge {
   }
   private syncSubagents(binding:Binding,snapshot:ThreadSnapshot):void{
     const since=this.store.meta('subagentTopicsSince')!;
+    const rawBoards=this.store.meta(`subagentBoards:${binding.thread_id}`);
+    const boards=parseSubagentBoards(rawBoards);
+    const agents=new Map((snapshot.subagents??[]).map(agent=>[agent.id,agent]));
+    const involved=new Set<string>();
+    const fresh:Subagent[]=[];
     for(const agent of snapshot.subagents??[]){
       const cutoff=agent.startedAt??agent.updatedAt;
       const key=`subagent:${stableId(binding.thread_id,agent.childThreadId??agent.id)}`;
@@ -785,11 +828,49 @@ export class Bridge {
           threadId:agent.childThreadId!,parentId:binding.thread_id,title:agent.title,cutoff,
         } satisfies TopicRoute));
         if(delivered)this.activateTopic(key,binding.chat_id,delivered);
+        // A topic root must be a standalone group message, including for
+        // delegated agents launched from an existing Feishu topic.
+        this.store.stage(key,{chatId:binding.chat_id},subagentCard(agent,interactive));
+        continue;
       }
-      // A topic root must be a standalone group message, including for
-      // delegated agents launched from an existing Feishu topic.
-      this.store.stage(key,{chatId:binding.chat_id},subagentCard(agent,interactive));
+      if(delivered){
+        // 升级前已发出的独立只读卡继续原地更新，避免更换卡片位置。
+        this.store.stage(key,{chatId:binding.chat_id},subagentCard(agent,false));
+        continue;
+      }
+      const board=boards.find(entry=>entry.agentIds.includes(agent.id));
+      if(board)involved.add(board.boardId);
+      else fresh.push(agent);
     }
+    const render=(board:SubagentBoard):Subagent[]=>board.agentIds
+      .map(id=>agents.get(id)).filter((agent):agent is Subagent=>Boolean(agent));
+    // 先刷新本轮匹配到的批次活跃标记，避免刚在本轮全部结束的批次吸收下一轮的新子任务。
+    for(const board of boards){
+      if(!involved.has(board.boardId))continue;
+      const rendered=render(board);
+      if(rendered.length)board.active=rendered.some(agent=>!finishedSubagentStatuses.has(agent.status));
+    }
+    if(fresh.length){
+      const first=fresh[0]!;
+      let board=boards.findLast(entry=>entry.active);
+      if(!board){
+        if(boards.length>=20)boards.splice(0,boards.length-19);
+        board={boardId:stableId('subagent-board',binding.thread_id,snapshot.activeRunId??first.id,
+          first.startedAt??first.updatedAt),agentIds:[],active:false};
+        boards.push(board);
+      }
+      board.agentIds.push(...fresh.map(agent=>agent.id));
+      involved.add(board.boardId);
+    }
+    for(const board of boards){
+      if(!involved.has(board.boardId))continue;
+      const rendered=render(board);
+      if(!rendered.length)continue;
+      board.active=rendered.some(agent=>!finishedSubagentStatuses.has(agent.status));
+      this.store.stage(`subagent-board:${board.boardId}`,{chatId:binding.chat_id},subagentBoardCard(rendered));
+    }
+    const serialized=JSON.stringify(boards);
+    if(serialized!==(rawBoards??'[]'))this.store.setMeta(`subagentBoards:${binding.thread_id}`,serialized);
   }
   private async stageBody(
     key:string,target:Target,text:string,complete:boolean,label:string,
