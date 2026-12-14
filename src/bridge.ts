@@ -8,9 +8,78 @@ import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type Submission, type Subagent, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage } from './types.js';
+import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type Submission, type Subagent, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage, type SlashCommand } from './types.js';
 
-const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [首轮输入]` 弹出选择卡：选项目和模型（优先展示收藏）并填写首轮输入，确认后创建会话、提交首轮输入并绑定当前群；在话题里创建则绑定该话题，与群互不影响；私聊里创建会新建一个群承载会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/goal <目标>` 交给 Agy\n`/btw <问题>` 创建侧聊。已绑定会话在 T3 客户端发起的侧聊也会在这里生成话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
+const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'stop', 'answer', 'btw', 'side']);
+
+const HELP = 'T3 新建的主会话会自动建群。普通消息排队进入同一 T3 会话。\n本机可继续的子 Agent 会有独立话题，可在状态卡下「回复话题」、提交审批和追加引导。\n\n**飞书桥接指令**\n`/sessions` 列出会话\n`/bind <会话 ID>` 绑定当前群\n`/new [项目 ID] [首轮输入]` 弹出选择卡：选项目和模型（优先展示收藏）并填写首轮输入，确认后创建会话、提交首轮输入并绑定当前群；在话题里创建则绑定该话题，与群互不影响；私聊里创建会新建一个群承载会话\n`@机器人 /allow @成员` 所有者授权群成员\n`/btw <问题>` 创建侧聊。已绑定会话在 T3 客户端发起的侧聊也会在这里生成话题\n`/stop` 停止当前轮，在子 Agent 话题里停止该任务（含后台工作）\n`/answer <请求 ID> <JSON 或文字>` 回答问题\n`/notify at status` 查看你在所有会话的 @ 设置，`/help notify` 查看完整用法\n`/status` 查看当前状态';
+
+function shortSlashDesc(text?: string, limit = 56): string {
+  const flat = (text ?? '').replace(/\s+/gu, ' ').trim();
+  if (!flat) return '';
+  const chars = Array.from(flat);
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : flat;
+}
+
+function formatSlashCommandsSection(
+  providers: { instanceId: string; displayName: string; slashCommands?: SlashCommand[] }[],
+  activeProvider?: string,
+): string {
+  const usable = (commands: SlashCommand[] | undefined) => {
+    const seen = new Set<string>();
+    return (commands ?? []).filter(cmd => {
+      const key = cmd.name.toLowerCase();
+      if (!cmd.name || BRIDGE_COMMANDS.has(key) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  };
+  const renderLine = (cmd: SlashCommand) => {
+    const usage = cmd.hint ? `/${cmd.name} ${cmd.hint}` : `/${cmd.name}`;
+    const desc = shortSlashDesc(cmd.description);
+    return desc ? `\`${usage}\` ${desc}` : `\`${usage}\``;
+  };
+  const splitCoreAndExtra = (commands: SlashCommand[]) => {
+    if (commands.length <= 12) return { core: commands, extra: [] as SlashCommand[] };
+    const core: SlashCommand[] = [];
+    const extra: SlashCommand[] = [];
+    for (const cmd of commands) {
+      const descLen = (cmd.description ?? '').replace(/\s+/gu, ' ').trim().length;
+      if (!cmd.name.includes(':') && descLen > 0 && descLen <= 100 && core.length < 12) core.push(cmd);
+      else extra.push(cmd);
+    }
+    return { core, extra };
+  };
+
+  if (activeProvider) {
+    const matched = providers.find(p => p.instanceId === activeProvider);
+    const commands = usable(matched?.slashCommands);
+    if (!matched) return '';
+    if (!commands.length) return `**T3 斜杠命令（${matched.displayName}）**\n当前引擎未上报可用斜杠命令。`;
+    const { core, extra } = splitCoreAndExtra(commands);
+    const lines = [`**T3 斜杠命令（${matched.displayName}）**`, ...core.map(renderLine)];
+    if (extra.length) {
+      const limit = 60;
+      const shown = extra.slice(0, limit).map(cmd => `\`/${cmd.name}\``).join(' ');
+      const suffix = extra.length > limit ? ` 等共 ${extra.length} 项` : '';
+      lines.push(`技能与扩展：${shown}${suffix}`);
+    }
+    return lines.join('\n');
+  }
+
+  const sections: string[] = [];
+  for (const provider of providers) {
+    const commands = usable(provider.slashCommands);
+    if (!commands.length) continue;
+    const { core, extra } = splitCoreAndExtra(commands);
+    const items = core.length ? core : commands.slice(0, 8);
+    const summary = items.map(cmd => `\`/${cmd.name}\``).join(' ');
+    const more = extra.length ? `（另有 ${extra.length} 项技能/扩展）` : '';
+    sections.push(`- **${provider.displayName}**：${summary}${more}`);
+  }
+  if (!sections.length) return '';
+  return ['**T3 斜杠命令（直接发送即可透传给 T3）**', ...sections, '在已绑定会话中发送 `/help` 可查看当前会话完整斜杠命令说明。'].join('\n');
+}
 
 function managedGroupName(thread:ThreadInfo):string {
   const title=thread.title.trim().replace(/^(?:(?:📌\s*)?🤖\s*)+/u,'')||'T3 会话';
@@ -467,6 +536,16 @@ export class Bridge {
     }
   }
   private reply(row:Inbox,target:Target,text:string):void {this.store.stage(`reply:${row.id}`,target,card('T3 飞书',text));}
+  private async helpText(binding:Binding|undefined,threads:ThreadInfo[]):Promise<string>{
+    try{
+      const choices=await this.t3.sessionCreationChoices();
+      const activeProvider=binding?threads.find(t=>t.id===binding.thread_id)?.provider:undefined;
+      const t3Section=formatSlashCommandsSection(choices.providers,activeProvider);
+      return t3Section?`${HELP}\n\n${t3Section}`:HELP;
+    }catch{
+      return HELP;
+    }
+  }
   private async handleMessage(row:Inbox,threads:ThreadInfo[]):Promise<void> {
     const m=JSON.parse(row.payload) as Incoming;
     // A message on a topic group's timeline opens its own topic and arrives
@@ -522,7 +601,7 @@ export class Bridge {
     if(pendingOperation){await this.operation(row,JSON.parse(pendingOperation));return;}
     if(command==='/help'){
       const notify=args.length===1&&args[0]!.replace(/^\//,'')==='notify';
-      this.reply(row,target,notify?NOTIFY_HELP:HELP);
+      this.reply(row,target,notify?NOTIFY_HELP:await this.helpText(binding,threads));
       this.store.state(row.id,'done');return;
     }
     if(command==='/notify'){

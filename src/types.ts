@@ -113,9 +113,18 @@ export interface ThreadSnapshot {
 export interface Submission {
   commandId: string; messageId: string; text: string; attachments: Attachment[];
 }
+export interface SlashCommand {
+  name: string;
+  description?: string;
+  hint?: string;
+}
 export interface SessionChoices {
   projects: { id: string; name: string }[];
-  providers: { instanceId: string; displayName: string; models: { slug: string; name: string; isDefault: boolean; effort?: { id: string; choices: { id: string; isDefault: boolean }[] } }[] }[];
+  providers: {
+    instanceId: string; displayName: string;
+    models: { slug: string; name: string; isDefault: boolean; effort?: { id: string; choices: { id: string; isDefault: boolean }[] } }[];
+    slashCommands?: SlashCommand[];
+  }[];
   favorites: { provider: string; model: string }[];
   defaultSelection?: { instanceId: string; model: string };
 }

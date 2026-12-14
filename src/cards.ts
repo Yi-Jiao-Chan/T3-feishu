@@ -353,7 +353,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   } else if (buttons.length) {
     elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});
   }
-  return {type:'interactive',content:normalizeCardContent(JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'6px',elements}}))};
+  return {type:'interactive',content:normalizeCardContent(JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking || (title === 'T3 飞书' && body.length > 260) ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'6px',elements}}))};
 }
 export function answeredCard(request: AnsweredRequest): PlatformMessage {
   return card('已回答',request.questions.map(question=>{

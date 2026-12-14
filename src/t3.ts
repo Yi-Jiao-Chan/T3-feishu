@@ -757,6 +757,16 @@ export class T3Client implements T3Port {
         slug: string(model.slug), name: string(model.name), isDefault: model.isDefault === true,
         effort: effortDescriptor(model),
       })).filter(model => model.slug),
+      slashCommands: rows(entry.slashCommands).map(cmd => {
+        const name = string(cmd.name).replace(/^\/+/, '');
+        const description = optional(cmd.description);
+        const hint = optional(record(cmd.input).hint);
+        return {
+          name,
+          ...(description ? { description } : {}),
+          ...(hint ? { hint } : {}),
+        };
+      }).filter(cmd => cmd.name),
     })).filter(provider => provider.instanceId && provider.models.length);
     const settings = record(config.settings);
     const defaults = record(settings.defaultModelSelection);

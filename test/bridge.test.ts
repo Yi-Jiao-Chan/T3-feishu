@@ -2154,3 +2154,51 @@ test('embeds mirrored image attachments in the message card and sends file attac
   assert(fileMsg, '非图片文件应作为独立文件消息发出');
   assert.deepEqual(fileMsg.target, { chatId: chat, rootId: cardMsg.id }, '非图片文件应回复到该用户消息卡片的话题中');
 });
+
+test('/help prints T3 slash commands separately for bound and unbound chats', async t => {
+  const f = fixture(t);
+  f.t3.choices = {
+    projects: [{ id: 'proj', name: 'project' }],
+    providers: [
+      {
+        instanceId: 'antigravity',
+        displayName: 'Antigravity',
+        models: [{ slug: 'gemini-4', name: 'Gemini 4', isDefault: true }],
+        slashCommands: [
+          { name: 'goal', description: 'Run until the specified goal is completely finished.' },
+          { name: 'compact', description: 'Compact the conversation now.', input: undefined } as any,
+          { name: 'help', description: 'Should be filtered because bridge handles /help' },
+          ...Array.from({ length: 12 }, (_, i) => ({
+            name: `skill-${i + 1}`,
+            description: 'A long skill trigger description '.repeat(6),
+          })),
+        ],
+      },
+      {
+        instanceId: 'claudeAgent',
+        displayName: 'Claude',
+        models: [{ slug: 'claude-4', name: 'Claude 4', isDefault: true }],
+        slashCommands: [{ name: 'compact', description: 'Summarize the conversation', hint: '<instructions>' }],
+      },
+    ],
+    favorites: [],
+  };
+
+  // 已绑定会话（默认 provider 为 antigravity）：只打印当前引擎的 T3 斜杠命令
+  await f.bridge.accept({ ...incoming('om_help_bound', '/help'), isPrivate: false, mentioned: true });
+  await f.bridge.tick();
+  const boundHelp = findSent(f.feishu, 'T3 斜杠命令（Antigravity）');
+  assert(boundHelp, '已绑定会话应单独展示当前引擎的 T3 斜杠命令');
+  assert(boundHelp.message.content.includes('飞书桥接指令'));
+  assert(boundHelp.message.content.includes('`/goal`'));
+  assert(boundHelp.message.content.includes('技能与扩展：'));
+  assert(!boundHelp.message.content.includes('Should be filtered'));
+
+  // 未绑定会话（私聊）：汇总各已启用引擎的 T3 斜杠命令
+  await f.bridge.accept({ ...incoming('om_help_unbound', '/help'), chatId: 'oc_p2p_unbound', isPrivate: true });
+  await f.bridge.tick();
+  const unboundHelp = findSent(f.feishu, 'T3 斜杠命令（直接发送即可透传给 T3）');
+  assert(unboundHelp, '未绑定会话应按引擎汇总 T3 斜杠命令');
+  assert(unboundHelp.message.content.includes('Antigravity'));
+  assert(unboundHelp.message.content.includes('Claude'));
+});
