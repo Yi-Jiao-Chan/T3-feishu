@@ -1009,7 +1009,7 @@ export class T3Client implements T3Port {
       // Claude Code 的 extended thinking 草稿动辄数千字且频繁分段，跳过内部
       // reasoning，仅保留执行进展（commentary）、计划与实质性工具调用。
       if (projected.type === 'reasoning' && driver === 'claudeAgent') continue;
-      const compact = projected.type === 'reasoning' && driver === 'antigravity';
+      const compact = projected.type === 'reasoning' && (driver === 'antigravity' || driver === 'opencode');
       // Decide on the completed reasoning entry so the leading words of a
       // long paragraph never reach Feishu as a streaming preview.
       if (compact && projected.streaming === true) continue;

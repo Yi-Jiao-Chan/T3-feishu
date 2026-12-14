@@ -496,6 +496,21 @@ test('omits verbose Claude extended thinking and housekeeping tools while keepin
   assert(!snapshot.reasoning?.some(r=>r.id==='claude-think'));
 });
 
+test('compacts verbose English OpenCode reasoning while keeping bold section headings',async t=>{
+  const long='I am currently distilling the primary source material into clear and accessible prose while verifying every paragraph against the repository instructions before writing.';
+  const base={threadId:'thread',runId:'oc-run',startedAt:time,updatedAt:time,status:'completed'};
+  const {client}=await mock(t,3000,'0.1.15',{
+    providerThreads:[{id:'oc-thread',driver:'opencode'}],
+    runs:[{id:'oc-run',status:'running',providerThreadId:'oc-thread'}],
+    turnItems:[
+      {...base,id:'oc-think',type:'reasoning',text:`**Synthesizing core translated concepts**\n\n${long}`,streaming:false,ordinal:1},
+    ],
+  });
+  const snapshot=await client.snapshot('thread');
+  const items=snapshot.cotRuns!.find(run=>run.runId==='oc-run')!.items;
+  assert.deepEqual(items.map(item=>[item.id,item.text]),[['oc-think','**Synthesizing core translated concepts**']]);
+});
+
 test('keeps ordinal order in cotRuns and drops pure housekeeping tools',async t=>{
   const base={threadId:'thread',runId:'r',status:'completed',updatedAt:time};
   const {client}=await mock(t,3000,'0.1.15',{
