@@ -14,7 +14,22 @@ interface Stream {
 // Native CoT has no documented idempotency/readback cursor. Unknown mutations
 // remain quarantined; only a confirmed initial rejection permits card fallback.
 export class CotDelivery {
+  // 缓存已关闭且未发生变化的 CoT 签名，避免每次同步活跃会话时重复从 SQLite
+  // 读出几百 KB 的历史 document 做 JSON.parse/stringify。
+  private readonly closedCache = new Map<string, { sig: string; messageIds: string[] }>();
   constructor(private store: Store, private feishu: FeishuPort, private log: (event: string) => void) {}
+
+  private closedSignature(doc: CotDocument, target: Target): string {
+    return JSON.stringify([
+      target.chatId, target.rootId ?? '', doc.status, doc.steerMessageId ?? '',
+      doc.items.length, doc.items.map(item => [item.id, item.detailOmitted ? 1 : 0]),
+    ]);
+  }
+
+  private rememberClosed(key: string, sig: string, messageIds: string[]): void {
+    if (this.closedCache.size >= 2000) this.closedCache.delete(this.closedCache.keys().next().value!);
+    this.closedCache.set(key, { sig, messageIds });
+  }
 
   private get(key: string): Stream | undefined {
     return this.store.db.prepare('SELECT * FROM cot_streams WHERE key=?').get(key) as unknown as Stream | undefined;
@@ -30,7 +45,13 @@ export class CotDelivery {
   }
 
   stage(doc: CotDocument, target: Target): {key: string; messageIds: string[]} | undefined {
-    const key=stableId('cot',doc.threadId,doc.runId),previous=this.get(key);
+    const key=stableId('cot',doc.threadId,doc.runId);
+    const sig=doc.status!=='inProgress'?this.closedSignature(doc,target):undefined;
+    if(sig!==undefined){
+      const cached=this.closedCache.get(key);
+      if(cached?.sig===sig)return {key,messageIds:cached.messageIds};
+    }
+    const previous=this.get(key);
     if(!previous&&doc.status!=='inProgress'&&doc.createdAt<this.store.meta('nativeCotSince')!)return;
     const staged = (document: CotDocument) => ({key, messageIds: document.items.flatMap(item => item.messageId ?? [])});
     if(previous){
@@ -62,7 +83,12 @@ export class CotDelivery {
         if(previous.state!=='closed')return staged(old);
         const recovered=doc.items.some(item=>items.get(item.id)?.detailOmitted && !item.detailOmitted);
         const added=doc.items.some(item=>!items.has(item.id));
-        if(!recovered&&!added&&doc.status!=='inProgress')return staged(old);
+        if(!recovered&&!added&&doc.status!=='inProgress'){
+          const result=staged(old);
+          if(sig!==undefined)this.rememberClosed(key,sig,result.messageIds);
+          return result;
+        }
+        this.closedCache.delete(key);
         const merged={...doc,items:mergeItems()};
         const next=nextCotSegment(merged,confirmed,true);
         next.lastSteerMessageId=merged.steerMessageId;

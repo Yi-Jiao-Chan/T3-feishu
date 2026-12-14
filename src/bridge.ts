@@ -107,7 +107,9 @@ export class Bridge {
   private inboxWake = false;
   private lastFullSyncAt = 0;
   private lastShellSyncAt = 0;
+  private lastThreadRunAt = 0;
   private flushScheduled = false;
+  private debounceTimer?: ReturnType<typeof setTimeout>;
   private activeLoop?: Promise<void>;
   constructor(readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,private log:Log=()=>{}) {
     this.cot=new CotDelivery(store,feishu,event=>this.log(event));
@@ -132,7 +134,7 @@ export class Bridge {
     await this.tick();
   }
   async stop(): Promise<void> {
-    this.stopped=true;if(this.timer)clearInterval(this.timer);this.unsubscribe?.();
+    this.stopped=true;if(this.timer)clearInterval(this.timer);if(this.debounceTimer)clearTimeout(this.debounceTimer);this.unsubscribe?.();
     // Do not close SQLite while an in-flight effect still records its receipt.
     while(this.running) await new Promise(r=>setTimeout(r,25));
     await this.feishu.close();await this.t3.close();
@@ -193,8 +195,19 @@ export class Bridge {
   }
   // 运行中或已排队的唤醒只更新标记；空闲时用微任务合并触发一次 drain，
   // 保证同一时刻最多只有一个轮次在执行。
-  private wake():void{
+  private wake(immediate = true):void{
     if(this.stopped||this.running||this.flushScheduled)return;
+    if(!immediate&&!this.inboxWake&&!this.fullSyncNeeded){
+      const wait=200-(Date.now()-this.lastThreadRunAt);
+      if(wait>0){
+        if(!this.debounceTimer){
+          this.debounceTimer=setTimeout(()=>{this.debounceTimer=undefined;this.wake(true)},wait);
+          this.debounceTimer.unref();
+        }
+        return;
+      }
+    }
+    if(this.debounceTimer){clearTimeout(this.debounceTimer);this.debounceTimer=undefined;}
     this.flushScheduled=true;
     const loop=(async()=>{this.flushScheduled=false;await this.drain()})();
     this.activeLoop=loop;
@@ -214,22 +227,24 @@ export class Bridge {
       if(Date.now()-this.lastFullSyncAt>=120_000)this.fullSyncNeeded=true;
       else for(const id of this.activeBindings)this.dirtyThreads.add(id);
     }
-    this.wake();
+    // 飞书入站与全量对账立刻唤醒；高频流式 thread 变更做 200ms leading+trailing 合并，
+    // 兼顾首帧零延迟与流式期 CPU 控制。
+    this.wake(kind!=='thread');
   }
   private async drain():Promise<void>{
     for(let rounds=0;rounds<8;rounds++){
       if(this.stopped||this.running)break;
       if(!this.inboxWake&&!this.shellWake&&!this.fullSyncNeeded&&!this.dirtyThreads.size)break;
-      await this.round(this.fullSyncNeeded);
+      await this.round(this.fullSyncNeeded,this.lastFullSyncAt>0);
     }
   }
-  private async round(full:boolean):Promise<void>{
+  private async round(full:boolean,skipSettled = false):Promise<void>{
     if(this.running||this.stopped)return;
     this.running=true;
     try{
       if(full){
         this.inboxWake=false;this.shellWake=false;this.fullSyncNeeded=false;this.dirtyThreads.clear();
-        await this.fullRound();
+        await this.fullRound(skipSettled);
         const now=Date.now();
         this.lastFullSyncAt=now;
         this.lastShellSyncAt=now;
@@ -237,9 +252,10 @@ export class Bridge {
         const doShell=this.shellWake;
         this.inboxWake=false;this.shellWake=false;
         await this.incrementalRound(doShell);
+        this.lastThreadRunAt=Date.now();
       }
     }catch(e){this.log('poll.deferred',{kind:errorCode(e)})}
-    finally{this.running=false;this.wake()}
+    finally{this.running=false;this.wake(this.inboxWake||this.fullSyncNeeded)}
   }
   private async processInboxRow(row:Inbox,threads:ThreadInfo[]):Promise<void>{
     const event=JSON.parse(row.payload) as Incoming|CardClick;
@@ -260,16 +276,21 @@ export class Bridge {
       }
     }
   }
-  private async fullRound():Promise<void>{
+  private async fullRound(skipSettled = false):Promise<void>{
     const threads=await this.t3.threads();
     if(this.config.discovery.enabled&&this.config.feishu.ownerId){try{await this.discover(threads)}catch(e){this.log('discovery.deferred',{kind:errorCode(e)})}}
     for(const row of this.store.pending())await this.processInboxRow(row,threads);
     await this.discoverDesktopSides(threads);
-    // 已归档会话不会再变化：连同以其为父会话的子任务绑定一起跳过，
-    // 不再为它们发起 snapshot 请求。
+    // 已归档会话不会再变化：连同以其为父会话的子任务绑定一起跳过；
+    // 定时兜底对账同时跳过已 settled 且当前非活跃的旧会话，若重新活跃仍由 onChange(threadId) 唤醒。
     const archivedIds=new Set(threads.filter(value=>value.archived).map(value=>value.id));
-    const bindings=this.store.bindings().filter(binding=>
-      !archivedIds.has(binding.thread_id)&&!(binding.subagent_parent_id&&archivedIds.has(binding.subagent_parent_id)));
+    const settledIds=skipSettled?new Set(threads.filter(value=>value.settled).map(value=>value.id)):undefined;
+    const bindings=this.store.bindings().filter(binding=>{
+      if(archivedIds.has(binding.thread_id)||(binding.subagent_parent_id&&archivedIds.has(binding.subagent_parent_id)))return false;
+      if(settledIds&&!this.activeBindings.has(binding.thread_id)&&
+        (settledIds.has(binding.thread_id)||(binding.subagent_parent_id&&settledIds.has(binding.subagent_parent_id))))return false;
+      return true;
+    });
     await this.syncBindings(bindings);
     await this.flush();
     this.store.setMeta('lastSuccessfulPoll',new Date().toISOString());
@@ -341,6 +362,10 @@ export class Bridge {
     if(prior)return prior.chat_id===chatId&&prior.root_id===rootId&&prior.subagent_parent_id===subagentParent?prior:undefined;
     if(this.store.target(chatId,rootId))return;
     this.store.bind(route.threadId,{chatId,rootId},route.title,route.cutoff,subagentParent??undefined);
+    // 新激活的子 Agent / 侧聊话题立刻加入脏队列并唤醒同步，避免干等下一次定时全量轮询才推 CoT。
+    this.activeBindings.add(route.threadId);
+    this.dirtyThreads.add(route.threadId);
+    if(this.timer)this.wake(true);
     return this.store.binding(route.threadId);
   }
   private async discoverDesktopSides(threads:ThreadInfo[]):Promise<void>{

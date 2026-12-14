@@ -2060,3 +2060,40 @@ test('a completed unchanged message skips repeat pagination work on later rounds
   assert.equal(stageCalls, 1, '内容变化时重新分页并刷新卡片');
   assert(findSent(f.feishu, '内容更新后的回复'));
 });
+
+test('newly activated subagent topics sync their CoT immediately without waiting for full poll', async t => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const f = fixture(t);
+  await f.bridge.start();
+  const now = new Date().toISOString();
+  const child = thread('child-instant', { parentId: 'main', subagentParentId: 'main', provider: 'claudeAgent' });
+  child.cotRuns = [{
+    threadId: 'child-instant',
+    runId: 'child-run-1',
+    createdAt: now,
+    status: 'inProgress',
+    items: [{ id: 'r1', kind: 'reasoning', text: '子任务实时思考', complete: false, timestamp: Date.now() }],
+  }];
+  f.t3.active.set('child-instant', child);
+  f.t3.active.get('main')!.subagents = [{
+    id: 'agent-instant',
+    childThreadId: 'child-instant',
+    title: '即时同步子任务',
+    status: 'running',
+    startedAt: now,
+    updatedAt: now,
+  }];
+  const createdTargets: Array<{ chatId: string; rootId?: string }> = [];
+  f.feishu.createCot = async (target) => {
+    createdTargets.push(target);
+    return { messageId: 'om_child_cot', cotId: 'cot_child_1' };
+  };
+  f.t3.fire('main');
+  await settle();
+  const root = findSent(f.feishu, '即时同步子任务');
+  assert(root, '主群发出子任务卡片');
+  assert.equal(f.store.binding('child-instant')?.root_id, root.id);
+  assert(createdTargets.some(target => target.rootId === root.id), '子任务话题无需等待全量轮询即刻创建 CoT');
+  assert(f.feishu.cotEvents.some(event => event.content.includes('子任务实时思考')));
+  await f.bridge.stop();
+});
