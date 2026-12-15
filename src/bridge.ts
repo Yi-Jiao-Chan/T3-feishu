@@ -1433,8 +1433,7 @@ export class Bridge {
     if(message.turnMetrics?.turnId&&message.turnMetrics.turnUsage){
       this.store.recordTurnUsage(binding.thread_id,message.turnMetrics.turnId,message.turnMetrics.turnUsage);
     }
-    const totals=message.complete&&(message.turnMetrics?.turnUsage||saved.footerMetrics?.length||saved.metrics)
-      ?this.store.threadTokenTotals(binding.thread_id):undefined;
+    const totals=message.complete?this.store.threadTokenTotals(binding.thread_id):undefined;
     const fresh=message.complete
       ?buildFooterPresentation(resolvedContext,message.turnMetrics,totals)
       :(resolvedContext?{tags:[{text:resolvedContext,color:'wathet' as const}],footerMetrics:[]}:{tags:[],footerMetrics:[]});
@@ -1442,7 +1441,8 @@ export class Bridge {
     const shouldUpgradeMetrics=fresh.footerMetrics.length>0&&(
       !saved.footerMetrics?.length||
       saved.footerMetrics.some(m=>m.label==='首字')||
-      (fresh.footerMetrics.some(m=>m.label==='本轮')&&!saved.footerMetrics.some(m=>m.label==='本轮'))
+      (fresh.footerMetrics.some(m=>m.label==='本轮')&&!saved.footerMetrics.some(m=>m.label==='本轮'))||
+      (fresh.footerMetrics.some(m=>m.label==='累计')&&!saved.footerMetrics.some(m=>m.label==='累计'))
     );
     const shouldUpgradeTags=fresh.tags.length>0&&(
       !saved.footerTags?.length||
