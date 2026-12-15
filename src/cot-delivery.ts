@@ -100,6 +100,8 @@ export class CotDelivery {
     }
     const previous=this.get(key);
     if(!previous&&doc.status!=='inProgress'&&doc.createdAt<this.store.meta('nativeCotSince')!)return;
+    // 从未建过流且无任何可见步骤的中断轮次（如刚排队就被取消/转 steer），不再凭空发一条「任务中断」空 CoT。
+    if(!previous&&doc.status==='interrupted'&&doc.items.length===0)return;
     const staged = (document: CotDocument) => ({key, messageIds: document.items.flatMap(item => item.messageId ?? [])});
     if(previous){
       if(previous.chat_id!==target.chatId||previous.root_id!==(target.rootId??'')){

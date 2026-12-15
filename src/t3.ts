@@ -1126,18 +1126,23 @@ export class T3Client implements T3Port {
         ?? [...messages.values()].reverse().find(m => m.runId === runId && m.role === 'assistant' && m.replyPlacement !== 'progress');
       if (targetMsg) targetMsg.renderedVisuals = [...(targetMsg.renderedVisuals ?? []), ...pending];
     }
-    const cotRuns:CotDocument[]=projectedRuns.filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').map(run=>{
+    const promotedSteerMessages=new Set(promotedSteers.map(steer=>steer.userMessageId));
+    const cotRuns:CotDocument[]=projectedRuns.filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').flatMap(run=>{
       const runId=string(run.id),createdAt=string(run.requestedAt)||string(run.startedAt)||thread.createdAt;
+      const userMessageId=optional(run.userMessageId);
       // Keep the ordinal order from orderedItems; only nudge timestamps so
       // they stay strictly monotonic for the CoT wire clock.
       const items=itemsByRun.get(runId)??[];
+      // 排队消息被 promote 成 steer 注入其他轮次后，原占位 run 会被立刻标为 cancelled/interrupted 且无任何 items；
+      // 过滤掉这类空占位 run，避免在飞书额外弹出一条「任务中断」的幽灵 CoT。
+      if(!items.length&&(run.status==='cancelled'||(run.status==='interrupted'&&userMessageId&&promotedSteerMessages.has(userMessageId))))return [];
       let previous=0;
       for(const item of items){
         if(item.timestamp<=previous)item.timestamp=previous+1;
         previous=item.timestamp;
       }
       const status:CotDocument['status']=run.status==='completed'?'completed':run.status==='failed'?'failed':run.status==='interrupted'||run.status==='cancelled'?'interrupted':'inProgress';
-      return {threadId,runId,userMessageId:optional(run.userMessageId),createdAt,status,items};
+      return [{threadId,runId,userMessageId,createdAt,status,items}];
     });
     // A tool can appear in both visibleTurnItems and turnItems. Use the
     // ID-deduplicated projection when matching an approval to its command.

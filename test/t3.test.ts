@@ -537,6 +537,24 @@ test('attaches html_render visuals with their preceding html_preview PNG to the 
   }]);
 });
 
+test('omits empty cancelled or steer-promoted placeholder runs from cotRuns',async t=>{
+  const base={threadId:'thread',startedAt:time,updatedAt:time};
+  const {client}=await mock(t,3000,'0.1.15',{
+    providerThreads:[{id:'agy-thread',driver:'antigravity'}],
+    runs:[
+      {id:'run-active',status:'running',userMessageId:'u1',providerThreadId:'agy-thread'},
+      {id:'run-placeholder',status:'interrupted',userMessageId:'u-steer',providerThreadId:'agy-thread'},
+      {id:'run-cancelled',status:'cancelled',userMessageId:'u-cancel',providerThreadId:'agy-thread'},
+    ],
+    turnItems:[
+      {...base,id:'cmd-1',runId:'run-active',type:'command_execution',status:'running',input:'echo ok',ordinal:1},
+      {...base,id:'steer-1',runId:'run-active',type:'user_message',inputIntent:'promoted_queued_to_steer',messageId:'u-steer',status:'completed',ordinal:2},
+    ],
+  });
+  const snapshot=await client.snapshot('thread');
+  assert.deepEqual(snapshot.cotRuns?.map(r=>r.runId),['run-active']);
+});
+
 test('keeps ordinal order in cotRuns and drops pure housekeeping tools',async t=>{
   const base={threadId:'thread',runId:'r',status:'completed',updatedAt:time};
   const {client}=await mock(t,3000,'0.1.15',{
