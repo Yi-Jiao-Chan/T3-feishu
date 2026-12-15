@@ -301,24 +301,24 @@ function runReplyMetadata(
     const firstStaticStart=genItems.length?Date.parse(string(genItems[0]!.startedAt)):NaN;
     const firstOutputAt=(observedFromStart?stream?.firstOutputAt:undefined)??(Number.isFinite(firstStaticStart)?firstStaticStart:undefined);
     let ttftMs=firstOutputAt!==undefined&&Number.isFinite(startMs)&&firstOutputAt>=startMs?firstOutputAt-startMs:undefined;
-    if(ttftMs!==undefined&&((durationMs!==undefined&&ttftMs>durationMs)||ttftMs>120_000)){
-      // 防御历史 bounded 窗口截断或服务重启导致的假首字耗时
+    if(ttftMs!==undefined&&((durationMs!==undefined&&ttftMs>durationMs)||(!observedFromStart&&ttftMs>120_000))){
+      // 仅对未从头观测且被历史 bounded 分页截断的样本置空；从头观测到的真实长首字耗时如实保留。
       ttftMs=undefined;
     }
 
     const hasTools=stream?.sawTool===true||runItems.some(item=>toolLabels.has(string(item.type)));
     let tokensPerSec:number|undefined;
-    const clampRate=(tokens:number,ms:number):number|undefined=>{
+    const calcRate=(tokens:number,ms:number):number|undefined=>{
       if(tokens<=0||ms<250)return undefined;
       const rate=tokens/(ms/1000);
-      if(!Number.isFinite(rate)||rate<1||rate>600)return undefined;
+      if(!Number.isFinite(rate)||rate<=0)return undefined;
       return rate<10?Math.round(rate*10)/10:Math.round(rate);
     };
     if(!hasTools&&turnUsage&&turnUsage.outputTokens>0){
       // 单步直出：仅当从头观测到该 run 才使用内存活跃窗口，否则使用首字到结束的静态耗时
       const ms=observedFromStart&&stream&&stream.activeStreamMs>=250?stream.activeStreamMs
         :(firstOutputAt!==undefined&&Number.isFinite(endMs)&&endMs>firstOutputAt?endMs-firstOutputAt:0);
-      tokensPerSec=clampRate(turnUsage.outputTokens,ms);
+      tokensPerSec=calcRate(turnUsage.outputTokens,ms);
     }else if(hasTools){
       const stepOut=number(stepUsage.outputTokens);
       if(stepOut>0){
@@ -330,10 +330,10 @@ function runReplyMetadata(
           const tailGen=genItems.filter(item=>(Date.parse(string(item.startedAt))||0)>=lastToolEnd-100);
           ms=mergeIntervalsMs(tailGen.map(item=>[Date.parse(string(item.startedAt)),Date.parse(string(item.completedAt)||string(item.updatedAt))]));
         }
-        tokensPerSec=clampRate(stepOut,ms);
+        tokensPerSec=calcRate(stepOut,ms);
       }else if(observedFromStart&&turnUsage&&turnUsage.outputTokens>0&&stream&&stream.activeStreamMs>=500){
         // 多步工具 + 仅整轮汇总（Antigravity）：必须从头完整观测才使用活跃吐字窗口
-        tokensPerSec=clampRate(turnUsage.outputTokens,stream.activeStreamMs);
+        tokensPerSec=calcRate(turnUsage.outputTokens,stream.activeStreamMs);
       }
     }
 
