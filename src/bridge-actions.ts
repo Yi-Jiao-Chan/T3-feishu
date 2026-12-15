@@ -1,0 +1,565 @@
+import type { Config } from './config.js';
+import { Store, stableId, type Binding, type Inbox } from './store.js';
+import { card, helpCard, type HelpTableSection } from './cards.js';
+import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP } from './notifications.js';
+import { QueueFeedback, queueActions } from './queue.js';
+import { UncertainWriteError, type CardClick, type FeishuPort, type Incoming, type PendingRequest, type PlatformMessage, type Question, type QueueAction, type SlashCommand, type Submission, type T3Port, type Target, type ThreadInfo, type ThreadSnapshot } from './types.js';
+import { uploadIncomingResources } from './media-sync.js';
+import { activateTopic, allowed, allowedBinding, ensureManagedGroup } from './session-routing.js';
+
+const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'stop', 'answer', 'btw', 'side']);
+
+const HELP_INTRO = 'T3 新建的主会话会自动建群，普通消息排队进入同一会话；本机可继续的子 Agent 拥有独立话题，可在状态卡下「回复话题」、审批和追加引导。';
+
+const BRIDGE_HELP_ROWS: { cmd: string; desc: string }[] = [
+  { cmd: '`/sessions`', desc: '列出可绑定的 T3 会话' },
+  { cmd: '`/bind <会话 ID>`', desc: '将当前群或话题绑定到指定会话' },
+  { cmd: '`/new [项目] [输入]`', desc: '弹出选择卡新建会话并绑定此处（私聊会自动新建群）' },
+  { cmd: '`/btw <问题>`', desc: '创建侧聊话题，与主会话并行讨论（别名 `/side`）' },
+  { cmd: '`/stop`', desc: '停止当前执行轮次（子 Agent 话题内停止该任务）' },
+  { cmd: '`/status`', desc: '查看当前会话标题、运行状态与待处理请求数' },
+  { cmd: '`/answer <ID> <回答>`', desc: '以文字或 JSON 回答挂起的问题请求' },
+  { cmd: '`/notify at status`', desc: '查看你在所有会话的 @ 设置（发 `/help notify` 查看完整用法）' },
+  { cmd: '`@机器人 /allow @成员`', desc: '所有者授权群成员在当前群内使用机器人' },
+];
+
+// T3 常见斜杠指令的中文功能说明，避免直接截断英文 description 导致语义不清。
+const T3_SLASH_ZH: Record<string, string> = {
+  goal: '长任务模式：持续推进直到目标彻底完成',
+  compact: '压缩上下文：总结历史对话以释放上下文窗口',
+  plan: '规划模式：先做分步方案设计，对齐后再执行',
+  'grill-me': '方案拷问：通过多轮提问压测你的想法与设计',
+  schedule: '定时任务：设置一次性定时器或周期性巡检任务',
+  browser: '浏览器任务：调用浏览器搜索、访问或操作网页',
+  teamwork: '多 Agent 协作：组织团队并行推进复杂项目',
+  learn: '经验沉淀：复盘纠偏或复杂流程并固化为长期规则',
+  boost: '深度模式：多视角规划、深度思考与严格验证',
+  swarm: '蜂群并行：多 Agent 共享消息板并行拆分执行',
+  'code-review': '代码审查：并行审查分支、PR/MR 或提交改动',
+  research: '深度调研：基于一手资料调研并沉淀 Markdown 报告',
+  'diagnosing-bugs': '疑难排障：系统化定位复杂 Bug 与性能回退',
+  'push-mr': '推送 MR：提交代码、同步分支并创建/更新 MR',
+  'fix-issue': '修复 MR 问题：排查 CI 失败、评审意见或合并冲突',
+  model: '切换模型：更改当前会话使用的模型或推理档位',
+  clear: '清空对话：重置当前上下文，开始全新对话',
+  review: '代码评审：审查当前工作区或分支改动',
+};
+
+const T3_CORE_ORDER = ['goal', 'compact', 'plan', 'grill-me', 'schedule', 'browser', 'teamwork', 'learn', 'boost', 'swarm', 'code-review', 'research', 'diagnosing-bugs', 'push-mr', 'fix-issue'];
+
+function cleanSlashDesc(cmd: SlashCommand): string {
+  const key = cmd.name.toLowerCase();
+  if (T3_SLASH_ZH[key]) return T3_SLASH_ZH[key]!;
+  return (cmd.description ?? '').replace(/\s+/gu, ' ').trim() || '透传给 T3 执行';
+}
+
+function buildHelpCard(
+  providers: { instanceId: string; displayName: string; slashCommands?: SlashCommand[] }[],
+  activeProvider?: string,
+): PlatformMessage {
+  const sections: HelpTableSection[] = [
+    { title: '飞书桥接指令', rows: BRIDGE_HELP_ROWS },
+  ];
+  const usable = (commands: SlashCommand[] | undefined) => {
+    const seen = new Set<string>();
+    return (commands ?? []).filter(cmd => {
+      const key = cmd.name.toLowerCase();
+      if (!cmd.name || BRIDGE_COMMANDS.has(key) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  };
+  const orderIndex = (name: string) => {
+    const idx = T3_CORE_ORDER.indexOf(name.toLowerCase());
+    return idx >= 0 ? idx : T3_CORE_ORDER.length;
+  };
+  const isCore = (cmd: SlashCommand) => {
+    const key = cmd.name.toLowerCase();
+    if (key in T3_SLASH_ZH) return true;
+    const descLen = (cmd.description ?? '').replace(/\s+/gu, ' ').trim().length;
+    return !cmd.name.includes(':') && descLen > 0 && descLen <= 100;
+  };
+
+  let extraPanel: { title: string; content: string } | undefined;
+  let note: string | undefined;
+
+  if (activeProvider) {
+    const matched = providers.find(p => p.instanceId === activeProvider);
+    if (matched) {
+      const commands = usable(matched.slashCommands);
+      const core = commands.filter(isCore).sort((a, b) => orderIndex(a.name) - orderIndex(b.name));
+      const coreNames = new Set(core.map(c => c.name.toLowerCase()));
+      const extra = commands.filter(c => !coreNames.has(c.name.toLowerCase()));
+      const tableCommands = core.length ? core.slice(0, 10) : commands.slice(0, 10);
+      if (tableCommands.length) {
+        sections.push({
+          title: `T3 常用斜杠指令（${matched.displayName}）`,
+          rows: tableCommands.map(cmd => ({ cmd: `\`/${cmd.name}\``, desc: cleanSlashDesc(cmd) })),
+        });
+      }
+      const overflowCore = core.slice(10);
+      const allExtra = [...overflowCore, ...extra];
+      if (allExtra.length) {
+        extraPanel = {
+          title: `展开其他已安装技能命令（共 ${allExtra.length} 项）`,
+          content: allExtra.map(cmd => `\`/${cmd.name}\``).join(' '),
+        };
+      }
+      note = '以上 T3 斜杠指令直接在群里发送即可透传给当前会话执行。';
+    }
+  } else {
+    const merged = new Map<string, { cmd: SlashCommand; engines: string[] }>();
+    for (const provider of providers) {
+      for (const cmd of usable(provider.slashCommands)) {
+        if (!isCore(cmd)) continue;
+        const key = cmd.name.toLowerCase();
+        const existing = merged.get(key);
+        if (existing) existing.engines.push(provider.displayName);
+        else merged.set(key, { cmd, engines: [provider.displayName] });
+      }
+    }
+    const sorted = [...merged.values()].sort((a, b) => orderIndex(a.cmd.name) - orderIndex(b.cmd.name)).slice(0, 10);
+    if (sorted.length) {
+      sections.push({
+        title: 'T3 常用斜杠指令',
+        rows: sorted.map(({ cmd }) => ({ cmd: `\`/${cmd.name}\``, desc: cleanSlashDesc(cmd) })),
+      });
+      note = '具体可用指令随会话所用引擎而定，在已绑定会话中发送 /help 可查看当前会话完整列表。';
+    }
+  }
+
+  return helpCard(HELP_INTRO, sections, extraPanel, note);
+}
+
+type NewSessionDraft = {
+  projects: { id: string; name: string }[];
+  models: { instanceId: string; slug: string; label: string }[];
+  efforts: string[];
+  fields: string[];
+  rootId: string;
+  draftId: string;
+  // A private chat cannot host a session; creation opens a managed group instead.
+  group?: true;
+};
+
+function heldQueueNote(snapshot?: ThreadSnapshot): string {
+  const count = snapshot?.heldQueueCount ?? 0;
+  return count ? `\n还有 ${count} 条任务暂停在队列中。` : '';
+}
+
+type Mutation =
+  | { kind: 'stop'; threadId: string; runId: string }
+  | { kind: 'stop-subagent'; threadId: string }
+  | { kind: 'create'; project: string; id: string; firstInput: string; target: Target; createdAt: string; provider?: string; model?: string; effort?: string; draftId?: string; group?: true }
+  | { kind: 'side'; threadId: string; id: string; question: string; target: Target; createdAt: string };
+
+const sessionTitle = (firstInput: string): string => firstInput.slice(0, 80).trim() || '飞书任务';
+
+export function decisionLabel(value: string): string {
+  return ({ accept: '允许一次', acceptForSession: '本会话允许', acceptAlways: '永久允许', decline: '拒绝', cancel: '取消' } as Record<string, string>)[value] ?? value;
+}
+
+export interface ActionContext {
+  config: Config;
+  store: Store;
+  t3: T3Port;
+  feishu: FeishuPort;
+  queue: QueueFeedback;
+  log: (event: string, detail?: Record<string, unknown>) => void;
+  isTopicGroup: (chatId: string) => Promise<boolean>;
+  flush: () => Promise<void>;
+  onTopicActivated: (threadId: string) => void;
+}
+
+function reply(ctx: ActionContext, row: Inbox, target: Target, text: string): void {
+  ctx.store.stage(`reply:${row.id}`, target, card('T3 飞书', text));
+}
+
+async function helpMessage(ctx: ActionContext, binding: Binding | undefined, threads: ThreadInfo[]): Promise<PlatformMessage> {
+  try {
+    const choices = await ctx.t3.sessionCreationChoices();
+    const activeProvider = binding ? threads.find(t => t.id === binding.thread_id)?.provider : undefined;
+    return buildHelpCard(choices.providers, activeProvider);
+  } catch {
+    return helpCard(HELP_INTRO, [{ title: '飞书桥接指令', rows: BRIDGE_HELP_ROWS }]);
+  }
+}
+
+async function newSessionCard(ctx: ActionContext, row: Inbox, target: Target, m: Incoming, args: string[]): Promise<void> {
+  const choices = await ctx.t3.sessionCreationChoices();
+  const allowedProjects = ctx.config.discovery.projectIds;
+  const projects = allowedProjects.length ? choices.projects.filter(p => allowedProjects.includes(p.id)) : choices.projects;
+  if (!projects.length) { reply(ctx, row, target, '没有可用的 T3 项目。'); return; }
+  // Offer favorites first; fall back to each provider's default model.
+  const providerById = new Map(choices.providers.map(provider => [provider.instanceId, provider]));
+  const wantedModels = choices.favorites.length ? choices.favorites :
+    choices.providers.flatMap(provider => provider.models.filter(model => model.isDefault)
+      .map(model => ({ provider: provider.instanceId, model: model.slug })));
+  const seen = new Set<string>();
+  const models = wantedModels.flatMap(favorite => {
+    const provider = providerById.get(favorite.provider), model = provider?.models.find(m => m.slug === favorite.model);
+    const key = `${favorite.provider}/${favorite.model}`;
+    if (!provider || !model || seen.has(key)) return [];
+    seen.add(key);
+    return [{
+      instanceId: provider.instanceId, slug: model.slug, label: `${provider.displayName} · ${model.name || model.slug}`,
+      effort: model.effort,
+    }];
+  });
+  // Reasoning levels differ per harness and model; offer the union with a
+  // neutral default, then let the chosen model reject unsupported levels.
+  const rank = ['low', 'medium', 'high', 'xhigh', 'max', 'ultrathink'];
+  const union = [...new Set(models.flatMap(model => model.effort?.choices.map(choice => choice.id) ?? []))];
+  const efforts = [...rank.filter(id => union.includes(id)), ...union.filter(id => !rank.includes(id))];
+  const explicit = projects.findIndex(p => p.id === args[0]);
+  const projectPick = explicit >= 0 ? explicit : projects.length === 1 ? 0 :
+    projects.findIndex(p => p.id === ctx.config.defaults.projectId);
+  const modelPick = models.findIndex(model => choices.defaultSelection &&
+    model.instanceId === choices.defaultSelection.instanceId && model.slug === choices.defaultSelection.model);
+  const defaultLevel = modelPick >= 0 ? models[modelPick]?.effort?.choices.find(choice => choice.isDefault)?.id : undefined;
+  const effortPick = defaultLevel ? efforts.indexOf(defaultLevel) + 1 : 0;
+  const firstInput = (explicit >= 0 ? args.slice(1) : args).join(' ').trim();
+  const questions: Question[] = [
+    {
+      id: 'project', text: '**项目**', options: projects.map(p => p.name || p.id.slice(0, 8)), multiple: false,
+      ...(projectPick >= 0 ? { initialIndex: projectPick } : {}),
+    },
+    ...models.length ? [{
+      id: 'model', text: '**模型**', options: models.map(model => model.label), multiple: false,
+      ...(modelPick >= 0 ? { initialIndex: modelPick } : {}),
+    } as Question] : [],
+    ...efforts.length ? [{
+      id: 'effort', text: '**思考强度**', options: ['默认', ...efforts], multiple: false,
+      initialIndex: effortPick,
+    } as Question] : [],
+    {
+      id: 'firstInput', text: '**首轮输入**', options: [], multiple: false,
+      ...(firstInput ? { defaultValue: firstInput } : {}), placeholder: '发送给新会话的首轮任务',
+    },
+  ];
+  const draftId = stableId('new-draft', row.id);
+  const draft: NewSessionDraft = {
+    projects, models, efforts,
+    fields: ['project', ...models.length ? ['model'] : [], ...efforts.length ? ['effort'] : [], 'firstInput'],
+    rootId: m.rootId ?? '', draftId, ...(m.isPrivate ? { group: true as const } : {}),
+  };
+  const token = ctx.store.action('', m.chatId, draftId, { new: draft });
+  ctx.store.stage(`new-draft:${draftId}`, target, card('新建 T3 会话',
+    m.isPrivate ? '将创建新的 T3 会话，并新建一个飞书群承载它；回复会同步到新群。' :
+      `将创建新的 T3 会话并绑定当前${m.rootId ? '话题' : '群'}。`,
+    [{ label: '创建会话', token }], questions));
+}
+
+function notificationDefaults(ctx: ActionContext) {
+  return defaultNotificationPolicy(ctx.config.notifications?.timezone ?? DEFAULT_NOTIFICATION_TIMEZONE);
+}
+
+function handleNotification(ctx: ActionContext, row: Inbox, target: Target, message: Incoming, args: string[]): void {
+  const now = Date.now();
+  const policy = ctx.store.notificationHistory(message.senderId, now, now).at(-1)?.policy ?? notificationDefaults(ctx);
+  const next = message.resources.length ? undefined : applyNotificationCommand(policy, args, now);
+  const body = next ? notificationStatus(next, now) : args.length || message.resources.length ?
+    `通知指令无效。请检查参数、未来日期和时区（${policy.timezone}）。\n\n${NOTIFY_HELP}` : NOTIFY_HELP;
+  ctx.store.finishNotification(row.id, target, card('T3 飞书', body), message.senderId, now, next === policy ? undefined : next);
+}
+
+async function dispatch(ctx: ActionContext, row: Inbox, submission: Submission): Promise<void> {
+  if (!row.thread_id) throw new Error('Missing submission target');
+  const binding = ctx.store.binding(row.thread_id);
+  const snapshot = await ctx.t3.snapshot(row.thread_id);
+  if (!binding || !allowedBinding(ctx.config, ctx.store, binding, snapshot.thread)) { ctx.store.state(row.id, 'ignored'); return; }
+  if (row.state === 'unknown') {
+    if (snapshot.messages.some(m => m.id === submission.messageId)) { ctx.store.state(row.id, 'done'); return; }
+    // T3's durable command receipt makes retrying this exact ID safe.
+  }
+  ctx.store.state(row.id, 'dispatching');
+  try { await ctx.t3.send(row.thread_id, submission); ctx.store.state(row.id, 'done'); }
+  catch (e) { ctx.store.state(row.id, e instanceof UncertainWriteError ? 'unknown' : 'failed'); throw e; }
+}
+
+async function sideChat(ctx: ActionContext, row: Inbox, binding: Binding, question: string): Promise<void> {
+  const child = stableId('side', row.id), key = `side:${row.id}`;
+  // Publish the topic first, so both the branch and its reply have one durable destination.
+  ctx.store.stage(key, { chatId: binding.chat_id }, card('T3 侧聊', question));
+  await ctx.flush(); const root = ctx.store.deliveredId(key); if (!root) return;
+  await operation(ctx, row, { kind: 'side', threadId: binding.thread_id, id: child, question, target: { chatId: binding.chat_id, rootId: root }, createdAt: new Date().toISOString() });
+}
+
+async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<void> {
+  ctx.store.setMeta(`operation:${row.id}`, JSON.stringify(op));
+  if (op.kind === 'side') ctx.store.setMeta(`feishuSideOrigin:${op.id}`, row.id);
+  const snapshot = op.kind === 'create' ? undefined : await ctx.t3.snapshot(op.threadId);
+  if (snapshot && !allowed(ctx.config, snapshot.thread)) { ctx.store.state(row.id, 'ignored'); return; }
+  const stopping = op.kind === 'stop' || op.kind === 'stop-subagent';
+  if (op.kind === 'stop-subagent') {
+    const binding = ctx.store.binding(op.threadId);
+    if (!binding?.subagent_parent_id || !snapshot || !allowedBinding(ctx.config, ctx.store, binding, snapshot.thread)) {
+      ctx.store.state(row.id, 'ignored'); return;
+    }
+  }
+  if (op.kind === 'create' && ctx.config.discovery.projectIds.length && !ctx.config.discovery.projectIds.includes(op.project)) { ctx.store.state(row.id, 'ignored'); return; }
+  // Read failures leave the durable intent retryable; only the mutation can have an uncertain receipt.
+  const exists = stopping ? false : (await ctx.t3.threads()).some(t => t.id === op.id);
+  ctx.store.state(row.id, 'dispatching');
+  try {
+    if (op.kind === 'stop-subagent') {
+      await ctx.t3.stopSubagent(op.threadId, stableId('stop-subagent', row.id));
+      const incoming = JSON.parse(row.payload) as Incoming;
+      reply(ctx, row, { chatId: incoming.chatId, rootId: incoming.rootId }, '已提交停止请求，任务状态会在子 Agent 卡片更新。');
+    } else if (op.kind === 'stop') {
+      const requested = snapshot?.activeRunId === op.runId;
+      let latest = snapshot;
+      if (requested) {
+        await ctx.t3.stop(op.threadId, op.runId, stableId('stop', row.id));
+        // A successful dispatch receipt can precede the actual interruption.
+        latest = await ctx.t3.snapshot(op.threadId).catch(() => undefined);
+      }
+      const interrupted = latest?.cotRuns?.some(run => run.runId === op.runId && run.status === 'interrupted');
+      const text = interrupted ? '当前轮已停止。' : requested ? '停止请求已提交。' : '该轮已不在执行中。';
+      const incoming = JSON.parse(row.payload) as Incoming;
+      reply(ctx, row, { chatId: incoming.chatId, rootId: incoming.rootId }, text + heldQueueNote(latest));
+    } else {
+      if (!exists) {
+        if (op.kind === 'create') await ctx.t3.create(op.project, op.id, sessionTitle(op.firstInput), op.provider ?? ctx.config.defaults.provider, stableId('create', op.id), op.model, op.effort);
+        else await ctx.t3.fork(op.threadId, op.id, stableId('fork', row.id));
+      }
+      const title = op.kind === 'create' ? sessionTitle(op.firstInput) : `侧聊：${op.question.slice(0, 30)}`;
+      let bound = op.target;
+      if (op.kind === 'create' && op.group && !ctx.store.binding(op.id)) {
+        // A private chat cannot host a session; open a managed group for it.
+        const ensured = await ensureManagedGroup(ctx, op.id, `📌 🤖 ${title}`, { rateLimitAsUncertain: true });
+        if (!ensured) throw new Error('group creation needs review');
+        bound = { chatId: ensured.chatId };
+      }
+      if (!ctx.store.binding(op.id)) ctx.store.bind(op.id, bound, title, op.createdAt);
+      if (op.kind === 'create' && op.draftId) {
+        // Retire the picker form so it cannot be submitted again.
+        ctx.store.stage(`new-draft:${op.draftId}`, op.target, card('会话已创建',
+          op.group ? `${title}\n\n已在新群「📌 🤖 ${title}」中继续，回复会同步到该群。` :
+            `${title}\n\n首轮输入已提交，回复会继续同步到${op.target.rootId ? '本话题' : '本群'}。`));
+      }
+      const submission = op.kind === 'create'
+        ? { commandId: stableId('create-send', op.id), messageId: stableId('create-message', op.id), text: op.firstInput, attachments: [] }
+        : { commandId: stableId('side-send', row.id), messageId: stableId('side-message', row.id), text: op.question, attachments: [] };
+      ctx.store.prepare(row.id, op.id, submission); ctx.store.state(row.id, 'pending');
+      // Sending has its own journal and read reconciliation; do not classify a failed read as a failed write.
+      await dispatch(ctx, { ...row, thread_id: op.id }, submission); return;
+    }
+    ctx.store.state(row.id, 'done');
+  } catch (e) {
+    if (!ctx.store.db.prepare('SELECT submission FROM inbox WHERE id=?').get(row.id)?.submission) {
+      ctx.store.state(row.id, e instanceof UncertainWriteError ? 'unknown' : 'failed');
+    }
+    throw e;
+  }
+}
+
+async function performResponse(
+  ctx: ActionContext,
+  row: Inbox,
+  threadId: string,
+  req: PendingRequest,
+  response: { decision?: string; answers?: Record<string, string[]> },
+): Promise<void> {
+  ctx.store.state(row.id, 'dispatching');
+  try { await ctx.t3.respond(threadId, req, response, stableId('respond', row.id)); ctx.store.state(row.id, 'done'); }
+  catch (e) { ctx.store.state(row.id, e instanceof UncertainWriteError ? 'unknown' : 'failed'); throw e; }
+}
+
+async function createNewSession(ctx: ActionContext, row: Inbox, click: CardClick, draft: NewSessionDraft): Promise<void> {
+  // Card-driven creation stays owner-only, matching the /new command.
+  if (click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
+  const option = (name: string) => {
+    const value = click.form?.[`q${draft.fields.indexOf(name)}`];
+    return typeof value === 'string' && /^option_\d+$/.test(value) ? Number(value.slice('option_'.length)) : undefined;
+  };
+  const project = draft.projects[option('project') ?? -1];
+  const model = draft.models[option('model') ?? -1];
+  const effortIndex = option('effort');
+  const effort = effortIndex && effortIndex > 0 ? draft.efforts[effortIndex - 1] : undefined;
+  const rawInput = click.form?.[`q${draft.fields.indexOf('firstInput')}`];
+  const firstInput = (typeof rawInput === 'string' ? rawInput : '').trim();
+  if (ctx.store.target(click.chatId, draft.rootId)) {
+    // Another card already claimed this group or topic; say so instead of failing silently.
+    reply(ctx, row, { chatId: click.chatId, rootId: draft.rootId || undefined }, '当前位置已绑定会话，这张卡片已失效。');
+    ctx.store.state(row.id, 'done'); return;
+  }
+  if (!project || !firstInput) { ctx.store.state(row.id, 'ignored'); return; }
+  // The draft ID keeps every submission of the same card on one thread ID, so
+  // resubmitting or retrying a click reconciles instead of duplicating.
+  await operation(ctx, row, {
+    kind: 'create', project: project.id, id: stableId('new', draft.draftId), firstInput,
+    provider: model?.instanceId, model: model?.slug, effort, draftId: draft.draftId, ...(draft.group ? { group: true as const } : {}),
+    target: { chatId: click.chatId, rootId: draft.rootId || undefined }, createdAt: new Date().toISOString(),
+  });
+}
+
+export async function handleMessage(ctx: ActionContext, row: Inbox, threads: ThreadInfo[]): Promise<void> {
+  const m = JSON.parse(row.payload) as Incoming;
+  // A message on a topic group's timeline opens its own topic and arrives
+  // without a root; the message itself is that topic's root, so route and
+  // bind by it just like an explicit topic reply.
+  if (!m.rootId && !m.isPrivate && await ctx.isTopicGroup(m.chatId)) m.rootId = m.id;
+  const target = { chatId: m.chatId, rootId: m.rootId };
+  let binding = ctx.store.target(m.chatId, m.rootId);
+  if (!binding && m.rootId) {
+    const topic = ctx.store.managedTopic(m.chatId, m.rootId);
+    if (topic) {
+      if (topic.message_id) binding = activateTopic(ctx.store, topic.key, m.chatId, m.rootId, ctx.onTopicActivated);
+      else if (topic.state !== 'needs-review') return;
+      if (!binding) {
+        if (topic.key.startsWith('subagent-board:')) {
+          reply(ctx, row, target, '子任务看板仅同步进度。如需输入或提问，请直接在主会话中发送消息。');
+          ctx.store.state(row.id, 'done'); return;
+        }
+        const readOnly = topic.message_id && topic.key.startsWith('subagent:');
+        reply(ctx, row, target, readOnly ? '此子 Agent 的话题仅同步状态，请在 T3 中操作。' : '暂时无法确认该话题的归属，请在 T3 中操作。');
+        ctx.store.state(row.id, 'done'); return;
+      }
+    }
+    // Ordinary replies outside bridge-managed topics continue the main conversation.
+    binding ??= ctx.store.target(m.chatId);
+  }
+  if (!m.isPrivate && !m.mentioned) {
+    if (!binding || !await ctx.feishu.isOwnerOnlyGroup(m.chatId, m.senderId)) { ctx.log('input.ignored', { messageId: m.id, reason: binding ? 'group-not-owner-only' : 'group-not-bound' }); ctx.store.state(row.id, 'ignored'); return; }
+  }
+  const text = m.text.trim(), [command, ...args] = text.split(/\s+/);
+  // Delegated bots can submit plain prompts in one explicitly allowed group;
+  // pairing, commands, binding management and approval callbacks remain human-only.
+  if (m.senderType === 'bot' && (!binding || command?.startsWith('/'))) { ctx.store.state(row.id, 'ignored'); return; }
+  if (command === '/allow') {
+    if (m.senderType === 'bot' || m.senderId !== ctx.config.feishu.ownerId || m.isPrivate) { ctx.store.state(row.id, 'ignored'); return; }
+    if (text === '/allow' && m.mentioned && m.allowTarget && /^ou_[\w-]+$/.test(m.allowTarget) && m.allowTarget !== m.senderId && !m.resources.length) {
+      ctx.store.allowGroupMember(m.chatId, m.allowTarget);
+      reply(ctx, row, target, '已授权该成员在本群及其话题中 @ 机器人提交任务，并为自己的排队消息追加引导。');
+    } else {
+      reply(ctx, row, target, '请在群里发送 `@机器人 /allow @成员`，每次授权一人。');
+    }
+    ctx.store.state(row.id, 'done'); return;
+  }
+  if (command === '/paired') { reply(ctx, row, target, '已绑定为 T3-feishu 所有者。之后在 Mac 新建的 T3 主会话会自动创建群。发送 /help 查看用法。'); ctx.store.state(row.id, 'done'); return; }
+  if (row.submission) {
+    const saved = ctx.store.meta(`operation:${row.id}`), op = saved ? JSON.parse(saved) as Mutation : undefined;
+    const side = op?.kind === 'side' && op.id === row.thread_id && binding?.thread_id === op.threadId && ctx.store.binding(op.id)?.root_id === op.target.rootId;
+    if (!row.thread_id || !binding || (!side && binding.thread_id !== row.thread_id)) { ctx.store.state(row.id, 'ignored'); return; }
+    if (side && !allowed(ctx.config, (await ctx.t3.snapshot(binding.thread_id)).thread)) { ctx.store.state(row.id, 'ignored'); return; }
+    await dispatch(ctx, row, JSON.parse(row.submission) as Submission); return;
+  }
+  const pendingOperation = ctx.store.meta(`operation:${row.id}`);
+  if (pendingOperation) { await operation(ctx, row, JSON.parse(pendingOperation)); return; }
+  if (command === '/help') {
+    const notify = args.length === 1 && args[0]!.replace(/^\//, '') === 'notify';
+    if (notify) reply(ctx, row, target, NOTIFY_HELP);
+    else ctx.store.stage(`reply:${row.id}`, target, await helpMessage(ctx, binding, threads));
+    ctx.store.state(row.id, 'done'); return;
+  }
+  if (command === '/notify') {
+    handleNotification(ctx, row, target, m, args);
+    return;
+  }
+  if (command === '/sessions') {
+    const list = threads.filter(t => allowed(ctx.config, t) && !t.sideChat && !t.parentId).slice(-25);
+    reply(ctx, row, target, list.map(t => `${t.title}\n\`${t.id}\``).join('\n\n') || '没有可绑定的会话。'); ctx.store.state(row.id, 'done'); return;
+  }
+  if (command === '/bind') {
+    if (m.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
+    const thread = threads.find(t => t.id === args[0] && allowed(ctx.config, t));
+    if (!thread || ctx.store.binding(thread.id) || ctx.store.target(m.chatId, m.rootId)) { reply(ctx, row, target, '会话不存在、不在允许范围或已绑定。'); ctx.store.state(row.id, 'done'); return; }
+    ctx.store.bind(thread.id, target, thread.title, new Date().toISOString());
+    reply(ctx, row, target, '已绑定。此后输入和回复会双向同步，旧历史不会批量重发。'); ctx.store.state(row.id, 'done'); return;
+  }
+  if (command === '/new') {
+    if (m.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
+    if (ctx.store.target(m.chatId, m.rootId)) { reply(ctx, row, target, '当前位置已绑定会话，一个群或话题只绑定一个会话。'); ctx.store.state(row.id, 'done'); return; }
+    await newSessionCard(ctx, row, target, m, args);
+    ctx.store.state(row.id, 'done');
+    return;
+  }
+  if (!binding) {
+    if (ctx.config.feishu.allowedUsers.includes(m.senderId)) reply(ctx, row, target,
+      '此处还未绑定 T3 会话。发送 /new [首轮输入] 新建会话并绑定此处，或用 /sessions 查看后 /bind <ID> 绑定已有会话。');
+    ctx.store.state(row.id, 'done'); return;
+  }
+  const snap = await ctx.t3.snapshot(binding.thread_id);
+  if (!allowedBinding(ctx.config, ctx.store, binding, snap.thread)) { ctx.store.state(row.id, 'ignored'); return; }
+  if (command === '/status') { reply(ctx, row, target, `${snap.thread.title}\n${snap.activeRunId ? '执行中' : '空闲'} · 待处理请求 ${snap.requests.length}${heldQueueNote(snap)}`); ctx.store.state(row.id, 'done'); return; }
+  if (command === '/stop') {
+    if (binding.subagent_parent_id) {
+      await operation(ctx, row, { kind: 'stop-subagent', threadId: binding.thread_id }); return;
+    }
+    if (!snap.activeRunId) { reply(ctx, row, target, '当前没有执行中的轮次。' + heldQueueNote(snap)); ctx.store.state(row.id, 'done'); return; }
+    await operation(ctx, row, { kind: 'stop', threadId: binding.thread_id, runId: snap.activeRunId }); return;
+  }
+  if (command === '/answer') {
+    const req = snap.requests.find(r => r.id === args[0] && r.kind === 'question');
+    if (!req) { reply(ctx, row, target, '问题已结束，或请求 ID 不存在。'); ctx.store.state(row.id, 'done'); return; }
+    const body = args.slice(1).join(' '); let answers: Record<string, string[]>;
+    try {
+      answers = body.startsWith('{') ? JSON.parse(body) : { [req.questions[0]?.id ?? 'answer']: [body] };
+      if (!body || !req.questions.every(q => Array.isArray(answers[q.id]) && answers[q.id]!.every(v => typeof v === 'string'))) throw new Error('Invalid answers');
+    }
+    catch { reply(ctx, row, target, '请填写全部问题的回答。多个问题使用 JSON，例如 {"问题ID":["回答"]}。'); ctx.store.state(row.id, 'done'); return; }
+    await performResponse(ctx, row, binding.thread_id, req, { answers }); return;
+  }
+  if (command === '/btw' || command === '/side') {
+    if (!args.length || m.resources.length) { reply(ctx, row, target, '用法 /btw <问题>，这一入口只接收文字。'); ctx.store.state(row.id, 'done'); return; }
+    await sideChat(ctx, row, binding, args.join(' ')); return;
+  }
+  const attachments = await uploadIncomingResources(ctx, row, m, binding.thread_id);
+  const submission: Submission = { commandId: stableId('command', row.id), messageId: stableId('message', row.id), text: text || '请查看附件。', attachments };
+  ctx.store.prepare(row.id, binding.thread_id, submission);
+  await dispatch(ctx, { ...row, thread_id: binding.thread_id }, submission);
+}
+
+export async function handleClick(ctx: ActionContext, row: Inbox): Promise<void> {
+  // A card-driven create that already bound its thread retries only the send.
+  if (row.submission) { await dispatch(ctx, row, JSON.parse(row.submission) as Submission); return; }
+  const click = JSON.parse(row.payload) as CardClick, a = ctx.store.getAction(click.token);
+  if (!a || a.chat_id !== click.chatId || Date.parse(a.expires_at) < Date.now()) { ctx.store.state(row.id, 'ignored'); return; }
+  const action = JSON.parse(a.payload) as { decision?: string; question?: boolean; queue?: QueueAction; new?: NewSessionDraft };
+  if (action.new) { await createNewSession(ctx, row, click, action.new); return; }
+  if (!action.queue && ctx.store.deliveredId(`request:${a.thread_id}:${a.request_id}`) !== click.messageId) {
+    ctx.store.state(row.id, 'ignored'); return;
+  }
+  const snap = await ctx.t3.snapshot(a.thread_id), req = snap.requests.find(r => r.id === a.request_id);
+  const binding = ctx.store.binding(a.thread_id);
+  if (!binding || binding.chat_id !== click.chatId || !allowedBinding(ctx.config, ctx.store, binding, snap.thread)) { ctx.store.state(row.id, 'ignored'); return; }
+  if (action.queue) {
+    const run = snap.queueRuns?.find(value => value.id === a.request_id);
+    const origin = run && ctx.queue.origin(binding, run.userMessageId);
+    if (!run || !origin || ctx.queue.deliveredCardId(a.thread_id, run) !== click.messageId ||
+      (click.senderId !== origin.senderId && click.senderId !== ctx.config.feishu.ownerId)) {
+      ctx.store.state(row.id, 'ignored'); return;
+    }
+    const wanted = action.queue;
+    const available = queueActions(snap, run, origin).some(({ action }) =>
+      action.kind === wanted.kind && (action.kind !== 'steer' || wanted.kind === 'steer' && action.targetRunId === wanted.targetRunId));
+    if (!available) { ctx.store.state(row.id, 'done'); return; }
+    ctx.store.state(row.id, 'dispatching');
+    try {
+      await ctx.t3.queueAction(a.thread_id, run.id, wanted, stableId('queue-action', row.id));
+      ctx.store.state(row.id, 'done');
+    } catch (error) { ctx.store.state(row.id, error instanceof UncertainWriteError ? 'unknown' : 'failed'); throw error; }
+    return;
+  }
+  if (!req) { ctx.store.state(row.id, 'done'); return; }
+  if (action.decision) { if (!req.decisions.includes(action.decision)) { ctx.store.state(row.id, 'ignored'); return; } await performResponse(ctx, row, a.thread_id, req, { decision: action.decision }); }
+  else if (action.question) {
+    const answers: Record<string, string[]> = {};
+    for (let i = 0; i < req.questions.length; i++) {
+      const q = req.questions[i]!, value = click.form?.[`q${i}`];
+      if (q.options.length) {
+        const selected = q.multiple ? value : [value];
+        if (!Array.isArray(selected) || !selected.length || !selected.every(v => typeof v === 'string')) { ctx.store.state(row.id, 'ignored'); return; }
+        const labels = selected.map(v => q.options.find((_, index) => v === `option_${index}`));
+        if (labels.some(label => label === undefined)) { ctx.store.state(row.id, 'ignored'); return; }
+        // Keep option labels intact, including commas; T3 maps them to native option values.
+        answers[q.id] = [...new Set(labels as string[])];
+      } else {
+        if (typeof value !== 'string' || !value.trim()) { ctx.store.state(row.id, 'ignored'); return; }
+        answers[q.id] = [value];
+      }
+    }
+    await performResponse(ctx, row, a.thread_id, req, { answers });
+  }
+}
