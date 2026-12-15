@@ -24,6 +24,7 @@ import {
   type QueueRun,
   type Submission,
   type Subagent,
+  type SubagentActivity,
   type T3Port,
   type Target,
   type ThreadInfo,
@@ -365,6 +366,8 @@ class T3Stub implements T3Port {
   loseNextSendAck = false;
   exposeSideChats = false;
   readonly snapshotCalls: string[] = [];
+  readonly subagentActivities = new Map<string, SubagentActivity>();
+  readonly subagentActivityCalls: { childThreadId: string; settled?: boolean }[] = [];
   listener?: (threadId?: string) => void;
 
   async connect() {}
@@ -378,6 +381,11 @@ class T3Stub implements T3Port {
     const snapshot = this.active.get(threadId);
     assert(snapshot, `unknown test thread ${threadId}`);
     return structuredClone(snapshot);
+  }
+  async subagentActivity(childThreadId: string, options?: { settled?: boolean }) {
+    this.subagentActivityCalls.push({ childThreadId, settled: options?.settled });
+    const activity = this.subagentActivities.get(childThreadId);
+    return activity ? structuredClone(activity) : undefined;
   }
   async send(threadId: string, submission: Submission) {
     this.submissions.push({ threadId, submission: structuredClone(submission) });
@@ -833,7 +841,7 @@ test('uses the same subagent card and isolates the topic, its queue, approvals a
   agent.status='interrupted';
   agent.completedAt=new Date(Date.parse(now)+60000).toISOString();
   await f.bridge.tick();
-  assert.match(root.message.content,/已停止.*耗时 1 分 0 秒/);
+  assert.match(root.message.content,/已停止.*1m/);
   assert.equal(f.feishu.updates.filter(update=>update.id===root.id).length,1);
   assert.match(siblingRoot.message.content,/等待中/);
 });
@@ -897,7 +905,7 @@ test('skips finished historical agents and never forwards an unbound board card 
   await f.bridge.tick();
   assert.equal(findSent(f.feishu,'Historical agent'),undefined);
   const board=findSent(f.feishu,'Provider task')!;
-  assert.match(board.message.content,/仅同步进度/);
+  assert.match(board.message.content,/发 \/agents 查看本会话全部子任务/);
   assert(!f.store.deliveredId(`subagent-board:${JSON.parse(f.store.meta('subagentBoards:main')!)[0].boardId}`),
     '丢失回执的发送在重试对账前保持未知状态');
   await f.bridge.accept({...incoming('om_native_topic','This must never reach the parent'),rootId:board.id,isPrivate:false});
@@ -963,7 +971,7 @@ test('parallel read-only subagents share one board card and a later round opens 
   await f.bridge.tick();
   assert.equal(f.feishu.updates.filter(update=>update.id===board.id).length,1,'状态变化原地更新同一张看板卡');
   assert.match(board.message.content,/已完成 1 \/ 3.*运行中 2/);
-  assert.match(board.message.content,/耗时 1 分 0 秒/);
+  assert.match(board.message.content,/1m/);
 
   for(const agent of main.subagents){
     agent.status='completed';
@@ -2664,4 +2672,161 @@ test('round 2 UX: cache write label, /new project name match, single-question /a
   await (f.bridge as unknown as { incrementalRound(doShell?: boolean): Promise<void> }).incrementalRound(false);
   assert.equal(threadsCalls, 1, '/sessions command should lazily call t3.threads() once');
   f.t3.threads = origThreads;
+});
+
+test('treats idle native subagents as finished and opens a new board per runId even while earlier runs stay active', async t => {
+  const f = fixture(t);
+  const now = new Date().toISOString();
+  const doneAt = new Date(Date.parse(now) + 45_000).toISOString();
+  const main = f.t3.active.get('main')!;
+  main.subagents = [
+    { id: 'r1-a', runId: 'run-1', title: '第一轮任务 A', status: 'running', startedAt: now, updatedAt: now },
+    { id: 'r1-b', runId: 'run-1', title: '第一轮任务 B', status: 'running', startedAt: now, updatedAt: now },
+  ];
+  await f.bridge.tick();
+  const boards = () => [...f.feishu.sent.values()].filter(sent => sent.message.content.includes('子任务进度'));
+  const batches = () => JSON.parse(f.store.meta('subagentBoards:main')!) as {
+    boardId: string; runId?: string; part?: number; agentIds: string[]; active: boolean;
+  }[];
+  assert.equal(boards().length, 1, '第 1 轮应创建首张看板卡');
+  assert.equal(batches()[0]?.runId, 'run-1');
+  assert.equal(batches()[0]?.active, true);
+
+  // 第 1 轮仍有长任务在跑时，第 2 轮（新 runId）必须新发一张独立看板卡在群底部。
+  main.subagents = [
+    ...main.subagents,
+    { id: 'r2-a', runId: 'run-2', title: '第二轮任务 A', status: 'running', startedAt: doneAt, updatedAt: doneAt },
+  ];
+  await f.bridge.tick();
+  assert.equal(boards().length, 2, '不同 runId 即使前轮未结束也必须新开看板卡');
+  assert(!boards()[0]!.message.content.includes('第二轮任务 A'), '第 2 轮任务不得并入第 1 轮老卡片');
+  assert(boards()[1]!.message.content.includes('第二轮任务 A'), '第 2 轮新卡片应展示本轮任务');
+  assert.deepEqual(batches().map(b => [b.runId, b.agentIds]), [
+    ['run-1', ['r1-a', 'r1-b']],
+    ['run-2', ['r2-a']],
+  ]);
+
+  // Antigravity 原生子代理完成后状态变为 idle：看板应计为已完成且 active=false。
+  main.subagents[0]!.status = 'idle';
+  main.subagents[0]!.completedAt = doneAt;
+  main.subagents[0]!.updatedAt = doneAt;
+  main.subagents[1]!.status = 'idle';
+  main.subagents[1]!.completedAt = doneAt;
+  main.subagents[1]!.updatedAt = doneAt;
+  await f.bridge.tick();
+  assert.match(boards()[0]!.message.content, /已完成 2 \/ 2\*\*/, 'idle 子任务应计入已完成计数');
+  assert.match(boards()[0]!.message.content, /color='green'>子任务进度<\/text_tag>/, '全部 idle 完成应转绿标签');
+  assert.equal(batches()[0]?.active, false, '第 1 轮全部 idle 后 active 应为 false');
+  assert.equal(batches()[1]?.active, true, '第 2 轮仍在运行中');
+});
+
+test('enriches provider_native read-only subagents with live step activity and settled final reply', async t => {
+  const f = fixture(t);
+  const now = new Date().toISOString();
+  const doneAt = new Date(Date.parse(now) + 90_000).toISOString();
+  const main = f.t3.active.get('main')!;
+  main.subagents = [
+    {
+      id: 'native-live', readonlyThreadId: 'child-live', runId: 'run-enrich',
+      title: '代码审计', harness: 'Agy', model: 'Gemini 4 Neon (Extra High)',
+      status: 'running', startedAt: now, updatedAt: now,
+    },
+    {
+      id: 'native-done', readonlyThreadId: 'child-done', runId: 'run-enrich',
+      title: '日志排查', harness: 'Agy',
+      status: 'idle', startedAt: now, completedAt: doneAt, updatedAt: doneAt,
+    },
+  ];
+  f.t3.subagentActivities.set('child-live', {
+    stepCount: 5,
+    currentAction: '读取 src/session-routing.ts',
+  });
+  f.t3.subagentActivities.set('child-done', {
+    stepCount: 3,
+    currentAction: '排查完毕',
+    latestReply: '根因已定位：缺少子线程状态穿透。',
+  });
+
+  await f.bridge.tick();
+  const board = [...f.feishu.sent.values()].find(sent => sent.message.content.includes('子任务进度'))!;
+  assert.ok(board, '应发出聚合看板卡');
+  assert(board.message.content.includes('5 步'), '运行中子任务应回填步数');
+  assert(board.message.content.includes('↳ 读取 src/session-routing.ts'), '运行中子任务应回填实时步骤');
+  assert(board.message.content.includes('3 步'), '已完成子任务应回填步数');
+  assert(board.message.content.includes('↳ 根因已定位：缺少子线程状态穿透。'), '缺 result 的已完成子任务应回捞最终回复');
+  assert.deepEqual(
+    f.t3.subagentActivityCalls.sort((a, b) => a.childThreadId.localeCompare(b.childThreadId)),
+    [
+      { childThreadId: 'child-done', settled: true },
+      { childThreadId: 'child-live', settled: false },
+    ],
+    '活跃态传 settled=false，结束态传 settled=true',
+  );
+
+  // 终态活动已持久化到 SQLite：即使下轮 snapshot 丢失已结束子任务详情，也不应再次请求 child-done，且历史翻页不洗没旧条目。
+  f.t3.subagentActivityCalls.length = 0;
+  delete main.subagents[1]!.detail;
+  delete main.subagents[1]!.stepCount;
+  await f.bridge.tick();
+  assert.deepEqual(
+    f.t3.subagentActivityCalls,
+    [{ childThreadId: 'child-live', settled: false }],
+    '已持久化终态活动不应重复查询 child-done',
+  );
+  assert(board.message.content.includes('↳ 根因已定位：缺少子线程状态穿透。'), '应从 SQLite 缓存恢复终态回复');
+
+  // 模拟 T3 翻页导致 child-done 移出 snapshot.subagents：看板更新时不得洗没已有条目。
+  main.subagents = [main.subagents[0]!];
+  main.subagents[0]!.status = 'idle';
+  main.subagents[0]!.completedAt = doneAt;
+  main.subagents[0]!.updatedAt = doneAt;
+  await f.bridge.tick();
+  assert(board.message.content.includes('日志排查'), 'snapshot 缺失旧条目时看板缓存应保留历史条目');
+  assert.match(board.message.content, /已完成 2 \/ 2\*\*/, '保留历史条目后总计数应仍为 2/2');
+});
+
+test('/agents command returns an empty notice or a sorted overview board card capped at 12 agents', async t => {
+  const f = fixture(t);
+  const main = f.t3.active.get('main')!;
+
+  // 1. 无子任务记录时返回提示
+  await f.bridge.accept(incoming('om_agents_empty', '/agents'));
+  await f.bridge.tick();
+  const emptyReply = findSent(f.feishu, '当前会话暂无子任务记录。');
+  assert.ok(emptyReply, '无子任务时 /agents 应回复空提示');
+
+  // 2. 有 14 条记录（含运行中与已完成）时按活跃优先 + updatedAt 倒序取前 12 条并穿透实时动态
+  const baseMs = Date.now() - 60_000;
+  main.subagents = Array.from({ length: 14 }, (_, i) => {
+    const ts = new Date(baseMs + i * 1000).toISOString();
+    if (i === 0) {
+      return {
+        id: 'old-running', readonlyThreadId: 'child-old-running',
+        title: '最早启动但仍在跑', status: 'running' as const,
+        startedAt: ts, updatedAt: ts,
+      };
+    }
+    return {
+      id: `done-${i}`, title: `已完成任务 ${i}`, status: 'completed' as const,
+      startedAt: ts, completedAt: ts, updatedAt: ts,
+    };
+  });
+  f.t3.subagentActivities.set('child-old-running', {
+    stepCount: 9,
+    currentAction: '执行：npm run check',
+  });
+
+  await f.bridge.accept(incoming('om_agents_list', '/agents'));
+  await f.bridge.tick();
+  const overview = findSent(f.feishu, '会话子任务总览');
+  assert.ok(overview, '/agents 应回复会话子任务总览卡');
+  const doc = JSON.parse(overview.message.content);
+  assert.match(doc.body.elements[0].content, /<text_tag color='blue'>会话子任务总览<\/text_tag>/);
+  assert.match(doc.body.elements[1].content, /\*\*最早启动但仍在跑\*\*/, '活跃中子任务应排在最前面');
+  assert.match(doc.body.elements[1].content, /9 步/, '/agents 应先执行 enrichSubagents 穿透步数');
+  assert.match(doc.body.elements[1].content, /↳ 执行：npm run check/);
+  assert.match(doc.body.elements[2].content, /\*\*已完成任务 13\*\*/, '其余条目按 updatedAt 倒序排列');
+  assert(!overview.message.content.includes('已完成任务 1**'), '超出 12 条的更早已完成任务应截断');
+  assert(!overview.message.content.includes('已完成任务 2**'), '超出 12 条的更早已完成任务应截断');
+  assert.equal(doc.body.elements.at(-1).content, "<font color='grey'>仅展示最近 12 / 14 个子任务</font>");
 });

@@ -1149,3 +1149,175 @@ test('T3Client interrupts evicted WS subscriptions and throttles lagging bounded
   await client.snapshot('t-64');
   assert.equal(notifications.filter(id => id === 't-64').length, 1, 'lagging /bounded retries must be throttled within 2s');
 });
+
+test('projects parked/native subagents with friendly models and fetches subagentActivity without WS subscription', async t => {
+  let childHits = 0;
+  let childPhase: 'running' | 'settled' = 'running';
+  const wsFrames: Json[] = [];
+  const wss = new WebSocketServer({ noServer: true });
+  const server = createServer((req, res) => {
+    const path = req.url ?? '';
+    const send = (value: unknown) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(value));
+    };
+    if (path === '/.well-known/t3/environment') {
+      send({ serverVersion: '0.1.15', orchestrationProtocolVersion: 2, environmentId: 'server' });
+    } else if (path === '/api/auth/websocket-ticket/rpc') {
+      send({ ticket, expiresAt: time });
+    } else if (path === '/api/orchestration/shell') {
+      send({ schemaVersion: 3, snapshotSequence: 4, projects: [project], threads: [mainThread], archivedThreads: [] });
+    } else if (path === '/api/orchestration/threads/thread/bounded') {
+      send({
+        snapshotSequence: 10,
+        projection: {
+          thread: mainThread,
+          runs: [],
+          messages: [],
+          runtimeRequests: [],
+          turnItems: [],
+          subagents: [
+            {
+              id: 'parked-agent', threadId: 'thread', origin: 'provider_native',
+              childThreadId: 'child-parked', runId: 'run-1', title: 'Parked worker',
+              driver: 'antigravity', providerInstanceId: 'agy-personal',
+              status: 'idle', parked: true, executedModel: 'gemini-4-neon-xhigh',
+              startedAt: time, updatedAt: time,
+            },
+            {
+              id: 'native-done', threadId: 'thread', origin: 'provider_native',
+              childThreadId: 'child-native', runId: 'run-1', title: 'Native worker',
+              driver: 'antigravity', providerInstanceId: 'agy-personal',
+              status: 'idle', executedModel: 'catalog-base-high',
+              startedAt: time, completedAt: '2026-12-08T01:02:00Z', updatedAt: '2026-12-08T01:02:00Z',
+            },
+            {
+              id: 'custom-slug', threadId: 'thread', origin: 'provider_native',
+              runId: 'run-2', title: 'Custom model worker',
+              driver: 'claudeAgent', providerInstanceId: 'claude-work',
+              status: 'running', executedModel: 'my-custom-v2',
+              startedAt: time, updatedAt: time,
+            },
+          ],
+        },
+      });
+    } else if (path === '/api/orchestration/threads/child-native/bounded') {
+      childHits++;
+      if (childPhase === 'running') {
+        send({
+          snapshotSequence: 20,
+          projection: {
+            thread: { id: 'child-native', updatedAt: '2026-12-08T01:01:30Z' },
+            visibleTurnItems: [
+              { visibility: 'local', item: { id: 't1', type: 'dynamic_tool', toolName: 'TodoWrite', status: 'completed', updatedAt: '2026-12-08T01:01:05Z' } },
+              { visibility: 'local', item: { id: 't2', type: 'dynamic_tool', toolName: 'read_file', status: 'completed', input: { Path: '/repo/src/cards.ts' }, updatedAt: '2026-12-08T01:01:10Z' } },
+              { visibility: 'local', item: { id: 't3', type: 'command_execution', status: 'running', input: `npm test -- ${token}`, updatedAt: '2026-12-08T01:01:25Z' } },
+            ],
+            messages: [
+              { id: 'm1', role: 'assistant', text: `初步检查完成 ${token}`, createdAt: '2026-12-08T01:01:20Z' },
+            ],
+          },
+        });
+      } else {
+        send({
+          snapshotSequence: 25,
+          projection: {
+            thread: { id: 'child-native', updatedAt: '2026-12-08T01:02:00Z' },
+            visibleTurnItems: [
+              { visibility: 'local', item: { id: 't2', type: 'dynamic_tool', toolName: 'read_file', status: 'completed', input: { Path: '/repo/src/cards.ts' }, updatedAt: '2026-12-08T01:01:10Z' } },
+              { visibility: 'local', item: { id: 't3', type: 'command_execution', status: 'completed', input: 'npm test', updatedAt: '2026-12-08T01:01:50Z' } },
+              { visibility: 'local', item: { id: 'a1', type: 'assistant_message', messageId: 'm2', updatedAt: '2026-12-08T01:02:00Z' } },
+            ],
+            messages: [
+              { id: 'm2', role: 'assistant', text: '全部检查通过，共修复 2 处边界问题。', createdAt: '2026-12-08T01:02:00Z' },
+            ],
+          },
+        });
+      }
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, ws => {
+      ws.on('message', raw => {
+        const frame = JSON.parse(raw.toString()) as Json;
+        wsFrames.push(frame);
+        if (frame._tag === 'Request' && frame.tag === 'server.getConfig') {
+          ws.send(JSON.stringify({
+            _tag: 'Exit', requestId: frame.id,
+            exit: {
+              _tag: 'Success',
+              value: {
+                providers: [
+                  {
+                    instanceId: 'agy-personal', driver: 'antigravity', enabled: true,
+                    models: [{ slug: 'catalog-base', name: 'Catalog Pro' }],
+                  },
+                  { instanceId: 'claude-work', driver: 'claudeAgent', enabled: true, models: [] },
+                ],
+              },
+            },
+          }));
+        }
+      });
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  const client = new T3Client({ origin: `http://127.0.0.1:${port}`, token, timeoutMs: 3000 });
+  t.after(async () => {
+    await client.close();
+    wss.close();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  });
+
+  await client.connect();
+  const snap = await client.snapshot('thread');
+  const byId = new Map((snap.subagents ?? []).map(agent => [agent.id, agent]));
+
+  assert.equal(byId.get('parked-agent')?.status, 'waiting', 'idle + parked=true should normalize to waiting');
+  assert.equal(byId.get('parked-agent')?.childThreadId, undefined, 'provider_native must not set interactive childThreadId');
+  assert.equal(byId.get('parked-agent')?.readonlyThreadId, 'child-parked', 'provider_native should retain readonlyThreadId');
+  assert.equal(byId.get('parked-agent')?.runId, 'run-1', 'subagent should retain runId');
+  assert.equal(byId.get('parked-agent')?.model, 'Gemini 4 Neon (Extra High)', 'known slug with xhigh suffix should be formatted cleanly');
+
+  assert.equal(byId.get('native-done')?.status, 'idle', 'unparked idle stays idle');
+  assert.equal(byId.get('native-done')?.readonlyThreadId, 'child-native');
+  assert.equal(byId.get('native-done')?.model, 'Catalog Pro (High)', 'suffix stripped to hit modelLabels should format with effort');
+  assert.equal(byId.get('custom-slug')?.model, 'my-custom-v2', 'unknown custom model slug should stay intact');
+
+  // Running fetch extracts activity (excluding housekeeping tool TodoWrite) and redacts credentials.
+  const first = await client.subagentActivity('child-native');
+  assert.equal(childHits, 1, 'first subagentActivity call should hit HTTP /bounded once');
+  assert.equal(first?.stepCount, 2, 'housekeeping TodoWrite must be excluded from stepCount');
+  assert.match(first?.currentAction ?? '', /^执行：npm test -- \[敏感内容已省略\]$/, 'running tool summary should be chosen and redacted');
+  assert.equal(first?.latestReply, '初步检查完成 [敏感内容已省略]', 'latestReply should redact credentials');
+  assert(
+    !wsFrames.some(f => f._tag === 'Request' && f.tag === 'orchestration.subscribeThread' && (f.payload as Json)?.threadId === 'child-native'),
+    'subagentActivity must not create a WS subscription for the child thread',
+  );
+
+  // Repeated non-settled call within 12s TTL hits cache without another HTTP request.
+  const cached = await client.subagentActivity('child-native');
+  assert.equal(childHits, 1, 'second call within 12s TTL should hit cache');
+  assert.deepEqual(cached, first);
+
+  // Transitioning to settled: true bypasses the non-settled cache and caches permanently for that revision.
+  childPhase = 'settled';
+  const settled = await client.subagentActivity('child-native', { settled: true, revision: 'rev-1' });
+  assert.equal(childHits, 2, 'settled fetch should refresh final reply immediately');
+  assert.equal(settled?.stepCount, 2);
+  assert.equal(settled?.currentAction, '全部检查通过，共修复 2 处边界问题。');
+  assert.equal(settled?.latestReply, '全部检查通过，共修复 2 处边界问题。');
+
+  const settledAgain = await client.subagentActivity('child-native', { settled: true, revision: 'rev-1' });
+  assert.equal(childHits, 2, 'settled cache entry should be reused for same revision without refetching');
+  assert.deepEqual(settledAgain, settled);
+
+  // A reusable subagent waking back to running (settled: false) must bypass the old settled cache.
+  childPhase = 'running';
+  const resumed = await client.subagentActivity('child-native', { settled: false });
+  assert.equal(childHits, 3, 'resumed running subagent must bypass settled cache');
+  assert.equal(resumed?.stepCount, 2);
+});

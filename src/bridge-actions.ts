@@ -1,13 +1,13 @@
 import type { Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
-import { card, helpCard, type HelpTableSection } from './cards.js';
+import { card, finishedSubagentStatuses, helpCard, subagentBoardCard, type HelpTableSection } from './cards.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP } from './notifications.js';
 import { QueueFeedback, queueActions } from './queue.js';
 import { UncertainWriteError, type Attachment, type CardClick, type FeishuPort, type Incoming, type PendingRequest, type PlatformMessage, type Question, type QueueAction, type SlashCommand, type Submission, type T3Port, type Target, type ThreadInfo, type ThreadSnapshot } from './types.js';
 import { uploadIncomingResources } from './media-sync.js';
-import { activateTopic, allowed, allowedBinding, ensureManagedGroup } from './session-routing.js';
+import { activateTopic, allowed, allowedBinding, enrichSubagents, ensureManagedGroup } from './session-routing.js';
 
-const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'stop', 'answer', 'btw', 'side']);
+const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'agents', 'stop', 'answer', 'btw', 'side']);
 
 const HELP_INTRO = 'T3 新建的主会话会自动建群，普通消息排队进入同一会话；本机可继续的子 Agent 拥有独立话题，可在状态卡下「回复话题」、审批和追加引导。';
 
@@ -18,6 +18,7 @@ const BRIDGE_HELP_ROWS: { cmd: string; desc: string }[] = [
   { cmd: '`/btw <问题>`', desc: '创建侧聊话题，与主会话并行讨论（别名 `/side`）' },
   { cmd: '`/stop`', desc: '停止当前执行轮次（子 Agent 话题内停止该任务）' },
   { cmd: '`/status`', desc: '查看当前会话标题、运行状态与待处理请求数' },
+  { cmd: '`/agents`', desc: '查看当前会话全部子任务进度与摘要' },
   { cmd: '`/answer [ID] <回答>`', desc: '以文字或 JSON 回答挂起的问题（单问题可省 ID）' },
   { cmd: '`/notify at status`', desc: '查看你在所有会话的 @ 设置（发 `/help notify` 查看完整用法）' },
   { cmd: '`@机器人 /allow @成员`', desc: '所有者授权群成员在当前群内使用机器人' },
@@ -542,6 +543,26 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
   const snap = await ctx.t3.snapshot(binding.thread_id);
   if (!allowedBinding(ctx.config, ctx.store, binding, snap.thread)) { ctx.store.state(row.id, 'ignored'); return; }
   if (command === '/status') { reply(ctx, row, target, formatStatusReply(ctx, binding, snap)); ctx.store.state(row.id, 'done'); return; }
+  if (command === '/agents') {
+    const all = snap.subagents ?? [];
+    if (!all.length) {
+      reply(ctx, row, target, '当前会话暂无子任务记录。');
+      ctx.store.state(row.id, 'done'); return;
+    }
+    const sorted = [...all].sort((a, b) => {
+      const aLive = finishedSubagentStatuses.has(a.status) ? 1 : 0;
+      const bLive = finishedSubagentStatuses.has(b.status) ? 1 : 0;
+      if (aLive !== bLive) return aLive - bLive;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+    const shown = sorted.slice(0, 12);
+    await enrichSubagents(ctx, binding, snap, { agents: shown, ignoreCutoff: true });
+    ctx.store.stage(`reply:${row.id}`, target, subagentBoardCard(shown, {
+      heading: '会话子任务总览',
+      totalCount: all.length,
+    }));
+    ctx.store.state(row.id, 'done'); return;
+  }
   if (command === '/stop') {
     if (binding.subagent_parent_id) {
       await operation(ctx, row, { kind: 'stop-subagent', threadId: binding.thread_id }); return;

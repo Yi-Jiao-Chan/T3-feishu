@@ -1,4 +1,4 @@
-import { markdown, markdownBody, safe, safeMarkdown, rewriteReferences } from './message-body.js';
+import { MAX_CARD_REQUEST_BYTES, markdown, markdownBody, safe, safeMarkdown, rewriteReferences } from './message-body.js';
 import type { AnsweredRequest, Json, PlatformMessage, PendingRequest, Subagent, Target } from './types.js';
 
 export interface HelpTableSection {
@@ -95,23 +95,48 @@ function appendMentionToFooter(line: string, mentionId: string): string {
     : `${line} <at id="${mentionId}"></at>`;
 }
 const subagentStatus: Record<Subagent['status'], string> = {
-  idle:'空闲', pending:'排队中', running:'运行中', waiting:'等待中',
-  completed:'已完成', failed:'失败', cancelled:'已停止', interrupted:'已停止',
+  idle: '已待命', pending: '排队中', running: '运行中', waiting: '等待中',
+  completed: '已完成', failed: '失败', cancelled: '已停止', interrupted: '已停止',
 };
 const subagentStatusColor: Record<Subagent['status'], string> = {
-  idle:'turquoise', pending:'orange', running:'blue', waiting:'orange',
-  completed:'green', failed:'red', cancelled:'neutral', interrupted:'neutral',
+  idle: 'turquoise', pending: 'orange', running: 'blue', waiting: 'orange',
+  completed: 'green', failed: 'red', cancelled: 'neutral', interrupted: 'neutral',
 };
-// 结束态之外的子任务让看板批次保持活跃，新派发的只读子任务才会并入同一张看板。
-export const finishedSubagentStatuses = new Set<Subagent['status']>(['completed','failed','cancelled','interrupted']);
+// 结束态之外的子任务让看板批次保持活跃；Antigravity 原生子代理完成后进入 idle，归入结束态。
+export const finishedSubagentStatuses = new Set<Subagent['status']>(['idle', 'completed', 'failed', 'cancelled', 'interrupted']);
 
-const subagentDuration=(agent:Subagent):string|undefined=>{
-  const elapsed = Date.parse(agent.completedAt??'') - Date.parse(agent.startedAt??'');
-  const seconds = Math.floor(elapsed / 1000);
-  return seconds >= 0 ? `耗时 ${seconds >= 60 ? `${Math.floor(seconds / 60)} 分 ` : ''}${seconds % 60} 秒` : undefined;
-};
-const statusTag=(status:Subagent['status']):string=>
-  `<text_tag color='${subagentStatusColor[status]}'>${subagentStatus[status]}</text_tag>`;
+function formatCompactDuration(ms: number): string | undefined {
+  if (!Number.isFinite(ms) || ms < 0) return undefined;
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60), remSec = sec % 60;
+  if (min < 60) return remSec ? `${min}m ${remSec}s` : `${min}m`;
+  const hr = Math.floor(min / 60), remMin = min % 60;
+  return remMin ? `${hr}h ${remMin}m` : `${hr}h`;
+}
+
+function formatSubagentDuration(agent: Subagent): string | undefined {
+  const start = Date.parse(agent.startedAt ?? '');
+  if (!Number.isFinite(start)) return undefined;
+  if (finishedSubagentStatuses.has(agent.status)) {
+    const end = Date.parse(agent.completedAt ?? '');
+    if (!Number.isFinite(end) || end < start) return undefined;
+    return formatCompactDuration(end - start);
+  }
+  const mins = Math.floor((Date.now() - start) / 60_000);
+  if (mins < 1) return undefined;
+  const hr = Math.floor(mins / 60), remMin = mins % 60;
+  return `已跑 ${hr ? (remMin ? `${hr}h ${remMin}m` : `${hr}h`) : `${mins}m`}`;
+}
+
+function subagentStatusTag(agent: Subagent): string {
+  if (agent.status === 'idle') {
+    return agent.completedAt || agent.detail
+      ? "<text_tag color='green'>已完成</text_tag>"
+      : "<text_tag color='turquoise'>已待命</text_tag>";
+  }
+  return `<text_tag color='${subagentStatusColor[agent.status]}'>${subagentStatus[agent.status]}</text_tag>`;
+}
 
 // 清洗子 Agent 摘要：去掉模型回退提示、硬截断尾巴以及压扁后的 Markdown 符号噪声，
 // 让主群状态卡只展示干净易读的一两行摘要。
@@ -148,12 +173,21 @@ const compactCard = (elements: Json[]): PlatformMessage => ({
 
 export function subagentCard(agent: Subagent, interactive: boolean): PlatformMessage {
   const finished = finishedSubagentStatuses.has(agent.status);
+  const titleLine = `${subagentStatusTag(agent)} **${footerText(agent.title)}**`;
+  const meta = [
+    agent.harness,
+    agent.model,
+    formatSubagentDuration(agent),
+    agent.stepCount ? `${agent.stepCount} 步` : undefined,
+  ].filter((value): value is string => Boolean(value)).map(footerText).join(' · ');
   const elements: Json[] = [
-    { tag: 'markdown', content: `${statusTag(agent.status)} **${footerText(agent.title)}**`, margin: '0px' },
+    { tag: 'markdown', content: meta ? `${titleLine}\n<font color='grey'>${meta}</font>` : titleLine, margin: '0px' },
   ];
-  const cleaned = cleanSubagentDetail(agent.detail);
+  const cleaned = finished
+    ? (cleanSubagentDetail(agent.detail) || cleanSubagentDetail(agent.activity))
+    : (cleanSubagentDetail(agent.activity) || cleanSubagentDetail(agent.detail));
   if (cleaned) {
-    const brief = truncateText(cleaned, 90);
+    const brief = truncateText(cleaned, 100);
     elements.push({ tag: 'markdown', content: `<font color='grey'>${footerText(brief)}</font>`, text_size: 'notation', margin: '0px' });
     if (brief !== cleaned) {
       elements.push(panel('展开摘要', footerText(cleaned), false));
@@ -162,42 +196,128 @@ export function subagentCard(agent: Subagent, interactive: boolean): PlatformMes
   const hint = interactive
     ? (finished ? '回复话题查看或继续' : '回复话题继续 · /stop 停止')
     : '仅同步状态';
-  const meta = [agent.harness, agent.model, subagentDuration(agent), hint]
-    .filter((value): value is string => Boolean(value)).map(footerText).join(' · ');
   elements.push({ tag: 'hr', margin: '0px' });
-  elements.push({ tag: 'markdown', content: `<font color='grey'>${meta}</font>`, text_size: 'notation', margin: '0px' });
+  elements.push({ tag: 'markdown', content: `<font color='grey'>${footerText(hint)}</font>`, text_size: 'notation', margin: '0px' });
   return compactCard(elements);
 }
 
 // 不可交互的只读子任务聚合在主群的一张看板卡里，避免每派发一个子任务就单独发一张卡刷屏。
-export function subagentBoardCard(agents: Subagent[]): PlatformMessage {
-  const finished = agents.filter(agent => finishedSubagentStatuses.has(agent.status)).length;
-  const ongoing = ([['running', '运行中'], ['pending', '排队中'], ['waiting', '等待中']] as const).flatMap(([status, label]) => {
-    const count = agents.filter(agent => agent.status === status).length;
-    return count ? [`${label} ${count}`] : [];
+export function subagentBoardCard(
+  agents: Subagent[],
+  options?: { heading?: string; part?: number; totalCount?: number },
+): PlatformMessage {
+  const finishedCount = agents.filter(agent => finishedSubagentStatuses.has(agent.status)).length;
+  const failedCount = agents.filter(agent => agent.status === 'failed').length;
+  const runningCount = agents.filter(agent => agent.status === 'running').length;
+  const pendingCount = agents.filter(agent => agent.status === 'pending').length;
+  const waitingCount = agents.filter(agent => agent.status === 'waiting').length;
+  const allDone = finishedCount === agents.length && agents.length > 0;
+  const tagColor = allDone ? (failedCount ? 'red' : 'green') : 'blue';
+  const baseHeading = options?.heading || '子任务进度';
+  const heading = !options?.heading && options?.part && options.part > 1 ? `${baseHeading} #${options.part}` : baseHeading;
+  const headerTag = `<text_tag color='${tagColor}'>${footerText(heading)}</text_tag>`;
+  const bar = renderMiniBar({
+    percent: Math.round(finishedCount * 100 / Math.max(1, agents.length)),
+    color: failedCount ? 'red' : allDone ? 'green' : 'blue',
   });
-  const allDone = finished === agents.length && agents.length > 0;
-  const headerTag = `<text_tag color='${allDone ? 'green' : 'blue'}'>子任务进度</text_tag>`;
-  const progress = `**已完成 ${finished} / ${agents.length}**${ongoing.length ? ` <font color='grey'>· ${ongoing.join(' · ')}</font>` : ''}`;
-  const elements: Json[] = [
-    { tag: 'markdown', content: `${headerTag} ${progress}`, margin: '0px' },
-  ];
-  for (const agent of agents) {
-    const titleLine = `${statusTag(agent.status)} **${footerText(agent.title)}**`;
-    const meta = [agent.harness, agent.model, subagentDuration(agent)]
-      .filter((value): value is string => Boolean(value)).map(footerText).join(' · ');
-    const cleaned = cleanSubagentDetail(agent.detail);
-    const brief = cleaned ? footerText(truncateText(cleaned, 70)) : '';
-    const subLine = [meta, brief].filter(Boolean).join(' · ');
-    elements.push({
-      tag: 'markdown',
-      content: subLine ? `${titleLine}\n<font color='grey'>${subLine}</font>` : titleLine,
-      margin: '0px',
-    });
+  const isOverview = options?.totalCount !== undefined;
+  let totalSpan: string | undefined;
+  if (allDone && !isOverview) {
+    const starts = agents.map(agent => Date.parse(agent.startedAt ?? '')).filter(Number.isFinite);
+    const ends = agents.map(agent => Date.parse(agent.completedAt ?? '')).filter(Number.isFinite);
+    if (starts.length && ends.length) {
+      const minStart = Math.min(...starts), maxEnd = Math.max(...ends);
+      if (maxEnd >= minStart) totalSpan = formatCompactDuration(maxEnd - minStart);
+    }
   }
-  elements.push({ tag: 'hr', margin: '0px' });
-  elements.push({ tag: 'markdown', content: `<font color='grey'>只读子任务仅同步进度</font>`, text_size: 'notation', margin: '0px' });
-  return compactCard(elements);
+  const subParts: string[] = [];
+  if (failedCount) subParts.push(`失败 ${failedCount}`);
+  if (runningCount) subParts.push(`运行中 ${runningCount}`);
+  if (pendingCount) subParts.push(`排队中 ${pendingCount}`);
+  if (waitingCount) subParts.push(`等待中 ${waitingCount}`);
+  if (totalSpan) subParts.push(`总耗时 ${totalSpan}`);
+  const header = `${headerTag} ${bar} **已完成 ${finishedCount} / ${agents.length}**${subParts.length ? ` <font color='grey'>· ${subParts.join(' · ')}</font>` : ''}`;
+  const footerHint = isOverview
+    ? (options.totalCount! > agents.length
+        ? `仅展示最近 ${agents.length} / ${options.totalCount} 个子任务`
+        : `共 ${agents.length} 个子任务`)
+    : (allDone ? '本轮子任务已结束 · /agents 查看全部' : '发 /agents 查看本会话全部子任务');
+
+  const measureBoard = (msg: PlatformMessage): number => Buffer.byteLength(JSON.stringify(
+    feishuSendBody({ chatId: 'oc_00000000000000000000000000000000' }, msg, '00000000-0000-4000-8000-000000000000'),
+  ));
+
+  const buildBoard = (briefLimit: number, panelLimit: number): PlatformMessage => {
+    const elements: Json[] = [
+      { tag: 'markdown', content: header, margin: '0px' },
+    ];
+    const details: { title: string; failed: boolean; text: string }[] = [];
+    for (const agent of agents) {
+      const finished = finishedSubagentStatuses.has(agent.status);
+      const title = briefLimit < 0 ? truncateText(agent.title, 60) : agent.title;
+      const lines: string[] = [`${subagentStatusTag(agent)} **${footerText(title)}**`];
+      const meta = [
+        agent.harness,
+        agent.model,
+        formatSubagentDuration(agent),
+        agent.stepCount ? `${agent.stepCount} 步` : undefined,
+      ].filter((value): value is string => Boolean(value)).map(footerText).join(' · ');
+      if (meta) lines.push(`<font color='grey'>${meta}</font>`);
+      const cleaned = finished
+        ? (cleanSubagentDetail(agent.detail) || cleanSubagentDetail(agent.activity))
+        : (cleanSubagentDetail(agent.activity) || cleanSubagentDetail(agent.detail));
+      if (cleaned) {
+        const brief = briefLimit > 0 ? truncateText(cleaned, briefLimit) : '';
+        if (brief) lines.push(`<font color='grey'>↳ ${footerText(brief)}</font>`);
+        if (panelLimit > 0 && (agent.status === 'failed' || brief !== cleaned)) {
+          details.push({ title: agent.title, failed: agent.status === 'failed', text: cleaned });
+        }
+      }
+      elements.push({ tag: 'markdown', content: lines.join('\n'), margin: '0px' });
+    }
+    if (panelLimit > 0 && details.length) {
+      const hasFailed = details.some(entry => entry.failed);
+      const panelTitle = hasFailed
+        ? `查看失败与完整摘要 (${details.length})`
+        : `查看完整摘要 (${details.length})`;
+      const chunks: string[] = [];
+      let used = 0;
+      const perEntryLimit = Math.min(600, Math.max(120, Math.floor(panelLimit / Math.max(1, details.length))));
+      for (const entry of details) {
+        const prefix = `**${footerText(truncateText(entry.title, 80))}**\n`;
+        const sepLen = chunks.length ? 2 : 0;
+        const available = panelLimit - used - sepLen - prefix.length;
+        if (available < 30) break;
+        const clipped = truncateText(entry.text, Math.min(perEntryLimit, available));
+        const body = `${prefix}${footerText(clipped)}`;
+        if (used + sepLen + body.length > panelLimit) {
+          const textBudget = Math.floor((panelLimit - used - sepLen - prefix.length) * 0.7);
+          if (textBudget < 20) break;
+          chunks.push(`${prefix}${footerText(truncateText(entry.text, textBudget))}`);
+          break;
+        }
+        chunks.push(body);
+        used += sepLen + body.length;
+      }
+      if (chunks.length) elements.push(panel(panelTitle, chunks.join('\n\n'), false));
+    }
+    elements.push({ tag: 'hr', margin: '0px' });
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${footerText(footerHint)}</font>`, text_size: 'notation', margin: '0px' });
+    return compactCard(elements);
+  };
+
+  for (const [briefLimit, panelLimit] of [
+    [110, 3200],
+    [110, 1600],
+    [110, 0],
+    [60, 0],
+    [0, 0],
+    [-1, 0],
+  ] as const) {
+    const candidate = buildBoard(briefLimit, panelLimit);
+    if (measureBoard(candidate) <= MAX_CARD_REQUEST_BYTES) return candidate;
+  }
+  return buildBoard(-1, 0);
 }
 const panel = (title: string, content: string, expanded = false): Json => ({
   tag:'collapsible_panel',expanded,padding:'0px',vertical_spacing:'4px',margin:'0px',

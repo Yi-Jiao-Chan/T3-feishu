@@ -209,23 +209,27 @@ test('renders a clean compact subagent card with status pill, cleaned summary, c
     harness:'Claude Code',
     model:'glm-5.3-flash[1m]',
     status:'completed',
+    stepCount:7,
     detail:'Requested model glm-5.3-flash[1m]; the provider reported running glm-5.3-flash. 两步都已按指令完成，全程使用 `axon-cli deploy`，无错误。 ## 步骤 1: 创建泳道 **预览** 校验通过。' + '补充说明内容。'.repeat(18) + '…（详情已省略，请在 T3 查看）{"raw":"json"}',
     startedAt:start,
     completedAt:end,
     updatedAt:end,
   },true).content);
   assert.equal(doc.config.width_mode,'compact');
-  assert.equal(doc.body.elements[0].content,"<text_tag color='green'>已完成</text_tag> **Create ppe\\_madapter\\_test lane and dry-run deploy**");
+  assert.equal(
+    doc.body.elements[0].content,
+    "<text_tag color='green'>已完成</text_tag> **Create ppe\\_madapter\\_test lane and dry-run deploy**\n<font color='grey'>Claude Code · glm-5.3-flash\\[1m\\] · 2m 18s · 7 步</font>",
+  );
   assert.match(doc.body.elements[1].content,/^<font color='grey'>两步都已按指令完成/);
-  assert(!doc.body.elements[1].content.includes('Requested model'));
-  assert(!doc.body.elements[1].content.includes('##'));
-  assert(!doc.body.elements[1].content.includes('```'));
-  assert(!doc.body.elements[1].content.includes('详情已省略'));
+  assert(!doc.body.elements[1].content.includes('Requested model'),'model fallback prefix should be stripped');
+  assert(!doc.body.elements[1].content.includes('##'),'heading markers should be stripped');
+  assert(!doc.body.elements[1].content.includes('```'),'code fences should be stripped');
+  assert(!doc.body.elements[1].content.includes('详情已省略'),'ellipsis truncation tail should be stripped');
   assert.equal(doc.body.elements[2].tag,'collapsible_panel');
   assert.equal(doc.body.elements[2].expanded,false);
   assert.equal(doc.body.elements[2].header.title.content,'展开摘要');
   assert.equal(doc.body.elements[3].tag,'hr');
-  assert.equal(doc.body.elements[4].content,"<font color='grey'>Claude Code · glm-5.3-flash\\[1m\\] · 耗时 2 分 18 秒 · 回复话题查看或继续</font>");
+  assert.equal(doc.body.elements[4].content,"<font color='grey'>回复话题查看或继续</font>");
 });
 
 test('aggregates read-only subagents into one compact progress board',()=>{
@@ -237,15 +241,83 @@ test('aggregates read-only subagents into one compact progress board',()=>{
     {id:'c',title:'第三项调查',status:'waiting',updatedAt:start},
   ]).content);
   assert.equal(doc.config.width_mode,'compact');
-  assert.equal(doc.body.elements[0].content,"<text_tag color='blue'>子任务进度</text_tag> **已完成 1 / 3** <font color='grey'>· 运行中 1 · 等待中 1</font>");
+  assert.equal(
+    doc.body.elements[0].content,
+    "<text_tag color='blue'>子任务进度</text_tag> <font color='blue'>▰▰</font><font color='grey'>▱▱▱</font> **已完成 1 / 3** <font color='grey'>· 运行中 1 · 等待中 1</font>",
+  );
   const text=doc.body.elements.map((element:any)=>element.content).filter(Boolean).join('\n');
   assert.match(text,/<text_tag color='green'>已完成<\/text_tag> \*\*整理纪要\*\*/);
-  assert.match(text,/glm-4\.5 · 耗时 1 分 0 秒/);
+  assert.match(text,/glm-4\.5 · 1m/);
   assert.match(text,/<text_tag color='blue'>运行中<\/text_tag> \*\*第二项调查\*\*/);
   assert.match(text,/<text_tag color='orange'>等待中<\/text_tag> \*\*第三项调查\*\*/);
-  assert(text.includes('x'.repeat(69)+'…'),'超长详情截断为 70 字内');
-  assert(!text.includes('x'.repeat(70)));
-  assert.match(text,/只读子任务仅同步进度/);
+  assert(text.includes(`↳ ${'x'.repeat(109)}…`),'超长详情截断为 110 字内并带箭头前缀');
+  assert(!text.includes('x'.repeat(110)),'主条不应直接展开超过 110 字');
+  const detailPanel=doc.body.elements.find((el:any)=>el.tag==='collapsible_panel');
+  assert(detailPanel,'超长摘要应附带折叠详情面板');
+  assert.equal(detailPanel.header.title.content,'查看完整摘要 (1)');
+  assert.match(text,/发 \/agents 查看本会话全部子任务/);
+});
+
+test('subagentBoardCard handles idle completion, running elapsed minutes, steps, activity and failure details panel', () => {
+  const runningStart = new Date(Date.now() - 5 * 60_000 - 15_000).toISOString();
+  const doneStart = '2026-01-01T00:00:00.000Z';
+  const doneEnd = '2026-01-01T00:08:50.000Z';
+  const mixed = JSON.parse(subagentBoardCard([
+    {
+      id: 'idle-done', title: '文档调研', status: 'idle', harness: 'Agy',
+      model: 'Gemini 4 Neon (Extra High)', detail: '结论：已完成全部调研。',
+      startedAt: doneStart, completedAt: doneEnd, updatedAt: doneEnd, stepCount: 6,
+    },
+    {
+      id: 'idle-standby', title: '待命助手', status: 'idle', updatedAt: doneEnd,
+    },
+    {
+      id: 'active-run', title: '单测修复', status: 'running', harness: 'Agy',
+      startedAt: runningStart, updatedAt: runningStart, stepCount: 4,
+      activity: '执行：npm test', detail: '旧进度描述',
+    },
+    {
+      id: 'failed-one', title: '远程部署', status: 'failed',
+      detail: '构建失败：退出码 1', startedAt: doneStart, completedAt: '2026-01-01T00:00:53.000Z', updatedAt: doneEnd,
+    },
+  ], { part: 2 }).content);
+
+  assert.equal(
+    mixed.body.elements[0].content,
+    "<text_tag color='blue'>子任务进度 #2</text_tag> <font color='red'>▰▰▰▰</font><font color='grey'>▱</font> **已完成 3 / 4** <font color='grey'>· 失败 1 · 运行中 1</font>",
+  );
+  assert.match(mixed.body.elements[1].content, /<text_tag color='green'>已完成<\/text_tag> \*\*文档调研\*\*/);
+  assert.match(mixed.body.elements[1].content, /Agy · Gemini 4 Neon \(Extra High\) · 8m 50s · 6 步/);
+  assert.match(mixed.body.elements[1].content, /↳ 结论：已完成全部调研。/);
+  assert.match(mixed.body.elements[2].content, /<text_tag color='turquoise'>已待命<\/text_tag> \*\*待命助手\*\*/);
+  assert.match(mixed.body.elements[3].content, /已跑 5m · 4 步/);
+  assert.match(mixed.body.elements[3].content, /↳ 执行：npm test/);
+  assert(!mixed.body.elements[3].content.includes('旧进度描述'), '运行中应优先展示实时 activity');
+  assert.match(mixed.body.elements[4].content, /<text_tag color='red'>失败<\/text_tag> \*\*远程部署\*\*/);
+  assert.match(mixed.body.elements[4].content, /53s/);
+
+  const panelEl = mixed.body.elements.find((el: any) => el.tag === 'collapsible_panel');
+  assert(panelEl, '存在失败条目时应展示折叠详情面板');
+  assert.equal(panelEl.header.title.content, '查看失败与完整摘要 (1)');
+  assert.match(panelEl.elements[0].content, /\*\*远程部署\*\*\n构建失败：退出码 1/);
+
+  // All finished cleanly (idle with completedAt) shows green tag, full green bar, and total span on round board.
+  const doneAgents = [
+    { id: 'd1', title: '任务一', status: 'idle' as const, startedAt: doneStart, completedAt: '2026-01-01T00:01:00.000Z', updatedAt: doneEnd },
+    { id: 'd2', title: '任务二', status: 'completed' as const, startedAt: '2026-01-01T00:00:30.000Z', completedAt: doneEnd, updatedAt: doneEnd },
+  ];
+  const roundDone = JSON.parse(subagentBoardCard(doneAgents).content);
+  assert.equal(
+    roundDone.body.elements[0].content,
+    "<text_tag color='green'>子任务进度</text_tag> <font color='green'>▰▰▰▰▰</font> **已完成 2 / 2** <font color='grey'>· 总耗时 8m 50s</font>",
+  );
+  // Overview board omits cross-round total span and displays truncation notice.
+  const overviewDone = JSON.parse(subagentBoardCard(doneAgents, { heading: '会话子任务总览', totalCount: 15 }).content);
+  assert.equal(
+    overviewDone.body.elements[0].content,
+    "<text_tag color='green'>会话子任务总览</text_tag> <font color='green'>▰▰▰▰▰</font> **已完成 2 / 2**",
+  );
+  assert.equal(overviewDone.body.elements.at(-1).content, "<font color='grey'>仅展示最近 2 / 15 个子任务</font>");
 });
 
 test('styles side chat, approval buttons and queue status pills with semantic tags',()=>{
@@ -439,4 +511,29 @@ test('renders streaming status badge, cache write label, page note and failed vi
       typeof el.content === 'string' && el.content.includes("<font color='grey'>可视化「架构图」暂未同步，请在 T3 查看</font>")),
     'failed visuals should render grey placeholder note',
   );
+});
+
+test('subagentBoardCard stays within MAX_CARD_REQUEST_BYTES for 12 dense Chinese agents with quotes and avoids self-referential /agents hint', () => {
+  const now = new Date().toISOString();
+  const agents = Array.from({ length: 12 }, (_, i) => ({
+    id: `dense-${i}`,
+    title: `超长中文子任务标题_${i}_"quoted_identifier"_检查配置与代码边界_${'中文'.repeat(30)}`,
+    harness: 'Agy',
+    model: 'Gemini 4 Neon (Extra High)',
+    status: 'failed' as const,
+    stepCount: 25 + i,
+    detail: `详细报错摘要_"field_name"_${'发生校验失败并输出详细堆栈定位信息，包含关键符号_与"引号"。'.repeat(25)}`,
+    startedAt: now,
+    completedAt: now,
+    updatedAt: now,
+  }));
+  const msg = subagentBoardCard(agents, { heading: '会话子任务总览', totalCount: 12 });
+  const wireBytes = Buffer.byteLength(JSON.stringify(
+    feishuSendBody({ chatId: 'oc_test_chat_id_0123456789' }, msg, '00000000-0000-4000-8000-000000000000'),
+  ));
+  assert(wireBytes <= 29_000, `board card wire bytes (${wireBytes}) must stay <= 29000`);
+  const doc = JSON.parse(msg.content);
+  const footer = String(doc.body.elements.at(-1)?.content ?? '');
+  assert(footer.includes('共 12 个子任务'), 'overview board with all items shown should display total count');
+  assert(!footer.includes('/agents'), 'overview board should not tell user to run /agents again');
 });

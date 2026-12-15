@@ -136,6 +136,7 @@ export function toolSummaryTitle(item: Json, fallbackLabel: string, credentials:
         const pattern = clean(text(args.pattern) || text(args.Pattern) || text(args.Query), 40);
         return pattern ? `搜索：${pattern}` : '文件搜索';
       }
+      if (/^send_message$/i.test(name)) return '汇报结果';
       return name || fallbackLabel;
     }
     default:

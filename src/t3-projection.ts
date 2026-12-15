@@ -15,6 +15,7 @@ import type {
   Reasoning,
   RenderedVisual,
   Subagent,
+  SubagentActivity,
   ThreadInfo,
   ThreadSnapshot,
 } from './types.js';
@@ -347,6 +348,147 @@ function progressFor(items: Json[], runId: string | undefined): string[] {
   });
 }
 
+const subagentEffortSuffix = /-(xhigh|high|medium|low|minimal)$/i;
+const knownModelSlug = /^(?:gemini|claude)(?:-[a-z0-9.]+)+$/i;
+
+function formatSubagentModel(model: string, instance: string, modelLabels: ReadonlyMap<string, string>): string {
+  const direct = modelLabels.get(JSON.stringify([instance, model]));
+  if (direct) return direct;
+  const match = subagentEffortSuffix.exec(model);
+  const effortRaw = match?.[1]?.toLowerCase();
+  const effortLabel = effortRaw === 'xhigh'
+    ? 'Extra High'
+    : effortRaw ? effortRaw.replace(/^\w/, c => c.toUpperCase()) : undefined;
+  const baseSlug = match ? model.slice(0, match.index) : model;
+  if (effortLabel) {
+    const baseLabel = modelLabels.get(JSON.stringify([instance, baseSlug]));
+    if (baseLabel) return `${baseLabel} (${effortLabel})`;
+  }
+  if (knownModelSlug.test(baseSlug)) {
+    const pretty = baseSlug.split('-').map(part => part.replace(/^[a-z]/, c => c.toUpperCase())).join(' ');
+    return effortLabel ? `${pretty} (${effortLabel})` : pretty;
+  }
+  return model;
+}
+
+const activeToolStatuses = new Set(['running', 'pending', 'waiting']);
+
+function clipChars(text: string, limit: number): string {
+  const chars = Array.from(text);
+  return chars.length > limit ? `${chars.slice(0, limit - 1).join('')}…` : text;
+}
+
+export function extractSubagentActivity(projection: Json, credentials: string[]): SubagentActivity | undefined {
+  const rawVisible = rows(projection.visibleTurnItems).flatMap(row => {
+    if (row.visibility !== undefined && row.visibility !== 'local') return [];
+    return [row.item && typeof row.item === 'object' && !Array.isArray(row.item) ? record(row.item) : row];
+  });
+  const items = rawVisible.length ? rawVisible : rows(projection.turnItems);
+  const messages = rows(projection.messages);
+  const messageById = new Map(messages.map(msg => [string(msg.id), msg]));
+  const assistantItemText = (item: Json): string => {
+    const msgId = optional(item.messageId);
+    const msg = msgId ? messageById.get(msgId) : undefined;
+    return item.textOmitted === true ? string(msg?.text) : (string(item.text) || string(msg?.text));
+  };
+  const itemTimestamp = (item: Json): number =>
+    Date.parse(string(item.updatedAt) || string(item.startedAt)) || 0;
+  const isTool = (item: Json): boolean => {
+    const type = string(item.type);
+    if (!toolLabels.has(type)) return false;
+    return !(type === 'dynamic_tool' && housekeepingTool.test(string(item.toolName)));
+  };
+
+  let stepCount = 0;
+  let lastActiveTool: Json | undefined;
+  let lastTool: { item: Json; index: number; ts: number } | undefined;
+  let lastAssistantItem: { text: string; index: number; ts: number } | undefined;
+  let lastSendMessage: { text: string; index: number; ts: number } | undefined;
+
+  for (let index = 0; index < items.length; index++) {
+    const item = items[index]!;
+    if (isTool(item)) {
+      stepCount++;
+      if (activeToolStatuses.has(string(item.status))) lastActiveTool = item;
+      const ts = itemTimestamp(item);
+      lastTool = { item, index, ts };
+      if (item.type === 'dynamic_tool' && /^send_message$/i.test(string(item.toolName))) {
+        const input = record(item.input);
+        const rawMsg = string(input.Message) || string(input.message);
+        if (rawMsg) {
+          const clean = publicToolText(clipChars(rawMsg, 2000), credentials);
+          if (clean) lastSendMessage = { text: clean, index, ts };
+        }
+      }
+    } else if (item.type === 'assistant_message') {
+      const rawText = assistantItemText(item);
+      if (rawText) {
+        const clean = publicToolText(clipChars(rawText, 2000), credentials);
+        if (clean) lastAssistantItem = { text: clean, index, ts: itemTimestamp(item) };
+      }
+    }
+  }
+
+  let lastAssistantMessage: { text: string; ts: number } | undefined;
+  for (const msg of messages) {
+    if (msg.role !== 'assistant') continue;
+    const rawText = string(msg.text);
+    if (!rawText) continue;
+    const clean = publicToolText(clipChars(rawText, 2000), credentials);
+    if (clean) lastAssistantMessage = { text: clean, ts: Date.parse(string(msg.updatedAt) || string(msg.createdAt)) || 0 };
+  }
+
+  let currentAction: string | undefined;
+  const toolTitle = (item: Json): string =>
+    toolSummaryTitle(item, toolLabels.get(string(item.type)) ?? '工具调用', credentials);
+  const briefAction = (clean: string): string =>
+    clipChars(clean.replace(/\s+/gu, ' ').trim(), 120);
+
+  if (lastActiveTool) {
+    currentAction = toolTitle(lastActiveTool);
+  } else if (lastTool && lastAssistantItem) {
+    const pickAssistant = lastTool.ts > 0 && lastAssistantItem.ts > 0 && lastTool.ts !== lastAssistantItem.ts
+      ? lastAssistantItem.ts > lastTool.ts
+      : lastAssistantItem.index > lastTool.index;
+    currentAction = pickAssistant ? briefAction(lastAssistantItem.text) : toolTitle(lastTool.item);
+  } else if (lastTool) {
+    if (lastAssistantMessage && lastTool.ts > 0 && lastAssistantMessage.ts > lastTool.ts) {
+      currentAction = briefAction(lastAssistantMessage.text);
+    } else {
+      currentAction = toolTitle(lastTool.item);
+    }
+  } else if (lastAssistantItem) {
+    currentAction = briefAction(lastAssistantItem.text);
+  } else if (lastAssistantMessage) {
+    currentAction = briefAction(lastAssistantMessage.text);
+  }
+
+  // 优先采用更晚产生的最终答复；若子代理通过 send_message 回传结果而之后无正文，采用 send_message 载荷避免抓到前期开场白。
+  let bestAssistant = lastAssistantMessage && lastAssistantItem
+    ? (lastAssistantItem.ts > lastAssistantMessage.ts && lastAssistantItem.ts > 0
+        ? { text: lastAssistantItem.text, ts: lastAssistantItem.ts, index: lastAssistantItem.index }
+        : { text: lastAssistantMessage.text, ts: lastAssistantMessage.ts, index: -1 })
+    : lastAssistantMessage
+      ? { text: lastAssistantMessage.text, ts: lastAssistantMessage.ts, index: -1 }
+      : lastAssistantItem
+        ? { text: lastAssistantItem.text, ts: lastAssistantItem.ts, index: lastAssistantItem.index }
+        : undefined;
+  if (lastSendMessage) {
+    const sendIsNewer = !bestAssistant
+      || (bestAssistant.index >= 0 && lastSendMessage.index > bestAssistant.index)
+      || (lastSendMessage.ts > 0 && (bestAssistant.ts <= 0 || lastSendMessage.ts >= bestAssistant.ts));
+    if (sendIsNewer) bestAssistant = lastSendMessage;
+  }
+  const latestReply = bestAssistant?.text ? clipChars(bestAssistant.text, 800) : undefined;
+
+  if (stepCount === 0 && !currentAction && !latestReply) return undefined;
+  return {
+    stepCount,
+    ...(currentAction ? { currentAction } : {}),
+    ...(latestReply ? { latestReply } : {}),
+  };
+}
+
 function projectSubagents(
   threadId: string,
   records: Json[],
@@ -360,22 +502,29 @@ function projectSubagents(
   for (const value of records) {
     const id = string(value.id), updatedAt = string(value.updatedAt);
     if (value.threadId !== threadId || !id || !updatedAt || !subagentStatuses.has(value.status)) continue;
-    const status = value.status as Subagent['status'];
+    const rawStatus = value.status as Subagent['status'];
+    const status: Subagent['status'] = rawStatus === 'idle' && value.parked === true ? 'waiting' : rawStatus;
     const child = optional(value.childThreadId);
     // Linked environments and provider-native agents may expose a record
     // without an independently addressable local conversation.
     const childThreadId = value.origin === 'app_owned' && !value.remoteChild && child !== threadId ? child : undefined;
+    const readonlyThreadId = value.origin !== 'app_owned' && !value.remoteChild && child && child !== threadId ? child : undefined;
     const key = childThreadId ?? id;
     if ((mapped.get(key)?.updatedAt ?? '') > updatedAt) continue;
     const live = status === 'pending' || status === 'running' || status === 'waiting';
-    const instance = string(value.providerInstanceId), driver = string(value.driver);
+    const instance = string(value.providerInstanceId) || string(record(value.modelSelection).instanceId);
+    const driver = string(value.driver);
     const model = optional(value.executedModel) ?? optional(record(value.modelSelection).model) ?? optional(value.model);
+    const runId = optional(value.runId);
     mapped.set(key, {
-      id, childThreadId, status, updatedAt,
+      id, childThreadId,
+      ...(readonlyThreadId ? { readonlyThreadId } : {}),
+      ...(runId ? { runId } : {}),
+      status, updatedAt,
       title: preview(value.title, 160) || '子 Agent',
       harness: providerLabels.get(instance) || providerNames[driver] || driver || undefined,
-      model: model && (modelLabels.get(JSON.stringify([instance, model])) ?? model),
-      detail: preview(live ? value.progress : value.result || value.progress, 480) || undefined,
+      model: model ? formatSubagentModel(model, instance, modelLabels) : undefined,
+      detail: preview(live ? value.progress : (readonlyThreadId ? value.result : value.result || value.progress), 480) || undefined,
       startedAt: optional(value.startedAt), completedAt: optional(value.completedAt),
     });
   }

@@ -81,7 +81,7 @@ flowchart TD
 
 1. **快速收单**：`FeishuGateway` 解码 `im.message.receive_v1` 或 `card.action.trigger` 事件后调用 `Bridge.accept()` / `Bridge.acceptClick()`。入口仅做配对校验、权限检查、消息超限拦截（`> 48,000` 字或 `> 8` 附件）及 `inbox` 去重落库，然后立刻唤醒增量调度。
 2. **命令与路由解析**：`handleMessage()` / `handleClick()` 从 `inbox` 消费待处理行，判断角色权限与话题归属：
-   - 桥接保留命令（如 `/new`、`/bind`、`/btw`、`/status`、`/stop`、`/notify`、`/allow`）直接在本地或通过 T3 控制 RPC 处理。
+   - 桥接保留命令（如 `/new`、`/bind`、`/btw`、`/status`、`/agents`、`/stop`、`/notify`、`/allow`）直接在本地或通过 T3 控制 RPC 处理。
    - 普通输入与透传斜杠命令（如 `/goal`、`/compact`）先经 `uploadIncomingResources()` 将附件下载并上传至 T3，再写入 `submission` 与 `origins` 映射，随后调用 `t3.send()` 提交。
 3. **失败与重试隔离**：明确被 T3 或飞书拒绝的 4xx 错误或超限附件立即标记 `inbox.state = 'failed'` 并回复原因卡片；网络抖动或写确认丢失（`UncertainWriteError`）保持 `pending`/`unknown` 并按指数退避重试（3 秒起步，封顶 60 秒）。
 
@@ -122,7 +122,7 @@ flowchart LR
 
 内存缓存全部设有容量上限：
 - `ProjectionCache`：`#watchedThreads`、`#projections`、`#history` 各上限 64 条；淘汰最旧线程时联动清理投影与历史，并向 T3 WS 发送 `Interrupt` 退订。
-- `T3Client.#itemBodies`：4,096 条；`RunStreamTracker`：512 个 run；`agyReasoningCache`：1,024 条（单条 `<= 32,768` 字符）。
+- `T3Client.#itemBodies`：4,096 条；`T3Client.#subagentActivities`：256 条（活跃态 12 秒 TTL）；`RunStreamTracker`：512 个 run；`agyReasoningCache`：1,024 条（单条 `<= 32,768` 字符）。
 - `Bridge.lastSnapshots`：64 条；`Bridge.bodyStageCache`：4,000 条（超限批量淘汰最旧 1,000 条）；`CotDelivery.closedCache`：2,000 条。
 
 ## 5. SQLite 状态机与可靠性设计

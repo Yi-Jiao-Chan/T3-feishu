@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | [src/cli.ts](../src/cli.ts) | CLI 可执行入口，解析 `setup`、`serve`、`pair-code`、`status`、`doctor`、`review`、`service` 子命令与退出码 | 可执行入口（无导出） |
 | [src/config.ts](../src/config.ts) | 加载并校验 `config.json`，通过 `O_NOFOLLOW` 与权限/大小检查安全读取凭据文件，防护 `contextWindowOverrides` 原型污染 | `ConfigError`, `Config`, `readSecret`, `loadConfig` |
-| [src/types.ts](../src/types.ts) | 定义全仓共享领域类型、端口接口（`T3Port`、`FeishuPort`）与错误分类 | `ThreadSnapshot`, `ChatMessage`, `CotDocument`, `QueueRun`, `Subagent`, `UncertainWriteError`, `FeishuRateLimitError`, `CotRejectedError`, `RetryableCotError` 等 |
+| [src/types.ts](../src/types.ts) | 定义全仓共享领域类型、端口接口（`T3Port`、`FeishuPort`）与错误分类 | `ThreadSnapshot`, `ChatMessage`, `CotDocument`, `QueueRun`, `Subagent`, `SubagentActivity`, `UncertainWriteError`, `FeishuRateLimitError`, `CotRejectedError`, `RetryableCotError` 等 |
 | [src/lock.ts](../src/lock.ts) | 在 Linux 上通过 `flock` 对 `<stateDirectory>/bridge.lock` 加排他非阻塞锁，冲突时返回退出码 `73` | `runLocked` |
 | [src/notifications.ts](../src/notifications.ts) | 解析 `/notify at` 子命令、校验 IANA 时区、格式化提醒状态、按历史策略时间线判定是否抑制 `@` 提醒 | `DEFAULT_NOTIFICATION_TIMEZONE`, `NOTIFY_HELP`, `validateNotificationTimezone`, `applyNotificationCommand`, `notificationStatus`, `suppressQueuedNotification` |
 | [src/html-screenshot.ts](../src/html-screenshot.ts) | 探测本机 Chromium/Chrome，启动临时 `127.0.0.1` 单文件 HTTP 服务与无外网 CSP 沙箱，将 HTML 渲染为 PNG（并发上限 2、超时强杀进程组） | `findChromiumBinary`, `HtmlScreenshotOptions`, `renderHtmlToPng` |
@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | [src/bridge.ts](../src/bridge.ts) | 顶层协调器：启动协议检查与告警、配对鉴权、事件驱动增量与全量调度、`sync()` 编排、`stageBody()` 分页缓存与两阶段 `flush()` | `Bridge`, `decisionLabel`（re-export） |
 | [src/bridge-actions.ts](../src/bridge-actions.ts) | 处理全部飞书斜杠命令、普通用户输入转发、新建会话表单、审批/问答/队列点击回调与持久写操作恢复 | `ActionContext`, `decisionLabel`, `handleMessage`, `handleClick` |
-| [src/session-routing.ts](../src/session-routing.ts) | 会话范围白名单校验、自动发现主会话与桌面侧聊、共享建群幂等状态机 `ensureManagedGroup`、话题激活与子 Agent 独立话题/只读看板同步 | `SessionRoutingContext`, `managedGroupName`, `allowed`, `allowedBinding`, `topicRoute`, `activateTopic`, `ensureManagedGroup`, `discover`, `discoverDesktopSides`, `syncSubagents` |
+| [src/session-routing.ts](../src/session-routing.ts) | 会话范围白名单校验、自动发现主会话与桌面侧聊、共享建群幂等状态机 `ensureManagedGroup`、话题激活、只读子线程进展穿透与按 `runId`（单卡最多 8 项）分轮看板同步 | `SessionRoutingContext`, `managedGroupName`, `allowed`, `allowedBinding`, `topicRoute`, `activateTopic`, `ensureManagedGroup`, `discover`, `discoverDesktopSides`, `enrichSubagents`, `syncSubagents` |
 | [src/reply-footer.ts](../src/reply-footer.ts) | 构建并持久化两行回复底栏（上下文覆盖、缓存命中/写缓存态、TTFT、tok/s、总耗时、额度倒计时），计算 steer 归属并在发送前执行 `@` 免打扰剥离 | `ReplyMetadata`, `ReplyFooter`, `ReplyFooterContext`, `steeredReplies`, `replyFooter`, `pendingReplyMention`, `applyReplyNotification` |
 | [src/media-sync.ts](../src/media-sync.ts) | 同步入站附件至 T3、出站附件与视觉预览（含 `realpathSync` 路径白名单校验和 HTML 截图降级）以及溢出全文 `T3-完整正文.md` 上传 | `MediaSyncContext`, `SyncedMessageMedia`, `uploadIncomingResources`, `syncMessageMedia`, `fullBodyFile` |
 
@@ -27,9 +27,9 @@
 
 | 模块 | 职责 | 核心导出 |
 | --- | --- | --- |
-| [src/t3.ts](../src/t3.ts) | T3 Code HTTP/WebSocket RPC 客户端，负责协议 2 探测、票据鉴权、心跳重连、订阅管理与滞后重拉节流、Provider 目录/额度缓存及写命令与附件传输 | `T3Client` |
+| [src/t3.ts](../src/t3.ts) | T3 Code HTTP/WebSocket RPC 客户端，负责协议 2 探测、票据鉴权、心跳重连、订阅管理与滞后重拉节流、只读子线程活动按需拉取（不占 WS 订阅）、Provider 目录/额度缓存及写命令与附件传输 | `T3Client` |
 | [src/t3-projection-cache.ts](../src/t3-projection-cache.ts) | 维护 64 条目 LRU 的 `#watchedThreads`/`#projections`/`#history` 缓存、WS 增量事件合并与断连/回滚/乱序失效 | `ThreadHistory`, `ProjectionCache` |
-| [src/t3-projection.ts](../src/t3-projection.ts) | 将原始投影与历史数据规范化为 `ThreadSnapshot`，处理 Agy/Claude/OpenCode 推理筛选与压缩、HTML 视觉挂载、CoT 组装、子 Agent 与请求映射 | `approvedDecisions`, `providerNames`, `effortDescriptor`, `toThread`, `toQueueRuns`, `buildThreadSnapshot` 等 |
+| [src/t3-projection.ts](../src/t3-projection.ts) | 将原始投影与历史数据规范化为 `ThreadSnapshot`，处理 Agy/Claude/OpenCode 推理筛选与压缩、HTML 视觉挂载、CoT 组装、子 Agent 与请求映射及子线程活动提取 | `approvedDecisions`, `providerNames`, `effortDescriptor`, `toThread`, `toQueueRuns`, `extractSubagentActivity`, `buildThreadSnapshot` 等 |
 | [src/t3-metrics.ts](../src/t3-metrics.ts) | 追踪 WS 实时吐字事件（`STREAM_GAP_MS = 3500` ms 间隙剔除、512 run 容量上限），计算每轮 TTFT、单步/多步工具 tok/s、耗时与 token 用量 | `effortOptionIds`, `RunStreamMetrics`, `RunStreamTracker`, `completedTurnUsages`, `runReplyMetadata` |
 | [src/reply-timeline.ts](../src/reply-timeline.ts) | 按轮次时间线与 steering/问答边界判定 assistant 消息应归入独立正文卡还是 CoT 进度流 | `replyPlacements` |
 | [src/usage-limits.ts](../src/usage-limits.ts) | 解析 T3 返回的 provider 额度窗口，按引擎和模型池匹配对应窗口并格式化重置倒计时 | `ProviderUsageLimits`, `parseProviderUsageLimits`, `selectProviderQuotaWindows`, `formatQuotaReset` |
@@ -45,7 +45,7 @@
 
 | 模块 | 职责 | 核心导出 |
 | --- | --- | --- |
-| [src/cards.ts](../src/cards.ts) | 构建飞书 Card 2.0 交互卡片（正文、帮助、审批、问答、队列、新建会话、子 Agent 单卡与聚合看板）、邮箱脱敏与脱敏错误字段提取 | `card`, `helpCard`, `answeredCard`, `subagentCard`, `subagentBoardCard`, `maskEmails`, `feishuSendBody`, `splitText`, `errorCode`, `errorFields` 等 |
+| [src/cards.ts](../src/cards.ts) | 构建飞书 Card 2.0 交互卡片（正文、帮助、审批、问答、队列、新建会话、子 Agent 单卡与聚合看板）、邮箱脱敏与脱敏错误字段提取 | `card`, `helpCard`, `answeredCard`, `subagentCard`, `subagentBoardCard`, `finishedSubagentStatuses`, `maskEmails`, `feishuSendBody`, `splitText`, `errorCode`, `errorFields` 等 |
 | [src/message-body.ts](../src/message-body.ts) | 基于 `mdast` 解析 GFM Markdown，改写链接与图片引用、将适合的表格转为飞书原生表格，并按 29 KB 字节预算与 4 页上限分页（保留代码围栏与表头） | `safe`, `safeMarkdown`, `markdown`, `markdownBody`, `rewriteReferences`, `MAX_CARD_REQUEST_BYTES`, `paginateBody` |
 | [src/tool-preview.ts](../src/tool-preview.ts) | 线性时间凭据与控制字符脱敏、支持头部/尾部优先的码点截断、以及各类型工具的中文可读摘要标题生成 | `clipPreview`, `publicToolText`, `toolPreview`, `toolSummaryTitle` |
 | [src/cot-tool-content.ts](../src/cot-tool-content.ts) | 在飞书单事件 4,096 字节上限内二分平衡工具调用输入与输出的展示长度 | `toolContent` |

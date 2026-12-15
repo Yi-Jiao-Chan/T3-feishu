@@ -3,7 +3,7 @@ import { isAbsolute, relative, sep } from 'node:path';
 import type { Config } from './config.js';
 import { Store, stableId, type Binding } from './store.js';
 import { card, errorCode, errorFields, finishedSubagentStatuses, subagentBoardCard, subagentCard } from './cards.js';
-import { FeishuRateLimitError, UncertainWriteError, type FeishuPort, type Json, type Subagent, type T3Port, type ThreadInfo, type ThreadSnapshot } from './types.js';
+import { FeishuRateLimitError, UncertainWriteError, type FeishuPort, type Json, type Subagent, type SubagentActivity, type T3Port, type ThreadInfo, type ThreadSnapshot } from './types.js';
 
 export function managedGroupName(thread: ThreadInfo): string {
   const title = thread.title.trim().replace(/^(?:(?:📌\s*)?🤖\s*)+/u, '') || 'T3 会话';
@@ -21,9 +21,11 @@ export type TopicRoute = {
 export const desktopSideKey = (threadId: string) => `desktop-side:${threadId}`;
 export const managedTopicKey = (key: string) => key.startsWith('subagent:') || key.startsWith('desktop-side:');
 
-// 只读子任务的看板批次：同一轮并行派发的子任务聚合在主群的一张卡片里，
-// 最多保留最近 20 个批次，已全部结束的批次不再吸收新派发的子任务。
-type SubagentBoard = { boardId: string; agentIds: string[]; active: boolean };
+const MAX_BOARD_AGENTS = 8;
+
+// 只读子任务的看板批次：按轮次（runId）和单卡上限（8 个）聚合在主群看板卡里，
+// 最多保留最近 30 个批次，新轮次自动开启新卡片置底展示。
+type SubagentBoard = { boardId: string; agentIds: string[]; active: boolean; runId?: string; part?: number };
 
 const parseSubagentBoards = (raw: string | undefined): SubagentBoard[] => {
   if (!raw) return [];
@@ -31,7 +33,9 @@ const parseSubagentBoards = (raw: string | undefined): SubagentBoard[] => {
     const parsed: unknown = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.filter((entry): entry is SubagentBoard =>
       !!entry && typeof entry === 'object' && typeof (entry as Json).boardId === 'string' &&
-      Array.isArray((entry as Json).agentIds) && typeof (entry as Json).active === 'boolean') : [];
+      Array.isArray((entry as Json).agentIds) && typeof (entry as Json).active === 'boolean' &&
+      ((entry as Json).runId === undefined || typeof (entry as Json).runId === 'string') &&
+      ((entry as Json).part === undefined || typeof (entry as Json).part === 'number')) : [];
   } catch { return []; }
 };
 
@@ -172,6 +176,88 @@ export async function discover(ctx: SessionRoutingContext, threads: ThreadInfo[]
   }
 }
 
+function parseBoardCache(raw?: string): Map<string, Subagent> {
+  if (!raw) return new Map();
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Map();
+    const map = new Map<string, Subagent>();
+    for (const item of parsed) {
+      if (item && typeof item === 'object' && typeof (item as Subagent).id === 'string') {
+        map.set((item as Subagent).id, item as Subagent);
+      }
+    }
+    return map;
+  } catch { return new Map(); }
+}
+
+function settledActivityKey(agent: Subagent): string {
+  return `subagent-act:${stableId(agent.id, agent.updatedAt)}`;
+}
+
+export async function enrichSubagents(
+  ctx: Pick<SessionRoutingContext, 't3' | 'store'>,
+  binding: Binding,
+  snapshot: ThreadSnapshot,
+  options?: { agents?: Subagent[]; ignoreCutoff?: boolean },
+): Promise<void> {
+  const fetchActivity = ctx.t3.subagentActivity?.bind(ctx.t3);
+  const pool = options?.agents ?? snapshot.subagents;
+  if (!fetchActivity || !pool?.length) return;
+  const since = ctx.store.meta('subagentTopicsSince') ?? '';
+  const boards = options?.agents ? [] : parseSubagentBoards(ctx.store.meta(`subagentBoards:${binding.thread_id}`));
+  const boardAgentIds = new Set(boards.flatMap(board => board.agentIds));
+  const targets: Subagent[] = [];
+
+  for (const agent of pool) {
+    if (!agent.readonlyThreadId) continue;
+    const finished = finishedSubagentStatuses.has(agent.status);
+    if (!options?.ignoreCutoff) {
+      const cutoff = agent.startedAt ?? agent.updatedAt;
+      const inBoard = boardAgentIds.has(agent.id);
+      if (!inBoard && (cutoff < binding.cutoff || (finished && (agent.completedAt ?? agent.updatedAt) < since))) continue;
+    }
+    if (!finished) {
+      targets.push(agent);
+      continue;
+    }
+    // 终态子任务优先复用 SQLite 持久化缓存，彻底消除进程重启风暴与内存 LRU 抖动。
+    const cacheKey = settledActivityKey(agent);
+    const saved = ctx.store.attachment(cacheKey);
+    if (saved) {
+      try {
+        const cached = JSON.parse(saved) as SubagentActivity | null;
+        if (cached) {
+          if (cached.stepCount > 0) agent.stepCount = cached.stepCount;
+          if (cached.currentAction) agent.activity = cached.currentAction;
+          if (!agent.detail && cached.latestReply) agent.detail = cached.latestReply;
+        }
+        continue;
+      } catch { /* fall through to refresh */ }
+    }
+    if (!agent.detail) targets.push(agent);
+  }
+  if (!targets.length) return;
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < targets.length) {
+      const agent = targets[cursor++]!;
+      const settled = finishedSubagentStatuses.has(agent.status);
+      const activity = await fetchActivity(agent.readonlyThreadId!, { settled, revision: agent.updatedAt }).catch(() => undefined);
+      if (settled) {
+        ctx.store.cacheAttachment(settledActivityKey(agent), activity ?? null);
+      }
+      if (!activity) continue;
+      if (activity.stepCount > 0) agent.stepCount = activity.stepCount;
+      if (activity.currentAction) agent.activity = activity.currentAction;
+      if (settled && !agent.detail && activity.latestReply) {
+        agent.detail = activity.latestReply;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(4, targets.length) }, () => worker()));
+}
+
 export function syncSubagents(
   ctx: Pick<SessionRoutingContext, 'store' | 'onTopicActivated'>,
   binding: Binding,
@@ -187,8 +273,9 @@ export function syncSubagents(
     const cutoff = agent.startedAt ?? agent.updatedAt;
     const key = `subagent:${stableId(binding.thread_id, agent.childThreadId ?? agent.id)}`;
     const delivered = ctx.store.deliveredId(key);
-    const live = agent.status === 'pending' || agent.status === 'running' || agent.status === 'waiting';
-    if (!delivered && (cutoff < binding.cutoff || !live && (agent.completedAt ?? agent.updatedAt) < since)) continue;
+    const live = !finishedSubagentStatuses.has(agent.status);
+    const existingBoard = boards.find(entry => entry.agentIds.includes(agent.id));
+    if (!delivered && !existingBoard && (cutoff < binding.cutoff || !live && (agent.completedAt ?? agent.updatedAt) < since)) continue;
     const child = agent.childThreadId && ctx.store.binding(agent.childThreadId);
     const interactive = Boolean(agent.childThreadId && (!child ||
       child.chat_id === binding.chat_id && child.root_id === delivered && child.subagent_parent_id === binding.thread_id));
@@ -207,32 +294,67 @@ export function syncSubagents(
       ctx.store.stage(key, { chatId: binding.chat_id }, subagentCard(agent, false));
       continue;
     }
-    const board = boards.find(entry => entry.agentIds.includes(agent.id));
-    if (board) involved.add(board.boardId);
+    if (existingBoard) involved.add(existingBoard.boardId);
     else fresh.push(agent);
   }
-  const render = (board: SubagentBoard): Subagent[] => board.agentIds
-    .map(id => agents.get(id)).filter((agent): agent is Subagent => Boolean(agent));
+  const boardCaches = new Map<string, Map<string, Subagent>>();
+  const getBoardCache = (boardId: string): Map<string, Subagent> => {
+    let cache = boardCaches.get(boardId);
+    if (!cache) {
+      cache = parseBoardCache(ctx.store.meta(`subagentBoardItems:${boardId}`));
+      boardCaches.set(boardId, cache);
+    }
+    return cache;
+  };
+  const render = (board: SubagentBoard): Subagent[] => {
+    const cache = getBoardCache(board.boardId);
+    return board.agentIds
+      .map(id => agents.get(id) ?? cache.get(id))
+      .filter((agent): agent is Subagent => Boolean(agent));
+  };
+  const evictOldBoards = (): void => {
+    if (boards.length < 30) return;
+    const removed = boards.splice(0, boards.length - 29);
+    for (const old of removed) {
+      ctx.store.db.prepare('DELETE FROM meta WHERE key=?').run(`subagentBoardItems:${old.boardId}`);
+    }
+  };
   // 先刷新本轮匹配到的批次活跃标记，避免刚在本轮全部结束的批次吸收下一轮的新子任务。
   for (const board of boards) {
     if (!involved.has(board.boardId)) continue;
     const rendered = render(board);
     if (rendered.length) board.active = rendered.some(agent => !finishedSubagentStatuses.has(agent.status));
   }
-  if (fresh.length) {
-    const first = fresh[0]!;
-    let board = boards.findLast(entry => entry.active);
-    if (!board) {
-      if (boards.length >= 20) boards.splice(0, boards.length - 19);
-      board = {
-        boardId: stableId('subagent-board', binding.thread_id, snapshot.activeRunId ?? first.id,
-          first.startedAt ?? first.updatedAt),
-        agentIds: [],
-        active: false,
-      };
-      boards.push(board);
+  for (const agent of fresh) {
+    let board: SubagentBoard | undefined;
+    if (agent.runId) {
+      board = boards.findLast(entry => entry.runId === agent.runId && entry.agentIds.length < MAX_BOARD_AGENTS);
+      if (!board) {
+        let part = boards.reduce((max, entry) => entry.runId === agent.runId ? Math.max(max, entry.part ?? 1) : max, 0) + 1;
+        let boardId = stableId('subagent-board', binding.thread_id, agent.runId, String(part));
+        while (boards.some(entry => entry.boardId === boardId) || ctx.store.hasOutbox(`subagent-board:${boardId}`)) {
+          part++;
+          boardId = stableId('subagent-board', binding.thread_id, agent.runId, String(part));
+        }
+        evictOldBoards();
+        board = { boardId, runId: agent.runId, part, agentIds: [], active: true };
+        boards.push(board);
+      }
+    } else {
+      board = boards.findLast(entry => entry.active && !entry.runId && entry.agentIds.length < MAX_BOARD_AGENTS);
+      if (!board) {
+        evictOldBoards();
+        let boardId = stableId('subagent-board', binding.thread_id, snapshot.activeRunId ?? agent.id,
+          agent.startedAt ?? agent.updatedAt);
+        let salt = 0;
+        while (boards.some(entry => entry.boardId === boardId) || ctx.store.hasOutbox(`subagent-board:${boardId}`)) {
+          boardId = stableId('subagent-board', boardId, agent.id, String(++salt));
+        }
+        board = { boardId, agentIds: [], active: true };
+        boards.push(board);
+      }
     }
-    board.agentIds.push(...fresh.map(agent => agent.id));
+    board.agentIds.push(agent.id);
     involved.add(board.boardId);
   }
   for (const board of boards) {
@@ -240,7 +362,11 @@ export function syncSubagents(
     const rendered = render(board);
     if (!rendered.length) continue;
     board.active = rendered.some(agent => !finishedSubagentStatuses.has(agent.status));
-    ctx.store.stage(`subagent-board:${board.boardId}`, { chatId: binding.chat_id }, subagentBoardCard(rendered));
+    const encodedItems = JSON.stringify(rendered);
+    if (encodedItems !== ctx.store.meta(`subagentBoardItems:${board.boardId}`)) {
+      ctx.store.setMeta(`subagentBoardItems:${board.boardId}`, encodedItems);
+    }
+    ctx.store.stage(`subagent-board:${board.boardId}`, { chatId: binding.chat_id }, subagentBoardCard(rendered, { part: board.part }));
   }
   const serialized = JSON.stringify(boards);
   if (serialized !== (rawBoards ?? '[]')) ctx.store.setMeta(`subagentBoards:${binding.thread_id}`, serialized);

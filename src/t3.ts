@@ -8,6 +8,7 @@ import {
   bodyOmitted,
   buildThreadSnapshot,
   effortDescriptor,
+  extractSubagentActivity,
   localMessageRows,
   localTurnItems,
   providerNames,
@@ -22,6 +23,7 @@ import {
   type QueueAction,
   type QueueRun,
   type SessionChoices,
+  type SubagentActivity,
   type Submission,
   type T3Port,
   type ThreadInfo,
@@ -86,6 +88,7 @@ export class T3Client implements T3Port {
   #projects = new Map<string, Json>();
   #sideChatParents = new Map<string, string>();
   #itemBodies = new Map<string, { revision: string; item: Json }>();
+  #subagentActivities = new Map<string, { value?: SubagentActivity; fetchedAt: number; settled: boolean; revision?: string; failed?: true }>();
   #providerLabels = new Map<string, string>();
   #modelLabels = new Map<string, string>();
   #providerUsageLimits = new Map<string, ProviderUsageLimits>();
@@ -233,6 +236,9 @@ export class T3Client implements T3Port {
     this.#subscriptions.clear();
     this.#clearLagRetries();
     this.#cache.clearOnDisconnect();
+    for (const [id, entry] of this.#subagentActivities) {
+      if (!entry.settled) this.#subagentActivities.delete(id);
+    }
     this.#rejectPending();
     try { socket.terminate(); } catch { /* ignore */ }
     if (reconnect && !this.#closed) this.#scheduleReconnect();
@@ -645,6 +651,50 @@ export class T3Client implements T3Port {
       credentials: [this.#token()],
       resolveItemBody: item => this.#turnItemBody(threadId, item),
     });
+  }
+
+  async subagentActivity(childThreadId: string, options?: { settled?: boolean; revision?: string }): Promise<SubagentActivity | undefined> {
+    const cached = this.#subagentActivities.get(childThreadId);
+    const now = Date.now();
+    const settledHit = Boolean(
+      cached?.settled && options?.settled === true && (!options.revision || cached.revision === options.revision),
+    );
+    const freshHit = Boolean(
+      cached && !cached.settled && now - cached.fetchedAt < 12_000 && (!options?.settled || cached.failed),
+    );
+    if (cached && (settledHit || freshHit)) {
+      this.#subagentActivities.delete(childThreadId);
+      this.#subagentActivities.set(childThreadId, cached);
+      return cached.value;
+    }
+    const remember = (entry: { value?: SubagentActivity; fetchedAt: number; settled: boolean; revision?: string; failed?: true }) => {
+      this.#subagentActivities.delete(childThreadId);
+      this.#subagentActivities.set(childThreadId, entry);
+      if (this.#subagentActivities.size > 256) {
+        const oldest = this.#subagentActivities.keys().next().value;
+        if (oldest !== undefined) this.#subagentActivities.delete(oldest);
+      }
+    };
+    try {
+      const data = await this.#json(
+        `/api/orchestration/threads/${encodeURIComponent(childThreadId)}/bounded`,
+        'subagent activity',
+      );
+      const value = extractSubagentActivity(record(data.projection), [this.#token()]);
+      remember({ value, fetchedAt: Date.now(), settled: options?.settled === true, revision: options?.revision });
+      return value;
+    } catch (error) {
+      // 终态子线程若已不存在（HTTP 404），按终态缓存空值，避免反复重试。
+      const permanentMissing = options?.settled === true && error instanceof T3Error && /\bHTTP 404\b/.test(error.message);
+      remember({
+        value: undefined,
+        fetchedAt: Date.now(),
+        settled: permanentMissing,
+        revision: permanentMissing ? options?.revision : undefined,
+        failed: true,
+      });
+      return undefined;
+    }
   }
 
   async #dispatch(payload: Json): Promise<void> {

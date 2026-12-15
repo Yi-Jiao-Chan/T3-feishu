@@ -124,10 +124,17 @@ export interface PromotedSteer {
   userMessageId: string; runId: string; status: string;
 }
 export type QueueAction = {kind: 'steer'; targetRunId: string} | {kind: 'start' | 'cancel'};
+export interface SubagentActivity {
+  stepCount: number;
+  currentAction?: string;
+  latestReply?: string;
+}
 export interface Subagent {
-  id: string; childThreadId?: string; title: string; harness?: string; model?: string;
+  id: string; childThreadId?: string; readonlyThreadId?: string; runId?: string;
+  title: string; harness?: string; model?: string;
   status: 'idle' | 'pending' | 'running' | 'waiting' | 'completed' | 'failed' | 'cancelled' | 'interrupted';
-  detail?: string; startedAt?: string; completedAt?: string; updatedAt: string;
+  detail?: string; activity?: string; stepCount?: number;
+  startedAt?: string; completedAt?: string; updatedAt: string;
 }
 export interface ThreadSnapshot {
   thread: ThreadInfo; messages: ChatMessage[]; requests: PendingRequest[];
@@ -167,6 +174,7 @@ export interface T3Port {
   info(): Promise<{version: string; environmentId: string}>;
   threads(): Promise<ThreadInfo[]>;
   snapshot(threadId: string): Promise<ThreadSnapshot>;
+  subagentActivity?(childThreadId: string, options?: { settled?: boolean; revision?: string }): Promise<SubagentActivity | undefined>;
   send(threadId: string, submission: Submission): Promise<void>;
   upload(threadId: string, bytes: Uint8Array, name: string, mimeType: string): Promise<Attachment>;
   download(threadId: string, attachment: Attachment, maxBytes: number): Promise<Uint8Array>;

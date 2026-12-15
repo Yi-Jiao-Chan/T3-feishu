@@ -8,7 +8,7 @@ import { QueueFeedback } from './queue.js';
 import { FeishuRateLimitError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type QueueAction, type Target, type Json } from './types.js';
 import { applyReplyNotification, pendingReplyMention, replyFooter, steeredReplies, type ReplyFooter } from './reply-footer.js';
 import { fullBodyFile, syncMessageMedia } from './media-sync.js';
-import { activateTopic, allowedBinding, desktopSideKey, discover, discoverDesktopSides, managedGroupName, managedTopicKey, syncSubagents, topicRoute } from './session-routing.js';
+import { activateTopic, allowedBinding, desktopSideKey, discover, discoverDesktopSides, enrichSubagents, managedGroupName, managedTopicKey, syncSubagents, topicRoute } from './session-routing.js';
 import { decisionLabel, handleClick, handleMessage, type ActionContext } from './bridge-actions.js';
 
 export { decisionLabel } from './bridge-actions.js';
@@ -573,6 +573,7 @@ export class Bridge {
     for (const id of old.filter(id => !pendingIds.includes(id) && !answeredIds.has(id))) this.store.stage(`request:${binding.thread_id}:${id}`, target, card('请求已结束', '该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`, JSON.stringify(pendingIds));
     this.rememberSnapshot(binding.thread_id, snapshot);
+    await enrichSubagents(this.ctx, binding, snapshot);
     syncSubagents(this.ctx, binding, snapshot);
     this.trackActivity(binding.thread_id, snapshot);
     return snapshot;
