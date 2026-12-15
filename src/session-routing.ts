@@ -106,7 +106,7 @@ export async function ensureManagedGroup(
   const group = ctx.store.group(threadId);
   if (group.chat_id) return { chatId: group.chat_id, reusedOrUncertain: true };
   // Platform group creation has a bounded idempotency window. Never blindly recreate an old unknown group.
-  if (group.state === 'needs-review') return undefined;
+  if (group.state === 'needs-review' || group.state === 'dismissed') return undefined;
   if (group.state === 'unknown' && Date.now() - Date.parse(group.created_at) > 50 * 60000) {
     ctx.store.groupState(threadId, 'needs-review');
     return undefined;

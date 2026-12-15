@@ -23,5 +23,5 @@
     "provider": "antigravity"
   },
   "pollMs": 3000,
-  "maxAttachmentBytes": 10485760
+  "maxAttachmentBytes": 31457280
 }

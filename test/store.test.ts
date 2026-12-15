@@ -139,3 +139,43 @@ test('delivered clears attempt payload/hash on sent and hasPendingWork skips blo
   assert.equal(store.binding('t-tx'), undefined);
   assert.equal(store.isOrigin('msg'), false);
 });
+
+test('pruneExpired cleans old terminal inbox rows and expired retry meta without touching active or referenced rows', t => {
+  const start = Date.parse('2026-01-01T00:00:00.000Z');
+  t.mock.timers.enable({ apis: ['Date'], now: start });
+  const store = fixture(t);
+  const incoming = (id: string) => ({
+    id, appId: 'cli_a', senderId: 'ou_1', chatId: 'c1', isPrivate: true, mentioned: false, text: 'hi', resources: [],
+  });
+
+  store.accept('message', 'old-done', incoming('om_old_done'));
+  store.state('old-done', 'done');
+  store.accept('message', 'old-ignored', incoming('om_old_ignored'));
+  store.state('old-ignored', 'ignored');
+  store.accept('message', 'old-failed', incoming('om_old_failed'));
+  store.state('old-failed', 'failed');
+  store.accept('message', 'old-pending', incoming('om_old_pending'));
+  store.accept('message', 'old-origin-done', incoming('om_old_origin'));
+  store.prepare('old-origin-done', 't-1', { commandId: 'cmd-1', messageId: 't3-msg-1', text: 'hi', attachments: [] });
+  store.state('old-origin-done', 'done');
+
+  store.setMeta('discoverRetry:t-expired', String(start + 1000));
+  store.setMeta('attachmentRetry:a-expired', String(start + 2000));
+  store.setMeta('discoverRetry:t-future', String(start + 40 * 24 * 3600_000));
+  store.setMeta('ownerId', 'ou_owner');
+
+  // Advance 31 days
+  t.mock.timers.tick(31 * 24 * 3600_000);
+  store.accept('message', 'recent-done', incoming('om_recent_done'));
+  store.state('recent-done', 'done');
+
+  store.pruneExpired(Date.now());
+
+  const inboxIds = (store.db.prepare('SELECT id FROM inbox ORDER BY id').all() as { id: string }[]).map(r => r.id);
+  assert.deepEqual(inboxIds, ['old-origin-done', 'old-pending', 'recent-done'],
+    'pruneExpired should delete 30d+ unreferenced terminal inbox rows while keeping pending, recent, and origin-referenced rows');
+  assert.equal(store.meta('discoverRetry:t-expired'), undefined, 'expired discoverRetry meta should be deleted');
+  assert.equal(store.meta('attachmentRetry:a-expired'), undefined, 'expired attachmentRetry meta should be deleted');
+  assert.ok(store.meta('discoverRetry:t-future'), 'non-expired discoverRetry meta should be preserved');
+  assert.equal(store.meta('ownerId'), 'ou_owner', 'unrelated meta keys must be preserved');
+});

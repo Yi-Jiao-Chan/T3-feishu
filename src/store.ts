@@ -14,6 +14,7 @@ export interface Action { token: string; thread_id: string; chat_id: string; req
 export class Store {
   readonly db: DatabaseSync;
   private inTransaction = false;
+  private lastCheckpointAt = 0;
   constructor(directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 }); chmodSync(directory, 0o700);
     const filename = join(directory, 'bridge.sqlite');
@@ -50,10 +51,12 @@ export class Store {
     if(!outboxColumns.includes('reply_to_after'))this.db.exec('ALTER TABLE outbox ADD COLUMN reply_to_after INTEGER NOT NULL DEFAULT 0');
     const inboxColumns=this.db.prepare('PRAGMA table_info(inbox)').all().map(row=>row.name);
     for(const column of ['retry_at','attempts'])if(!inboxColumns.includes(column))this.db.exec(`ALTER TABLE inbox ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    if(!inboxColumns.includes('updated_at'))this.db.exec('ALTER TABLE inbox ADD COLUMN updated_at TEXT');
     const cotColumns=this.db.prepare('PRAGMA table_info(cot_streams)').all().map(row=>row.name);
     for(const column of ['retry_at','attempts'])if(!cotColumns.includes(column))this.db.exec(`ALTER TABLE cot_streams ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
     this.db.exec("CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox(state, retry_at) WHERE state IN ('pending','unknown')");
     this.db.exec("CREATE INDEX IF NOT EXISTS cot_streams_ready_idx ON cot_streams(state, created_at) WHERE state='ready'");
+    this.db.exec('CREATE INDEX IF NOT EXISTS origins_inbox_idx ON origins(inbox_id)');
     // In-flight effects survive process death as uncertain, never as unsent.
     this.db.exec("UPDATE inbox SET state='unknown' WHERE state='dispatching'; UPDATE outbox SET state='unknown' WHERE state='sending'; UPDATE groups SET state='unknown' WHERE state='creating'; UPDATE cot_streams SET state='unknown' WHERE state='dispatching'");
     if (!this.meta('discoverySince')) this.setMeta('discoverySince', new Date().toISOString());
@@ -109,7 +112,7 @@ export class Store {
     return this.db.prepare('INSERT OR IGNORE INTO inbox(id,kind,payload,created_at) VALUES(?,?,?,?)').run(id, kind, JSON.stringify(payload), new Date().toISOString()).changes === 1;
   }
   pending(now = Date.now()): Inbox[] { return this.db.prepare("SELECT * FROM inbox WHERE state IN ('pending','unknown') AND retry_at<=? ORDER BY created_at LIMIT 100").all(now) as unknown as Inbox[]; }
-  state(id: string, state: string): void { this.db.prepare('UPDATE inbox SET state=? WHERE id=?').run(state, id); }
+  state(id: string, state: string): void { this.db.prepare('UPDATE inbox SET state=?,updated_at=? WHERE id=?').run(state, new Date().toISOString(), id); }
   deferInbox(id: string, delayMs?: number): void {
     const now = Date.now();
     if (delayMs !== undefined) {
@@ -184,6 +187,22 @@ export class Store {
   }
   pruneExpired(now = Date.now()): void {
     this.db.prepare('DELETE FROM actions WHERE expires_at<?').run(new Date(now).toISOString());
+    const inboxCutoff = new Date(now - 30 * 24 * 3600_000).toISOString();
+    this.db.prepare(
+      "DELETE FROM inbox WHERE state IN ('done','ignored','failed') AND COALESCE(updated_at, created_at) < ? AND NOT EXISTS (SELECT 1 FROM origins WHERE origins.inbox_id = inbox.id)"
+    ).run(inboxCutoff);
+    const retryRows = this.db.prepare(
+      "SELECT key, value FROM meta WHERE key LIKE 'discoverRetry:%' OR key LIKE 'attachmentRetry:%'"
+    ).all() as { key: string; value: string }[];
+    const deleteMeta = this.db.prepare('DELETE FROM meta WHERE key=?');
+    for (const row of retryRows) {
+      const ts = Number(row.value);
+      if (Number.isFinite(ts) && ts < now) deleteMeta.run(row.key);
+    }
+    if (now - this.lastCheckpointAt >= 24 * 3600_000) {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      this.lastCheckpointAt = now;
+    }
   }
   action(threadId: string, chatId: string, requestId: string, payload: unknown): string {
     const json = JSON.stringify(payload), token = stableId('action', threadId, chatId, requestId, json);
@@ -230,10 +249,5 @@ export class Store {
       cachedInputTokens: Number(row.cached_input_tokens ?? 0),
       cacheCreationTokens: Number(row.cache_creation_tokens ?? 0),
     };
-  }
-  status(): Record<string, unknown> {
-    const count = (table:string) => this.db.prepare(`SELECT state,COUNT(*) AS count FROM ${table} GROUP BY state`).all();
-    const bindings = Number((this.db.prepare('SELECT COUNT(*) AS count FROM bindings').get() as { count: number } | undefined)?.count ?? 0);
-    return {bindings, inbox:count('inbox'), outbox:count('outbox'), groups:count('groups'), cot:count('cot_streams')};
   }
 }
