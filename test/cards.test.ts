@@ -346,18 +346,26 @@ test('embeds images and file attachment annotations inside user and reply cards'
   assert.match(five.body.elements[4].content, /附件：a\.txt/);
 });
 
-test('renders reply turn metrics on a second footer line and attaches mention at the end', () => {
+test('renders reply footer tags on line 1 and turn metrics with mention on line 2', () => {
   const twoLine = render('T3 回复', '完成。', [], undefined, {
     source: 'Agy',
     model: 'Gemini 4 Neon',
     effort: 'Medium',
-    context: '上下文 270.8K/1.05M (26%)',
-    metrics: '本轮 ↑238.4K ↓694 · 累计 ↑4.99M ↓9.16K · 缓存命中 99% · 首字 5.8s · 162 tok/s · 耗时 10s',
+    footerTags: [
+      { text: '上下文 359K (34%)', color: 'neutral' },
+      { text: '缓存 64%', color: 'turquoise' },
+      { text: '398 tok/s', color: 'blue' },
+      { text: '55s', color: 'neutral' },
+    ],
+    metrics: '本轮 ↑1.1M ↓4.4K · 累计 ↑25.3M ↓122K · 首字 7.6s',
     mention: 'ou_owner',
   });
   const elements = twoLine.body.elements;
   assert.equal(elements.at(-3).tag, 'hr');
-  assert.match(elements.at(-2).content, /Agy · \*\*Gemini 4 Neon\*\* \(Medium\) · 上下文 270\.8K\/1\.05M \(26%\)/);
+  assert.equal(
+    elements.at(-2).content,
+    "<font color='grey'>Agy · **Gemini 4 Neon** (Medium)</font> <text_tag color='neutral'>上下文 359K (34%)</text_tag> <text_tag color='turquoise'>缓存 64%</text_tag> <text_tag color='blue'>398 tok/s</text_tag> <text_tag color='neutral'>55s</text_tag>",
+  );
   assert(!elements.at(-2).content.includes('<at id='));
-  assert.match(elements.at(-1).content, /本轮 ↑238\.4K ↓694 · 累计 ↑4\.99M ↓9\.16K · 缓存命中 99% · 首字 5\.8s · 162 tok\/s · 耗时 10s · <\/font><at id="ou_owner"><\/at>/);
+  assert.match(elements.at(-1).content, /本轮 ↑1\.1M ↓4\.4K · 累计 ↑25\.3M ↓122K · 首字 7\.6s · <\/font><at id="ou_owner"><\/at>/);
 });

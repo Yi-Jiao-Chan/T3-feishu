@@ -50,9 +50,10 @@ export function helpCard(
 }
 
 export type CardImage = { key: string; name: string };
+export type FooterTag = { text: string; color: 'neutral' | 'turquoise' | 'blue' };
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
-  model?: string; effort?: string; context?: string; metrics?: string; mention?: string;
+  model?: string; effort?: string; context?: string; footerTags?: FooterTag[]; metrics?: string; mention?: string;
   bodyElements?: Json[];
   topImages?: CardImage[];
   images?: CardImage[];
@@ -367,13 +368,20 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       const runtime=options.model?`**${footerText(options.model)}**`:undefined;
       const effort=options.effort?`(${footerText(options.effort)})`:undefined;
       const source=options.source||(runtime?undefined:'T3');
+      const hasTags=Boolean(options.footerTags?.length);
       const details=[source&&footerText(source),[runtime,effort].filter(Boolean).join(' '),
-        options.context&&footerText(options.context)].filter(Boolean).join(' · ');
-      const mention=/^ou_[\w-]+$/.test(options.mention??'')?` · </font><at id="${options.mention}"></at>`:'</font>';
+        !hasTags&&options.context&&footerText(options.context)].filter(Boolean).join(' · ');
+      const tags=hasTags
+        ?` ${options.footerTags!.map(tag=>`<text_tag color='${tag.color}'>${footerText(tag.text)}</text_tag>`).join(' ')}`
+        :'';
+      const hasMention=/^ou_[\w-]+$/.test(options.mention??'');
+      const mention=hasMention?` · </font><at id="${options.mention}"></at>`:'</font>';
       elements.push({tag:'hr',margin:'0px'});
       if(options.metrics){
-        elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>`,text_size:'notation',margin:'0px'});
+        elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
         elements.push({tag:'markdown',content:`<font color='grey'>${footerText(options.metrics)}${mention}`,text_size:'notation',margin:'0px'});
+      }else if(hasTags){
+        elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}${hasMention?` <at id="${options.mention}"></at>`:''}`,text_size:'notation',margin:'0px'});
       }else{
         elements.push({tag:'markdown',content:`<font color='grey'>${details}${mention}`,text_size:'notation',margin:'0px'});
       }

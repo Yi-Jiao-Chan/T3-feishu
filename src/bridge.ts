@@ -4,7 +4,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type HelpTableSection } from './cards.js';
+import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterTag, type HelpTableSection } from './cards.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
@@ -141,7 +141,10 @@ function managedGroupName(thread:ThreadInfo):string {
 }
 
 function formatCompactTokens(value:number):string {
-  return value.toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2});
+  if(value<1000)return String(Math.round(value));
+  if(value<100_000)return value.toLocaleString('en-US',{notation:'compact',maximumFractionDigits:1});
+  if(value<1_000_000)return `${Math.round(value/1000)}K`;
+  return value.toLocaleString('en-US',{notation:'compact',maximumFractionDigits:1});
 }
 
 function formatDurationMs(ms:number):string {
@@ -159,41 +162,47 @@ function formatTtftMs(ms:number):string {
   return formatDurationMs(ms);
 }
 
-function formatTurnMetrics(turnMetrics?:TurnMetrics,totals?:TokenUsage):string|undefined {
-  if(!turnMetrics&&!totals)return;
-  const parts:string[]=[];
+function contextWindowText(window:ChatMessage['contextWindow']):string|undefined {
+  if(!window)return;
+  const {usedTokens,maxTokens}=window;
+  if(usedTokens!==undefined&&maxTokens!==undefined){
+    return `上下文 ${formatCompactTokens(usedTokens)} (${Math.round(100*usedTokens/maxTokens)}%)`;
+  }
+  if(usedTokens!==undefined)return `上下文 ${formatCompactTokens(usedTokens)}`;
+  if(maxTokens!==undefined)return `窗口 ${formatCompactTokens(maxTokens)}`;
+}
+
+function buildFooterPresentation(
+  context:string|undefined,
+  turnMetrics?:TurnMetrics,
+  totals?:TokenUsage,
+):{tags:FooterTag[];metrics?:string} {
+  const tags:FooterTag[]=[];
+  if(context)tags.push({text:context,color:'neutral'});
   const turn=turnMetrics?.turnUsage;
+  const cacheSource=turn&&turn.inputTokens>0&&((turn.cachedInputTokens??0)>0||(turn.cacheCreationTokens??0)>0)
+    ?turn
+    :(totals&&totals.inputTokens>0&&((totals.cachedInputTokens??0)>0||(totals.cacheCreationTokens??0)>0)?totals:undefined);
+  if(cacheSource){
+    const pct=Math.min(100,Math.floor((cacheSource.cachedInputTokens??0)*100/cacheSource.inputTokens));
+    tags.push({text:`缓存 ${pct}%`,color:'turquoise'});
+  }
+  if(turnMetrics?.tokensPerSec!==undefined)tags.push({text:`${turnMetrics.tokensPerSec} tok/s`,color:'blue'});
+  if(turnMetrics?.durationMs!==undefined)tags.push({text:formatDurationMs(turnMetrics.durationMs),color:'neutral'});
+
+  const parts:string[]=[];
   if(turn&&(turn.inputTokens>0||turn.outputTokens>0)){
     parts.push(`本轮 ↑${formatCompactTokens(turn.inputTokens)} ↓${formatCompactTokens(turn.outputTokens)}`);
   }
   if(totals&&(totals.inputTokens>0||totals.outputTokens>0)){
     parts.push(`累计 ↑${formatCompactTokens(totals.inputTokens)} ↓${formatCompactTokens(totals.outputTokens)}`);
   }
-  const cacheSource=turn&&turn.inputTokens>0&&((turn.cachedInputTokens??0)>0||(turn.cacheCreationTokens??0)>0)
-    ?turn
-    :(totals&&totals.inputTokens>0&&((totals.cachedInputTokens??0)>0||(totals.cacheCreationTokens??0)>0)?totals:undefined);
-  if(cacheSource){
-    const pct=Math.min(100,Math.floor((cacheSource.cachedInputTokens??0)*100/cacheSource.inputTokens));
-    parts.push(`缓存命中 ${pct}%`);
-  }
   if(turnMetrics?.ttftMs!==undefined)parts.push(`首字 ${formatTtftMs(turnMetrics.ttftMs)}`);
-  if(turnMetrics?.tokensPerSec!==undefined)parts.push(`${turnMetrics.tokensPerSec} tok/s`);
-  if(turnMetrics?.durationMs!==undefined)parts.push(`耗时 ${formatDurationMs(turnMetrics.durationMs)}`);
-  return parts.length?parts.join(' · '):undefined;
-}
-
-function contextWindowText(window:ChatMessage['contextWindow']):string|undefined {
-  if(!window)return;
-  const {usedTokens,maxTokens}=window;
-  if(usedTokens!==undefined&&maxTokens!==undefined){
-    return `上下文 ${formatCompactTokens(usedTokens)}/${formatCompactTokens(maxTokens)} (${Math.round(100*usedTokens/maxTokens)}%)`;
-  }
-  if(maxTokens!==undefined)return `窗口 ${formatCompactTokens(maxTokens)}`;
-  if(usedTokens!==undefined)return `上下文 ${formatCompactTokens(usedTokens)}`;
+  return {tags,metrics:parts.length?parts.join(' · '):undefined};
 }
 
 type ReplyMetadata = {
-  providerLabel?:string; model?:string; effort?:string; context?:string; metrics?:string;
+  providerLabel?:string; model?:string; effort?:string; context?:string; footerTags?:FooterTag[]; metrics?:string;
   mention?:string; mentionMessageId?:string;
   steerMentions?:{inputId:string;messageId:string;recipient?:string}[];
 };
@@ -224,7 +233,7 @@ function steeredReplies(
 }
 type ReplyNotification = { since:number; suppressed?:true };
 const notificationKey=(outboxKey:string)=>`notification:${outboxKey}`;
-const replyMentionTag=/ · <\/font><at id="(ou_[\w-]+)"><\/at>$/;
+const replyMentionTag=/( · <\/font>| )<at id="(ou_[\w-]+)"><\/at>$/;
 type Log = (event:string,detail?:Record<string,unknown>)=>void;
 type TopicRoute = {threadId:string;parentId:string;title:string;cutoff:string;rootInputId?:string};
 type NewSessionDraft = {
@@ -1352,7 +1361,7 @@ export class Bridge {
   }
   private async stageBody(
     key:string,target:Target,text:string,complete:boolean,label:string,
-    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'metrics'|'mention'>&{source?:string},cotKey?:string,
+    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'footerTags'|'metrics'|'mention'>&{source?:string},cotKey?:string,
     attachments?:{topImages:CardImage[];images:CardImage[];files:string[];filesInThread:boolean},
   ):Promise<void>{
     const build=(elements:Json[],first:boolean,last:boolean)=>card(label,'',[],undefined,{
@@ -1407,25 +1416,34 @@ export class Bridge {
     const window=message.contextWindow??(legacyContext?{
       usedTokens:Number(legacyContext[1]!.replaceAll(',','')),maxTokens:Number(legacyContext[2]!.replaceAll(',','')),
     }:undefined);
+    const resolvedContext=contextWindowText(window)??saved.context;
     if(message.turnMetrics?.turnId&&message.turnMetrics.turnUsage){
       this.store.recordTurnUsage(binding.thread_id,message.turnMetrics.turnId,message.turnMetrics.turnUsage);
     }
     const totals=message.complete&&(message.turnMetrics?.turnUsage||saved.metrics)
       ?this.store.threadTokenTotals(binding.thread_id):undefined;
-    const freshMetrics=message.complete?formatTurnMetrics(message.turnMetrics,totals):undefined;
-    // 冻结本轮完成时的指标快照；若 turnTokenUsage 稍晚于正文完成才到达，允许补齐一次完整指标。
-    const shouldUpgradeMetrics=Boolean(freshMetrics)&&(
+    const fresh=message.complete
+      ?buildFooterPresentation(resolvedContext,message.turnMetrics,totals)
+      :(resolvedContext?{tags:[{text:resolvedContext,color:'neutral' as const}],metrics:undefined}:{tags:[],metrics:undefined});
+    // 冻结本轮完成时的指标快照；若 turnTokenUsage 稍晚于正文完成才到达，或从旧单行格式升级，允许补齐一次完整指标。
+    const shouldUpgradeMetrics=Boolean(fresh.metrics)&&(
       !saved.metrics||
-      (freshMetrics!.includes('本轮')&&!saved.metrics.includes('本轮'))||
-      (freshMetrics!.includes('tok/s')&&!saved.metrics.includes('tok/s'))
+      !saved.footerTags?.length||
+      (fresh.metrics!.includes('本轮')&&!saved.metrics.includes('本轮'))
+    );
+    const shouldUpgradeTags=fresh.tags.length>0&&(
+      !saved.footerTags?.length||
+      (fresh.tags.some(t=>t.text.startsWith('缓存 '))&&!saved.footerTags.some(t=>t.text.startsWith('缓存 ')))||
+      (fresh.tags.some(t=>t.text.endsWith(' tok/s'))&&!saved.footerTags.some(t=>t.text.endsWith(' tok/s')))
     );
     const metadata:ReplyMetadata={
       ...saved,
       providerLabel:message.providerLabel??saved.providerLabel,
       model:message.model??saved.model,
       effort:message.effort??saved.effort,
-      context:contextWindowText(window)??saved.context,
-      metrics:shouldUpgradeMetrics?freshMetrics:saved.metrics,
+      context:resolvedContext,
+      footerTags:shouldUpgradeTags?fresh.tags:saved.footerTags,
+      metrics:shouldUpgradeMetrics?fresh.metrics:saved.metrics,
     };
     if(steer){
       if(steer.reply?.id===message.id&&metadata.mentionMessageId!==message.id&&
@@ -1447,7 +1465,7 @@ export class Bridge {
     const effort=metadata.effort==='xhigh'?'Extra High':metadata.effort?.replace(/^\w/,first=>first.toUpperCase());
     const mention=metadata.mentionMessageId===message.id?metadata.mention:
       metadata.steerMentions?.find(saved=>saved.messageId===message.id)?.recipient;
-    return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,metrics:metadata.metrics,mention};
+    return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,footerTags:metadata.footerTags,metrics:metadata.metrics,mention};
   }
   private pendingReplyMention(key:string,recipient:string,completedAt?:string):string|undefined{
     const stored=this.store.meta(notificationKey(key));
@@ -1465,7 +1483,7 @@ export class Bridge {
     const doc=JSON.parse(message.content) as {body:{elements:Json[]}};
     const footer=doc.body.elements.at(-1);
     if(typeof footer?.content!=='string')return row;
-    const recipient=replyMentionTag.exec(footer.content)?.[1];
+    const recipient=replyMentionTag.exec(footer.content)?.[2];
     if(!recipient)return row;
     const now=Date.now();
     const saved=this.store.meta(notificationKey(row.key));
@@ -1475,7 +1493,7 @@ export class Bridge {
     // Persist suppression before attempting the body. Future snapshots and
     // retries must not add the mention back after the quiet period ends.
     this.store.setMeta(notificationKey(row.key),JSON.stringify({...intent,suppressed:true}));
-    footer.content=footer.content.replace(replyMentionTag,'</font>');
+    footer.content=footer.content.replace(replyMentionTag,(_,prefix:string)=>prefix===' · </font>'?'</font>':'');
     message.content=JSON.stringify(doc);
     const target={chatId:row.chat_id,rootId:row.root_id||undefined};
     this.store.stage(row.key,target,message);
