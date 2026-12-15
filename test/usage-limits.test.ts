@@ -114,3 +114,22 @@ test('formats quota reset countdown cleanly across minutes, hours, days, and exp
   assert.equal(formatQuotaReset('invalid', now), undefined);
   assert.equal(formatQuotaReset(undefined, now), undefined);
 });
+
+test('shortWindowLabel formats sub-hour and non-integer-hour session windows accurately', () => {
+  const short30 = parseProviderUsageLimits({
+    instanceId: 'custom-a',
+    driver: 'custom',
+    usageLimits: {
+      windows: [{ id: 'w-30m', kind: 'session', label: '30m', usedPercent: 10, windowDurationMins: 30 }],
+    },
+  });
+  const short90 = parseProviderUsageLimits({
+    instanceId: 'custom-b',
+    driver: 'custom',
+    usageLimits: {
+      windows: [{ id: 'w-90m', kind: 'session', label: '90m', usedPercent: 25, windowDurationMins: 90 }],
+    },
+  });
+  assert.deepEqual(selectProviderQuotaWindows(short30, 'any'), [{ label: '30m', remainingPercent: 90 }]);
+  assert.deepEqual(selectProviderQuotaWindows(short90, 'any'), [{ label: '1h30m', remainingPercent: 75 }]);
+});

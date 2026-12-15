@@ -11,8 +11,8 @@ export async function runLocked(directory: string, entry: string, args: string[]
     join(directory, 'bridge.lock'), process.execPath, entry, ...args, '--lock-held'], { stdio: 'inherit' });
   const term = () => { child.kill('SIGTERM'); };
   const interrupt = () => { child.kill('SIGINT'); };
-  process.once('SIGTERM', term);
-  process.once('SIGINT', interrupt);
+  process.on('SIGTERM', term);
+  process.on('SIGINT', interrupt);
   try {
     return await new Promise<number>((resolve, reject) => {
       child.once('error', reject);

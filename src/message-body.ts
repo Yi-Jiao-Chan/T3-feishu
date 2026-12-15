@@ -124,6 +124,7 @@ export function rewriteReferences(source:string,attachmentsOnly=false,tree?:Pars
   let offset=0;
   const fragments=[];
   for(const edit of edits.sort((a,b)=>a.start-b.start||a.end-b.end)){
+    if(edit.start<offset)continue;
     fragments.push(source.slice(offset,edit.start),edit.text);
     offset=edit.end;
   }
@@ -165,7 +166,7 @@ function tableBlock(source:string,node:Table):Block {
 
 function codeBlock(source:string,node:Extract<RootContent,{type:'code'}>):Block {
   const first=raw(source,node).split('\n',1)[0]!;
-  const fence=/^(`{3,}|~{3,})/.exec(first);
+  const fence=/^ {0,3}(`{3,}|~{3,})/.exec(first);
   const lines=node.value.split('\n');
   // Indented code has no original fence. Use one wider than any run inside it.
   const marker=fence?.[1]??'`'.repeat(lines.reduce((width,line)=>Math.max(width,(/^ *(`+)/.exec(line)?.[1]?.length??0)+1),3));
@@ -191,7 +192,9 @@ function parseBody(text:string):{source:string;blocks:Block[]} {
     if(node.type==='heading'){
       const title=inlineSource(source,node.children);
       if(!title)return [prose(raw(source,node))];
-      const bold=/^\*\*[\s\S]+\*\*$/.test(title.trim())?title:`**${title}**`;
+      const trimmed=title.trim();
+      const alreadyBold=trimmed.startsWith('**')&&trimmed.endsWith('**')&&trimmed.length>4&&!trimmed.slice(2,-2).includes('**');
+      const bold=alreadyBold?title:`**${title}**`;
       // 仅一级标题使用 16px heading-3；二级及以下标题用加粗融入正文块，避免窄栏里字号突兀与标题悬空。
       if(node.depth===1&&headings++<6)return [{units:1,render:()=>markdown(bold,'heading-3')}];
       return [prose(bold)];

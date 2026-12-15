@@ -373,3 +373,21 @@ test('renders Fusion C footer with identity badge, performance line, and progres
     "<font color='blue'>▰▰</font><font color='grey'>▱▱▱</font> <font color='grey'>455K/1.05M</font><font color='grey'> · </font><font color='grey'>缓存 99%</font><font color='grey'> │ </font><font color='grey'>5h </font><font color='green'>▰▰▰▰</font><font color='grey'>▱</font><font color='grey'> 86% (20:40)</font><font color='grey'> · </font><font color='grey'>7d </font><font color='green'>▰▰▰▰▰</font><font color='grey'> 92% · </font><at id=\"ou_owner\"></at>",
   );
 });
+
+test('maskEmails preserves package version specifiers and multi_select_static omits initial_index', () => {
+  const versionCard = render('T3 回复', '已安装 typescript@5.9.3 和 node@22.16.0，联系 dev@example.com。');
+  const content = String(versionCard.body.elements[0].content);
+  assert(content.includes('typescript@5.9.3'));
+  assert(content.includes('node@22.16.0'));
+  assert(content.includes('dev&lt;A&gt;example.com'));
+
+  const formCard = render('需要回答', '请选择', [{ label: '提交', token: 'tok' }], [
+    { id: 'q0', text: '多选', multiple: true, options: ['A', 'B'], initialIndex: 0 },
+    { id: 'q1', text: '单选', multiple: false, options: ['X', 'Y'], initialIndex: 1 },
+  ]);
+  const form = formCard.body.elements.find((e: { tag?: string }) => e.tag === 'form');
+  const multi = form.elements.find((e: { tag?: string }) => e.tag === 'multi_select_static');
+  const single = form.elements.find((e: { tag?: string }) => e.tag === 'select_static');
+  assert(!('initial_index' in multi));
+  assert.equal(single.initial_index, 1);
+});

@@ -367,7 +367,7 @@ function runReplyMetadata(
     }
     const usedTokens=typeof usage.usedTokens==='number'&&Number.isFinite(usage.usedTokens)&&usage.usedTokens>=0?usage.usedTokens:undefined;
     const maxTokens=number(usage.maxTokens)>0?number(usage.maxTokens):undefined;
-    const effort=rows(selection.options).find(option=>['effort','thought_level','reasoningEffort','reasoning_effort','thinking_level'].includes(string(option.id)));
+    const effort=rows(selection.options).find(option=>effortDescriptorIds.has(string(option.id)));
 
     const turnId=optional(turn?.id);
     const turnUsage=parseTokenUsage(record(turn?.turnTokenUsage))??parseTokenUsage(stepUsage);
@@ -378,12 +378,16 @@ function runReplyMetadata(
     const observedFromStart=Number.isFinite(startMs)&&startMs>=bootedAt-5_000;
     const stream=streamMetricsByRun?.get(runId);
     const runItems=(turnId?itemsByTurn.get(turnId):undefined)??itemsByRun.get(runId)??[];
+    const parseStart=(item:Json)=>{
+      const ts=Date.parse(string(item.startedAt));
+      return Number.isFinite(ts)?ts:Number.MAX_SAFE_INTEGER;
+    };
     const modelItems=runItems.filter(item=>isModelOutputItem(string(item.type)))
-      .sort((left,right)=>Date.parse(string(left.startedAt))-Date.parse(string(right.startedAt)));
+      .sort((left,right)=>parseStart(left)-parseStart(right));
     const genItems=runItems.filter(item=>item.type==='reasoning'||item.type==='assistant_message')
-      .sort((left,right)=>Date.parse(string(left.startedAt))-Date.parse(string(right.startedAt)));
-    const firstStaticStart=modelItems.length?Date.parse(string(modelItems[0]!.startedAt)):NaN;
-    const firstOutputAt=(observedFromStart?stream?.firstOutputAt:undefined)??(Number.isFinite(firstStaticStart)?firstStaticStart:undefined);
+      .sort((left,right)=>parseStart(left)-parseStart(right));
+    const firstStaticStart=modelItems.length?parseStart(modelItems[0]!):Number.MAX_SAFE_INTEGER;
+    const firstOutputAt=(observedFromStart?stream?.firstOutputAt:undefined)??(firstStaticStart<Number.MAX_SAFE_INTEGER?firstStaticStart:undefined);
     let ttftMs=firstOutputAt!==undefined&&Number.isFinite(startMs)&&firstOutputAt>=startMs?firstOutputAt-startMs:undefined;
     if(ttftMs!==undefined&&((durationMs!==undefined&&ttftMs>durationMs)||(!observedFromStart&&ttftMs>120_000))){
       // 仅对未从头观测且被历史 bounded 分页截断的样本置空；从头观测到的真实长首字耗时如实保留。
@@ -407,7 +411,7 @@ function runReplyMetadata(
       const stepOut=number(stepUsage.outputTokens);
       if(stepOut>0){
         // 多步工具 + harness 提供最后一步独立 tokenUsage（Claude Code / OpenCode）
-        let ms=stream&&stream.lastPhaseStreamMs>=250?stream.lastPhaseStreamMs:0;
+        let ms=observedFromStart&&stream&&stream.lastPhaseStreamMs>=250?stream.lastPhaseStreamMs:0;
         if(ms<250){
           const lastToolEnd=runItems.filter(item=>toolLabels.has(string(item.type)))
             .reduce((max,item)=>Math.max(max,Date.parse(string(item.completedAt)||string(item.updatedAt)||string(item.startedAt))||0),0);
@@ -532,10 +536,11 @@ function compactAgyReasoning(text: string): string {
     return /\p{L}/u.test(blockText(block).replace(/[a-z]/gi, '')) ||
       (prose.match(/\b[A-Za-z]{2,}\b/g)?.length ?? 0) < 16;
   });
-  if (visible.length === blocks.length) return text;
-  const result = visible.map(blockText).join('\n\n');
-  if (agyReasoningCache.size >= 1024) agyReasoningCache.delete(agyReasoningCache.keys().next().value!);
-  agyReasoningCache.set(text, result);
+  const result = visible.length === blocks.length ? text : visible.map(blockText).join('\n\n');
+  if (text.length <= 32_768) {
+    if (agyReasoningCache.size >= 1024) agyReasoningCache.delete(agyReasoningCache.keys().next().value!);
+    agyReasoningCache.set(text, result);
+  }
   return result;
 }
 
@@ -650,7 +655,9 @@ export class T3Client implements T3Port {
   #runStreamMetrics = new Map<string, RunStreamMetrics>();
   readonly #bootedAt = Date.now();
   #catalogReadAt = 0;
+  #catalogLoading?: Promise<void>;
   #limitsRefreshAt = 0;
+  #limitsRefreshing = false;
 
   constructor(options: Options) {
     this.#options = options;
@@ -738,6 +745,7 @@ export class T3Client implements T3Port {
     const ticket = string(data.ticket);
     if (!ticket) throw new T3Error('authentication', 'missing RPC ticket');
     if (this.#closed) throw new T3Error('connection', 'client closed');
+    if (this.#socket) this.#teardownSocket(this.#socket, false);
     const url = new URL('/ws', this.#origin);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     url.searchParams.set('orchestrationProtocol', protocol);
@@ -756,6 +764,7 @@ export class T3Client implements T3Port {
     this.#retryTimer = undefined;
     this.#retryDelay = 500;
     this.#lastFrame = Date.now();
+    if (this.#heartbeat) clearInterval(this.#heartbeat);
     this.#heartbeat = setInterval(() => {
       if (Date.now() - this.#lastFrame > 45_000) {
         socket.terminate();
@@ -780,15 +789,21 @@ export class T3Client implements T3Port {
     }
   }
 
-  #disconnected(socket: WebSocket) {
-    if (this.#socket !== socket) return;
-    this.#socket = undefined;
+  #teardownSocket(socket: WebSocket, reconnect: boolean) {
+    if (this.#socket === socket) this.#socket = undefined;
     if (this.#heartbeat) clearInterval(this.#heartbeat);
     this.#heartbeat = undefined;
     this.#subscriptions.clear();
     this.#projections.clear();
+    this.#history.clear();
     this.#rejectPending();
-    if (!this.#closed) this.#scheduleReconnect();
+    try { socket.terminate(); } catch { /* ignore */ }
+    if (reconnect && !this.#closed) this.#scheduleReconnect();
+  }
+
+  #disconnected(socket: WebSocket) {
+    if (this.#socket !== socket) return;
+    this.#teardownSocket(socket, true);
   }
 
   #rejectPending() {
@@ -892,11 +907,11 @@ export class T3Client implements T3Port {
       if (entry && sequence !== undefined) entry.sequence = Math.max(entry.sequence, sequence);
       return 'ignored';
     }
+    const payload = record(event.payload);
+    this.#recordStreamEvent(type, payload);
     if (type === 'checkpoint.rollback-requested') return 'invalidate';
     if (!entry) return 'invalidate';
     if (sequence !== undefined && sequence < entry.sequence) return 'invalidate';
-    const payload = record(event.payload);
-    this.#recordStreamEvent(type, payload);
     if (type === 'thread.updated') {
       entry.projection.thread = {...record(entry.projection.thread), ...payload};
     } else {
@@ -1148,32 +1163,47 @@ export class T3Client implements T3Port {
       if (page.hasMoreHistory === true && !cursor) throw new T3Error('history', 'missing next history cursor');
     }
     const result = {messages:[...messages.values()],items:[...items.values()],subagents:[...subagents.values()]};
+    this.#history.delete(threadId);
     this.#history.set(threadId, { cursor: first, ...result });
+    if (this.#history.size > 64) {
+      const oldest = this.#history.keys().next().value;
+      if (oldest !== undefined) this.#history.delete(oldest);
+    }
     return result;
   }
 
   async #loadProviderLabels(): Promise<void> {
     const now=Date.now();
     if(now-this.#catalogReadAt<60000)return;
-    try{
-      const config=await this.#rpc('server.getConfig',{});
-      const providers=rows(config.providers);
-      this.#providerLabels=new Map(providers.map(p=>[string(p.instanceId),providerNames[string(p.driver)]||string(p.displayName)||string(p.name)||string(p.driver)||string(p.instanceId)]));
-      this.#modelLabels=new Map(providers.flatMap(provider=>rows(provider.models).flatMap(model=>
-        string(model.name)&&string(model.slug)?[[JSON.stringify([provider.instanceId,model.slug]),string(model.name)] as const]:[])));
-      const limits=new Map<string,ProviderUsageLimits>();
-      for(const provider of providers){
-        const id=string(provider.instanceId);
-        const parsed=id?parseProviderUsageLimits(provider):undefined;
-        if(id&&parsed)limits.set(id,parsed);
+    if(this.#catalogLoading)return this.#catalogLoading;
+    this.#catalogLoading=(async()=>{
+      try{
+        const config=await this.#rpc('server.getConfig',{});
+        const providers=rows(config.providers);
+        this.#providerLabels=new Map(providers.map(p=>[string(p.instanceId),providerNames[string(p.driver)]||string(p.displayName)||string(p.name)||string(p.driver)||string(p.instanceId)]));
+        this.#modelLabels=new Map(providers.flatMap(provider=>rows(provider.models).flatMap(model=>
+          string(model.name)&&string(model.slug)?[[JSON.stringify([provider.instanceId,model.slug]),string(model.name)] as const]:[])));
+        const limits=new Map<string,ProviderUsageLimits>();
+        for(const provider of providers){
+          const id=string(provider.instanceId);
+          const parsed=id?parseProviderUsageLimits(provider):undefined;
+          if(id&&parsed)limits.set(id,parsed);
+        }
+        this.#providerUsageLimits=limits;
+        this.#catalogReadAt=Date.now();
+        if(!this.#limitsRefreshing&&this.#catalogReadAt-this.#limitsRefreshAt>=120000){
+          this.#limitsRefreshAt=this.#catalogReadAt;
+          this.#limitsRefreshing=true;
+          void this.#rpc('server.refreshProviders',{limitsOnly:true,fresh:false})
+            .catch(()=>{/* Background quota refresh is best-effort. */})
+            .finally(()=>{this.#limitsRefreshing=false;});
+        }
+      }catch{
+        // Short 15s backoff on catalog failure to avoid hammering server.getConfig on every snapshot.
+        this.#catalogReadAt=Date.now()-45000;
       }
-      this.#providerUsageLimits=limits;
-      this.#catalogReadAt=now;
-      if(now-this.#limitsRefreshAt>=120000){
-        this.#limitsRefreshAt=now;
-        void this.#rpc('server.refreshProviders',{limitsOnly:true,fresh:false}).catch(()=>{});
-      }
-    }catch{/* A catalog read failure must not stop conversation synchronization. */}
+    })().finally(()=>{this.#catalogLoading=undefined;});
+    return this.#catalogLoading;
   }
 
   #subagents(threadId: string, records: Json[]): Subagent[] {
@@ -1243,13 +1273,33 @@ export class T3Client implements T3Port {
     const rawThread = record(projection.thread);
     if (rawThread.id !== threadId) throw new T3Error('thread snapshot', 'missing thread');
     if (!cached) {
-      this.#projections.set(threadId, {
-        sequence, projection,
-        historyCursor: optional(data.historyCursor),
-        hasMoreHistory: data.hasMoreHistory === true,
-      });
+      const watched = this.#watchedThreads.get(threadId);
+      if (watched === undefined || sequence >= watched) {
+        this.#projections.delete(threadId);
+        this.#projections.set(threadId, {
+          sequence, projection,
+          historyCursor: optional(data.historyCursor),
+          hasMoreHistory: data.hasMoreHistory === true,
+        });
+        if (this.#projections.size > 64) {
+          const oldest = this.#projections.keys().next().value;
+          if (oldest !== undefined) this.#projections.delete(oldest);
+        }
+      } else {
+        this.#notify(threadId);
+      }
     }
-    if (!this.#watchedThreads.has(threadId)) this.#watchedThreads.set(threadId, sequence);
+    const prevWatched = this.#watchedThreads.get(threadId);
+    this.#watchedThreads.delete(threadId);
+    this.#watchedThreads.set(threadId, prevWatched === undefined ? sequence : Math.max(prevWatched, sequence));
+    if (this.#watchedThreads.size > 64) {
+      const oldest = this.#watchedThreads.keys().next().value;
+      if (oldest !== undefined) {
+        this.#watchedThreads.delete(oldest);
+        this.#projections.delete(oldest);
+        this.#history.delete(oldest);
+      }
+    }
     this.#subscribe(threadId);
 
     const projectId = string(rawThread.projectId);

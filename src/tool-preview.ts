@@ -5,19 +5,43 @@ const object = (value: unknown): Json => value && typeof value === 'object' && !
 const rows = (value: unknown): Json[] => Array.isArray(value) ? value.map(object) : [];
 const json = (value: unknown): string => value === undefined || value === null ? '' : typeof value === 'string' ? value : JSON.stringify(value, null, 2);
 
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const SECRET_KV_RE = /((?<![\w.-])[\w.-]{0,64}(?:secret|token|password|api[_-]?key|access[_-]?key|private[_-]?key)\b["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi;
+const PEM_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
+const URL_CRED_RE = /(\bhttps?:\/\/)([^:\s/@]+):([^@\s/]+)@/gi;
+
 export function clipPreview(value: string, limit: number): string {
+  if (limit <= 0) return '';
+  // UTF-16 code unit count is always >= Unicode code point count.
+  if (value.length <= limit) return value;
+  const marker = '\n…（详情已省略，请在 T3 查看）\n';
+  const markerLen = Array.from(marker).length;
+  const budget = Math.max(0, limit - markerLen);
+  const head = Math.ceil(budget * 2 / 3);
+  const tail = Math.max(0, budget - head);
+  // Slice bounded UTF-16 windows before splitting into code points to avoid
+  // allocating millions of single-character strings on multi-MB outputs.
+  if (value.length > limit * 4) {
+    const headPoints = Array.from(value.slice(0, head * 2 + 4)).slice(0, head).join('');
+    const tailPoints = tail > 0 ? Array.from(value.slice(-(tail * 2 + 4))).slice(-tail).join('') : '';
+    return headPoints + marker + tailPoints;
+  }
   const points = Array.from(value);
   if (points.length <= limit) return value;
-  const marker = '\n…（详情已省略，请在 T3 查看）\n';
-  const budget = Math.max(0, limit - Array.from(marker).length), head = Math.ceil(budget * 2 / 3);
-  return points.slice(0, head).join('') + marker + (budget > head ? points.slice(-(budget - head)).join('') : '');
+  return points.slice(0, head).join('') + marker + (tail > 0 ? points.slice(-tail).join('') : '');
 }
 
 export function publicToolText(value: string, credentials: string[] = []): string {
-  for (const secret of credentials) if (secret) value = value.replaceAll(secret, '[敏感内容已省略]');
-  return value.replace(/[\p{Cc}\p{Cf}]/gu, c => c === '\n' || c === '\t' ? c : '')
-    .replace(/\bBearer\s+[^\s"'<>]+/gi, 'Bearer [敏感内容已省略]')
-    .replace(/(\b[\w.-]*(?:secret|token|password|api[_-]?key)\b["']?\s*[:=]\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,;}]+)/gi, '$1[敏感内容已省略]')
+  // 先剥离 ANSI 转义序列和不可见控制字符，防止密钥中混入控制符绕过脱敏。
+  let cleaned = value
+    .replace(ANSI_ESCAPE_RE, '')
+    .replace(/[\p{Cc}\p{Cf}]/gu, c => c === '\n' || c === '\t' ? c : '');
+  for (const secret of credentials) if (secret) cleaned = cleaned.replaceAll(secret, '[敏感内容已省略]');
+  return cleaned
+    .replace(PEM_KEY_RE, '[敏感内容已省略]')
+    .replace(URL_CRED_RE, '$1[敏感内容已省略]@')
+    .replace(/\b(?:Bearer|Basic)\s+[^\s"'<>]+/gi, m => `${m.split(/\s+/, 1)[0]} [敏感内容已省略]`)
+    .replace(SECRET_KV_RE, '$1[敏感内容已省略]')
     .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w]{16,}|github_pat_[\w]{16,}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b/g, '[敏感内容已省略]')
     .trim();
 }
@@ -44,8 +68,9 @@ export function toolPreview(item: Json, credentials: string[] = []): Pick<CotIte
     case 'subagent': input = text(item.prompt); output = text(item.result) || text(item.progress); break;
   }
   if (item.outputOmitted === true || item.promptOmitted === true || item.resultOmitted === true) output += '\n（工具详情暂未完整加载）';
-  input = clipPreview(publicToolText(input, credentials), 1200);
-  output = clipPreview(publicToolText(output, credentials), 2400);
+  // 先裁剪超大原始文本，再执行脱敏与精确码点截断，避免多 MB 工具输出拖慢事件循环。
+  input = clipPreview(publicToolText(clipPreview(input, 8_000), credentials), 1200);
+  output = clipPreview(publicToolText(clipPreview(output, 16_000), credentials), 2400);
   return {
     ...(input ? { input } : {}), ...(output ? { output } : {}),
     ...(Number.isSafeInteger(item.exitCode) ? { exitCode: item.exitCode as number } : {}),

@@ -29,3 +29,21 @@ test('formats concise readable tool summary titles across all tool types',()=>{
   assert.equal(toolSummaryTitle({type:'subagent',title:'调研代码库'},'子任务'),'子任务：调研代码库');
   assert.equal(toolSummaryTitle({type:'command_execution',input:'curl -H "Authorization: Bearer secret123456"'},'命令执行'),'执行：curl -H "Authorization: Bearer [敏感内容已省略]"');
 });
+
+test('publicToolText resists ReDoS and redacts ANSI-wrapped secrets, Basic auth, URL creds and PEM keys',()=>{
+  const pathological='a-'.repeat(50_000)+'end';
+  const started=Date.now();
+  const out=publicToolText(pathological);
+  assert.equal(out,pathological);
+  assert(Date.now()-started<200,`ReDoS guard failed: took ${Date.now()-started}ms`);
+
+  const wrapped=publicToolText(
+    'curl -H "Authorization: Basic dXNlcjpwYXNz" https://alice:s3cr3t@example.com/api\n'+
+    'my-\x1b[32msecret\x1b[0m-val\n'+
+    '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY-----',
+    ['my-secret-val'],
+  );
+  for(const secret of ['dXNlcjpwYXNz','s3cr3t','my-secret-val','MIIEowIBAAKCAQEA'])assert(!wrapped.includes(secret));
+  assert(wrapped.includes('https://[敏感内容已省略]@example.com/api'));
+  assert(wrapped.includes('Basic [敏感内容已省略]'));
+});

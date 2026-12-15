@@ -37,6 +37,7 @@ type ApiRequest = Parameters<lark.Client['request']>[0];
 
 interface GatewayDependencies {
   diagnostic?: Diagnostic;
+  onFatalError?: () => void;
   api?: { request(request: ApiRequest): Promise<unknown> };
   createSocket?: (callbacks: {
     onReady: () => void;
@@ -284,6 +285,19 @@ function createHttpClient(timeoutMs: number) {
     }
     return response.config.responseType === 'stream' ? response : response.data;
   });
+  // Singleflight tenant_access_token requests so concurrent startup/refresh calls
+  // do not stampede the Feishu auth endpoint.
+  const rawRequest = http.request.bind(http);
+  let inflightToken: Promise<unknown> | undefined;
+  http.request = ((config: Parameters<typeof rawRequest>[0]) => {
+    if (typeof config?.url === 'string' && config.url.endsWith('/auth/v3/tenant_access_token/internal')) {
+      if (!inflightToken) {
+        inflightToken = rawRequest(config).finally(() => { inflightToken = undefined; });
+      }
+      return inflightToken;
+    }
+    return rawRequest(config);
+  }) as typeof http.request;
   // The interceptor supplies the response body expected by the SDK's HTTP interface.
   return http as unknown as lark.HttpInstance;
 }
@@ -292,18 +306,22 @@ export class FeishuGateway implements FeishuPort {
   private readonly api: NonNullable<GatewayDependencies['api']>;
   private readonly createSocket: NonNullable<GatewayDependencies['createSocket']>;
   private readonly timeoutMs: number;
+  private readonly mediaTimeoutMs: number;
   private readonly startupTimeoutMs: number;
   private readonly appId: string;
   private readonly allowBotMessages: boolean;
   private botIdentity?: Promise<string>;
   private stopConnection?: () => void;
   private readonly diagnostic: Diagnostic;
+  private readonly onFatalError?: () => void;
 
   constructor(config: FeishuConfig, deps: GatewayDependencies = {}) {
     this.appId = config.appId;
     this.diagnostic = deps.diagnostic ?? discard;
+    this.onFatalError = deps.onFatalError;
     this.allowBotMessages = config.allowBotMessages === true;
     this.timeoutMs = deps.timeoutMs ?? API_TIMEOUT_MS;
+    this.mediaTimeoutMs = deps.timeoutMs ?? 120_000;
     this.startupTimeoutMs = deps.startupTimeoutMs ?? STARTUP_TIMEOUT_MS;
     const settings = {
       ...quiet, appId: config.appId, appSecret: config.appSecret,
@@ -381,7 +399,11 @@ export class FeishuGateway implements FeishuPort {
             },
             onError: () => {
               if (ready) {
-                if (!lifetime.signal.aborted) console.error('Feishu long connection could not reconnect');
+                if (!lifetime.signal.aborted) {
+                  this.diagnostic('feishu.ws_fatal');
+                  console.error('Feishu long connection could not reconnect');
+                  this.onFatalError?.();
+                }
               } else {
                 fail();
               }
@@ -509,6 +531,7 @@ export class FeishuGateway implements FeishuPort {
       if(!next||next===pageToken)return;
       pageToken=next;
     }while(!signal.aborted);
+    throw new FeishuApiError('read message reactions');
   }
 
   async createCot(target: Target, origin?: string): Promise<CotMessage> {
@@ -580,11 +603,14 @@ export class FeishuGateway implements FeishuPort {
   async download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array> {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error('Feishu resource size limit is invalid');
     const operation = 'download resource';
-    const signal = AbortSignal.timeout(this.timeoutMs);
+    const signal = AbortSignal.timeout(this.mediaTimeoutMs);
     const response = object(await this.request(operation, {
       method: 'GET', url: `${IM}/messages/${pathSegment(messageId)}/resources/${pathSegment(resource.key)}`,
       params: { type: resource.kind }, responseType: 'stream', signal,
-    }));
+      timeout: this.mediaTimeoutMs,
+      // 覆盖全局 1MB maxContentLength，由下方流式计数按 maxBytes 严格校验上限。
+      maxContentLength: -1,
+    } as ApiRequest));
     const stream = response?.data;
     const status = integer(response?.status);
     if (!(stream instanceof Readable)) throw new FeishuApiError(operation, status);
@@ -629,9 +655,14 @@ export class FeishuGateway implements FeishuPort {
       form.append('file_type', 'stream');
       form.append('file_name', partName);
     }
-    form.append(kind, new Blob([Uint8Array.from(bytes)]), partName);
+    const blobPart = bytes.buffer instanceof ArrayBuffer
+      ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      : Uint8Array.from(bytes);
+    form.append(kind, new Blob([blobPart]), partName);
     const result = await this.json(operation, {
       method: 'POST', url: `${IM}/${kind}s`,
+      timeout: this.mediaTimeoutMs,
+      signal: AbortSignal.timeout(this.mediaTimeoutMs),
       // Client.request spreads its data into a plain object. The transform
       // passes the actual FormData to Axios so it can generate the boundary.
       transformRequest: [() => form],
@@ -682,6 +713,10 @@ export class FeishuGateway implements FeishuPort {
       const data = response?.data;
       if (data instanceof Readable) data.destroy();
       const code = integer(object(data)?.code);
+      const reqUrl = string(object(object(error)?.config)?.url);
+      if (reqUrl.endsWith('/auth/v3/tenant_access_token/internal')) {
+        throw new FeishuApiError('authorize', status, code);
+      }
       if (request.method !== 'GET' && !code && (status === undefined || status === 408 || status >= 500)) {
         throw new UncertainWriteError(`Feishu ${operation}`);
       }

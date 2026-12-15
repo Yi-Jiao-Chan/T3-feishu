@@ -2,7 +2,11 @@ import { clipPreview } from './tool-preview.js';
 import type { CotItem } from './types.js';
 
 function code(text: string): string {
-  const fence = '`'.repeat(Math.max(2, ...[...text.matchAll(/`+/g)].map(m => m[0].length)) + 1);
+  let maxTicks = 2;
+  for (const m of text.matchAll(/`+/g)) {
+    if (m[0].length > maxTicks) maxTicks = m[0].length;
+  }
+  const fence = '`'.repeat(maxTicks + 1);
   return `${fence}text\n${text}\n${fence}`;
 }
 
@@ -21,7 +25,8 @@ export function toolContent(item: CotItem, prefix: string, fits: (content: strin
     return [prefix, input ? '执行内容：\n' + code(clipPreview(input, inCount)) : '', output ? '结果：\n' + code(clipPreview(output, outCount)) : ''].filter(Boolean).join('\n\n');
   };
   let lo = 0, hi = inLength + outLength;
-  if (fits(build(hi))) return build(hi);
+  const full = build(hi);
+  if (fits(full)) return full;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
     if (fits(build(mid))) lo = mid; else hi = mid - 1;

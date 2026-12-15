@@ -64,3 +64,28 @@ test('pending approval buttons renew and expose the real authorization scope', t
   assert.equal(decisionLabel('acceptForSession'), '本会话允许');
   assert.equal(decisionLabel('acceptAlways'), '永久允许');
 });
+
+test('stage does not overwrite in-flight sending state and pruneExpired removes stale actions', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const store = fixture(t);
+  store.stage('k1', { chatId: 'c1' }, card('v1', 'v1'));
+  const first = store.deliveries()[0]!;
+  store.delivered('k1', 'msg-1', first.hash);
+
+  // Simulate in-flight PATCH update while a newer revision is staged concurrently.
+  store.stage('k1', { chatId: 'c1' }, card('v2', 'v2'));
+  const second = store.deliveries()[0]!;
+  store.delivering('k1', second.payload, second.hash);
+  store.stage('k1', { chatId: 'c1' }, card('v3', 'v3'));
+  assert.equal(store.db.prepare('SELECT state FROM outbox WHERE key=?').get('k1')?.state, 'sending');
+  // Once v2 finishes delivering, delivered() detects hash mismatch and re-queues v3.
+  store.delivered('k1', 'msg-1', second.hash);
+  assert.equal(store.db.prepare('SELECT state FROM outbox WHERE key=?').get('k1')?.state, 'pending');
+
+  const expiredToken = store.action('t1', 'c1', 'r1', { decision: 'accept' });
+  t.mock.timers.tick(25 * 3600_000);
+  const freshToken = store.action('t1', 'c1', 'r2', { decision: 'accept' });
+  store.pruneExpired(Date.now());
+  assert.equal(store.getAction(expiredToken), undefined);
+  assert(store.getAction(freshToken));
+});

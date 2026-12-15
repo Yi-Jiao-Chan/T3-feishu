@@ -204,7 +204,7 @@ const panel = (title: string, content: string, expanded = false): Json => ({
   elements:[markdown(content,'notation')],
 });
 
-const EMAIL_RE = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+)/g;
+const EMAIL_RE = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g;
 
 export function maskEmails(text: string, htmlEscape = false): string {
   if (!text.includes('@')) return text;
@@ -484,7 +484,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       if (q.options.length) {
         fields.push({tag:q.multiple?'multi_select_static':'select_static',name:`q${i}`,required:true,width:'fill',
           placeholder:{tag:'plain_text',content:q.multiple?'请选择答案（可多选）':'请选择一个答案'},
-          ...(q.initialIndex!==undefined&&q.initialIndex>=0&&q.initialIndex<q.options.length?{initial_index:q.initialIndex}:{}),
+          ...(!q.multiple&&q.initialIndex!==undefined&&q.initialIndex>=0&&q.initialIndex<q.options.length?{initial_index:q.initialIndex}:{}),
           options:q.options.map((label,index)=>({text:{tag:'plain_text',content:label},value:`option_${index}`}))});
       } else {
         fields.push({tag:'input',name:`q${i}`,input_type:'multiline_text',required:true,width:'fill',
@@ -511,8 +511,11 @@ export function answeredCard(request: AnsweredRequest): PlatformMessage {
   }).join('\n\n'));
 }
 export function splitText(text: string, limit = 6000): string[] {
-  const chars = Array.from(text || '（无文字内容）'), parts:string[]=[];
-  for(let i=0;i<chars.length;i+=limit) parts.push(chars.slice(i,i+limit).join(''));
+  const safeLimit = Math.max(1, Math.trunc(limit));
+  const value = text || '（无文字内容）';
+  if (value.length <= safeLimit) return [value];
+  const chars = Array.from(value), parts:string[]=[];
+  for(let i=0;i<chars.length;i+=safeLimit) parts.push(chars.slice(i,i+safeLimit).join(''));
   return parts;
 }
 export function errorCode(error: unknown): string {

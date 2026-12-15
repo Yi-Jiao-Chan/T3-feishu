@@ -347,14 +347,18 @@ export class Bridge {
   private readonly dirtyThreads = new Set<string>();
   private readonly activeBindings = new Set<string>();
   private readonly bodyStageCache = new Map<string, string>();
+  private readonly lastSnapshots = new Map<string, ThreadSnapshot>();
   private fullSyncNeeded = false;
   private shellWake = false;
   private inboxWake = false;
+  private pendingWorkWake = false;
   private lastFullSyncAt = 0;
   private lastShellSyncAt = 0;
   private lastThreadRunAt = 0;
+  private lastPruneAt = 0;
   private flushScheduled = false;
   private debounceTimer?: ReturnType<typeof setTimeout>;
+  private shellTimer?: ReturnType<typeof setTimeout>;
   private activeLoop?: Promise<void>;
   constructor(
     readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,
@@ -431,7 +435,11 @@ export class Bridge {
     await this.tick();
   }
   async stop(): Promise<void> {
-    this.stopped=true;if(this.timer)clearInterval(this.timer);if(this.debounceTimer)clearTimeout(this.debounceTimer);this.unsubscribe?.();
+    this.stopped=true;
+    if(this.timer)clearInterval(this.timer);
+    if(this.debounceTimer)clearTimeout(this.debounceTimer);
+    if(this.shellTimer)clearTimeout(this.shellTimer);
+    this.unsubscribe?.();
     // Do not close SQLite while an in-flight effect still records its receipt.
     while(this.running) await new Promise(r=>setTimeout(r,25));
     await this.feishu.close();await this.t3.close();
@@ -489,6 +497,10 @@ export class Bridge {
       if(this.running)await new Promise(resolve=>setImmediate(resolve));
     }
     await this.round(true);
+    if(this.hasPendingSchedule())this.wake(this.inboxWake||this.fullSyncNeeded);
+  }
+  private hasPendingSchedule():boolean{
+    return this.inboxWake||this.shellWake||this.fullSyncNeeded||this.pendingWorkWake||this.dirtyThreads.size>0;
   }
   // 运行中或已排队的唤醒只更新标记；空闲时用微任务合并触发一次 drain，
   // 保证同一时刻最多只有一个轮次在执行。
@@ -514,15 +526,33 @@ export class Bridge {
     if(kind==='inbox')this.inboxWake=true;
     else if(kind==='thread'&&threadId)this.dirtyThreads.add(threadId);
     else if(kind==='shell'){
-      // Shell 事件覆盖新会话发现与侧聊发现；已有绑定均已按 threadId 独立订阅，
-      // 不要把每次 shell 推送放大成 75 个会话的全量 snapshot 扫描。
-      if(Date.now()-this.lastShellSyncAt>=2000)this.shellWake=true;
+      // Shell 事件覆盖新会话发现与侧聊发现；采用 leading+trailing 节流，
+      // 既不把高频推送放大成全量扫描，也不丢弃 2s 窗口内的新建会话通知。
+      const elapsed=Date.now()-this.lastShellSyncAt;
+      if(elapsed>=2000){
+        this.shellWake=true;
+      }else if(!this.shellTimer){
+        this.shellTimer=setTimeout(()=>{
+          this.shellTimer=undefined;
+          if(this.stopped)return;
+          this.shellWake=true;
+          this.wake(true);
+        },2000-elapsed);
+        this.shellTimer.unref();
+        return;
+      }else{
+        return;
+      }
     }
     else if(kind==='poll'){
       // 定时器只做保底：距上次全量对账满两分钟才升级为全量，否则只同步
-      // 仍活跃的会话，让几十个空闲旧会话退出轮询热路径。
-      if(Date.now()-this.lastFullSyncAt>=120_000)this.fullSyncNeeded=true;
-      else for(const id of this.activeBindings)this.dirtyThreads.add(id);
+      // 仍活跃的会话或到期的重试/待发工作，避免限流/失败任务在空闲期冻结 2 分钟。
+      const now=Date.now();
+      if(now-this.lastFullSyncAt>=120_000)this.fullSyncNeeded=true;
+      else{
+        for(const id of this.activeBindings)this.dirtyThreads.add(id);
+        if(this.store.hasPendingWork(now)||this.queue.hasPendingReactions())this.pendingWorkWake=true;
+      }
     }
     // 飞书入站与全量对账立刻唤醒；高频流式 thread 变更做 200ms leading+trailing 合并，
     // 兼顾首帧零延迟与流式期 CPU 控制。
@@ -531,8 +561,11 @@ export class Bridge {
   private async drain():Promise<void>{
     for(let rounds=0;rounds<8;rounds++){
       if(this.stopped||this.running)break;
-      if(!this.inboxWake&&!this.shellWake&&!this.fullSyncNeeded&&!this.dirtyThreads.size)break;
+      if(!this.hasPendingSchedule())break;
       await this.round(this.fullSyncNeeded,this.lastFullSyncAt>0);
+    }
+    if(!this.stopped&&this.hasPendingSchedule()){
+      this.wake(this.inboxWake||this.fullSyncNeeded);
     }
   }
   private async round(full:boolean,skipSettled = false):Promise<void>{
@@ -540,19 +573,23 @@ export class Bridge {
     this.running=true;
     try{
       if(full){
-        this.inboxWake=false;this.shellWake=false;this.fullSyncNeeded=false;this.dirtyThreads.clear();
+        this.inboxWake=false;this.shellWake=false;this.fullSyncNeeded=false;this.pendingWorkWake=false;this.dirtyThreads.clear();
         await this.fullRound(skipSettled);
         const now=Date.now();
         this.lastFullSyncAt=now;
         this.lastShellSyncAt=now;
+        if(now-this.lastPruneAt>=3_600_000){
+          this.store.pruneExpired(now);
+          this.lastPruneAt=now;
+        }
       }else{
         const doShell=this.shellWake;
-        this.inboxWake=false;this.shellWake=false;
+        this.inboxWake=false;this.shellWake=false;this.pendingWorkWake=false;
         await this.incrementalRound(doShell);
         this.lastThreadRunAt=Date.now();
       }
     }catch(e){this.log('poll.deferred',{kind:errorCode(e)})}
-    finally{this.running=false;this.wake(this.inboxWake||this.fullSyncNeeded)}
+    finally{this.running=false;}
   }
   private async processInboxRow(row:Inbox,threads:ThreadInfo[]):Promise<void>{
     const event=JSON.parse(row.payload) as Incoming|CardClick;
@@ -560,16 +597,19 @@ export class Bridge {
     try {
       if(row.kind==='message') await this.handleMessage(row,threads); else await this.handleClick(row);
       const resolved=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state;
-      if(row.kind==='message'&&resolved==='done'&&this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(`error:${row.id}`)){
-        const m=event as Incoming;this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},card('输入已确认','已恢复连接并确认处理，请继续在此会话中查看回复。'));
+      if(row.kind==='message'&&resolved==='done'&&this.store.hasOutbox(`error:${row.id}`)){
+        const m=event as Incoming;
+        const rootId=m.rootId||(!m.isPrivate&&this.topicGroups.get(m.chatId)?m.id:undefined);
+        this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId},card('输入已确认','已恢复连接并确认处理，请继续在此会话中查看回复。'));
       }
     }
     catch(e){
       this.log('input.deferred',{kind:errorCode(e)});
       if(row.kind==='message'){
         const m=JSON.parse(row.payload) as Incoming;
+        const rootId=m.rootId||(!m.isPrivate&&this.topicGroups.get(m.chatId)?m.id:undefined);
         const failed=this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state==='failed';
-        this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId:m.rootId},failed?card('输入未被接受','T3 或飞书拒绝了这次操作，桥已停止自动重试。请在 T3 核对会话和配置后再提交。'):card('输入尚未确认','这条输入暂未完成。桥会核对持久收据；请勿重复发送同一任务。可在 T3 查看当前状态。'));
+        this.store.stage(`error:${row.id}`,{chatId:m.chatId,rootId},failed?card('输入未被接受','T3 或飞书拒绝了这次操作，桥已停止自动重试。请在 T3 核对会话和配置后再提交。'):card('输入尚未确认','这条输入暂未完成。桥会核对持久收据；请勿重复发送同一任务。可在 T3 查看当前状态。'));
       }
     }
   }
@@ -982,9 +1022,17 @@ export class Bridge {
           const group=this.store.group(op.id);
           if(!group.chat_id){
             if(group.state==='needs-review')throw new Error('group creation needs review');
+            if(group.state==='unknown'&&Date.now()-Date.parse(group.created_at)>50*60000){
+              this.store.groupState(op.id,'needs-review');
+              throw new Error('group creation needs review');
+            }
             this.store.groupState(op.id,'creating');
             try{const chatId=await this.feishu.createGroup(this.config.feishu.ownerId,`📌 🤖 ${title}`,group.nonce);this.store.groupState(op.id,'created',chatId)}
-            catch(e){this.store.groupState(op.id,'unknown');throw e}
+            catch(e){
+              this.store.groupState(op.id,'unknown');
+              if(e instanceof FeishuRateLimitError)throw new UncertainWriteError(e.message);
+              throw e;
+            }
             bound={chatId:this.store.group(op.id).chat_id!};
           }else bound={chatId:group.chat_id};
         }
@@ -1199,26 +1247,31 @@ export class Bridge {
         const outboxKey=`attachment:${attKey}`;
         let cached=this.store.attachment(attKey);
         if(!cached&&Number(this.store.meta(`attachmentRetry:${attKey}`)??0)<=Date.now()){
-          try{
-            const maxImgBytes=Math.min(this.config.maxAttachmentBytes,10*1024*1024);
-            let uploaded:PlatformMessage|undefined;
-            if(visual.pngPath&&isAbsolute(visual.pngPath)&&/\.(?:png|jpe?g|webp)$/i.test(visual.pngPath)){
+          const maxImgBytes=Math.min(this.config.maxAttachmentBytes,10*1024*1024);
+          let uploaded:PlatformMessage|undefined;
+          let lastErr:unknown;
+          if(visual.pngPath&&isAbsolute(visual.pngPath)&&/\.(?:png|jpe?g|webp)$/i.test(visual.pngPath)){
+            try{
               const st=statSync(visual.pngPath);
               if(st.isFile()&&st.size>0&&st.size<=maxImgBytes){
                 const bytes=new Uint8Array(readFileSync(visual.pngPath));
                 const resourceKey=await this.feishu.upload('image',bytes,`${visual.title.slice(0,80)}.png`);
                 uploaded={type:'image',content:JSON.stringify({image_key:resourceKey})};
               }
-            }
-            if(!uploaded&&visual.imageBase64){
+            }catch(e){lastErr=e;}
+          }
+          if(!uploaded&&visual.imageBase64){
+            try{
               const bytes=new Uint8Array(Buffer.from(visual.imageBase64,'base64'));
               if(bytes.byteLength>0&&bytes.byteLength<=maxImgBytes){
                 const ext=visual.imageMimeType==='image/jpeg'?'jpg':visual.imageMimeType==='image/webp'?'webp':'png';
                 const resourceKey=await this.feishu.upload('image',bytes,`${visual.title.slice(0,80)}.${ext}`);
                 uploaded={type:'image',content:JSON.stringify({image_key:resourceKey})};
               }
-            }
-            if(!uploaded&&visual.htmlAttachmentId&&/^[a-zA-Z0-9_-]+$/.test(visual.htmlAttachmentId)){
+            }catch(e){lastErr=e;}
+          }
+          if(!uploaded&&visual.htmlAttachmentId&&/^[a-zA-Z0-9_-]+$/.test(visual.htmlAttachmentId)){
+            try{
               const htmlPath=join(homedir(),'.t3','userdata','attachments',`${visual.htmlAttachmentId}.html`);
               const st=statSync(htmlPath);
               if(st.isFile()&&st.size>0&&st.size<=this.config.maxAttachmentBytes){
@@ -1232,14 +1285,14 @@ export class Bridge {
                   uploaded={type:'file',content:JSON.stringify({file_key:resourceKey})};
                 }
               }
-            }
-            if(uploaded){
-              this.store.cacheAttachment(attKey,uploaded);
-              cached=JSON.stringify(uploaded);
-            }
-          }catch(e){
+            }catch(e){lastErr=e;}
+          }
+          if(uploaded){
+            this.store.cacheAttachment(attKey,uploaded);
+            cached=JSON.stringify(uploaded);
+          }else{
             this.store.setMeta(`attachmentRetry:${attKey}`,String(Date.now()+300000));
-            this.log('attachment.deferred',errorFields(e));
+            if(lastErr)this.log('attachment.deferred',errorFields(lastErr));
             continue;
           }
         }
@@ -1317,7 +1370,7 @@ export class Bridge {
           const bodyAttachments=topImages.length||cardImages.length||cardFiles.length
             ?{topImages,images:cardImages,files:cardFiles,filesInThread:!target.rootId}:undefined;
           const stable=Boolean(input||message.complete)&&Boolean(existingMirror.get(`${key}:0`));
-          const sig=stable?JSON.stringify([message.text,label,footer,cotKey??'',bodyAttachments??null]):undefined;
+          const sig=stable?stableId('body-stage',JSON.stringify([message.text,label,footer,cotKey??'',bodyAttachments??null])):undefined;
           if(sig===undefined||this.bodyStageCache.get(key)!==sig){
             await this.stageBody(key,target,message.text,Boolean(input||message.complete),label,footer,cotKey,bodyAttachments);
             if(sig!==undefined)this.rememberBodyStage(key,sig);
@@ -1360,9 +1413,18 @@ export class Bridge {
     }
     for(const id of old.filter(id=>!pendingIds.includes(id)&&!answeredIds.has(id)))this.store.stage(`request:${binding.thread_id}:${id}`,target,card('请求已结束','该请求已由飞书或 T3 处理，旧按钮已失效。'));
     this.store.setMeta(`requests:${binding.thread_id}`,JSON.stringify(pendingIds));
+    this.rememberSnapshot(binding.thread_id,snapshot);
     this.syncSubagents(binding,snapshot);
     this.trackActivity(binding.thread_id,snapshot);
     return snapshot;
+  }
+  private rememberSnapshot(threadId:string,snapshot:ThreadSnapshot):void{
+    this.lastSnapshots.delete(threadId);
+    this.lastSnapshots.set(threadId,snapshot);
+    if(this.lastSnapshots.size>64){
+      const oldest=this.lastSnapshots.keys().next().value;
+      if(oldest!==undefined)this.lastSnapshots.delete(oldest);
+    }
   }
   // 轻量轮询只复查活跃会话：执行中的轮次、待处理请求、未完成的流式或
   // 待分类消息、排队任务和未结束的子任务都算活跃，其余会话退出热路径。
@@ -1609,12 +1671,25 @@ export class Bridge {
     return {...row,payload,hash:stableId(payload)};
   }
   async flush():Promise<void>{
-    await this.flushCards();
+    const delivered=await this.flushCards();
+    this.recheckDeliveredReactions(delivered);
     await this.queue.flushReactions();
     await this.cot.flush();
-    await this.flushCards();
+    const moreDelivered=await this.flushCards();
+    if(moreDelivered.size){
+      this.recheckDeliveredReactions(moreDelivered);
+      await this.queue.flushReactions();
+    }
   }
-  private async flushCards():Promise<void>{
+  private recheckDeliveredReactions(threadIds:Set<string>):void{
+    for(const threadId of threadIds){
+      const snapshot=this.lastSnapshots.get(threadId);
+      const binding=snapshot?this.store.binding(threadId):undefined;
+      if(binding&&snapshot)this.queue.sync(binding,snapshot);
+    }
+  }
+  private async flushCards():Promise<Set<string>>{
+    const deliveredThreads=new Set<string>();
     for(let pass=0;pass<4;pass++){
       const rows=this.store.deliveries();
       if(!rows.length)break;
@@ -1633,6 +1708,10 @@ export class Bridge {
           }
           this.store.delivered(row.key,id,wireHash);
           progressed=true;
+          if(row.key.startsWith('message:')&&row.key.endsWith(':0')){
+            const secondColon=row.key.indexOf(':',8);
+            if(secondColon>8)deliveredThreads.add(row.key.slice(8,secondColon));
+          }
           if(managedTopicKey(row.key))this.activateTopic(row.key,row.chat_id,id);
         }catch(e){
           // A limit on a retry cannot resolve an earlier unknown send.
@@ -1643,6 +1722,7 @@ export class Bridge {
       }
       if(!progressed)break;
     }
+    return deliveredThreads;
   }
 }
 type Mutation = {kind:'stop';threadId:string;runId:string} | {kind:'stop-subagent';threadId:string} | {kind:'create';project:string;id:string;firstInput:string;target:Target;createdAt:string;provider?:string;model?:string;effort?:string;draftId?:string;group?:true} | {kind:'side';threadId:string;id:string;question:string;target:Target;createdAt:string};

@@ -52,7 +52,7 @@ export class QueueFeedback {
     if(saved)return saved;
     // Retain the existing card of a queued run created by versions keyed by run ID.
     const legacy=queueCardKey(threadId,run.id);
-    const legacyExists=this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(legacy);
+    const legacyExists=this.store.hasOutbox(legacy);
     return {key:legacyExists?legacy:queueCardKey(threadId,run.userMessageId),firstRunId:run.id};
   }
 
@@ -64,12 +64,13 @@ export class QueueFeedback {
     // The desired card payload identifies the current action even after a requeue
     // changes its run ID. Closed cards no longer carry a cancel token.
     const prefix = `queue:${binding.thread_id}:`;
+    const prefixEnd = `${prefix.slice(0, -1)}${String.fromCharCode(prefix.charCodeAt(prefix.length - 1) + 1)}`;
     const pending = this.store.db.prepare(`SELECT DISTINCT a.request_id AS run_id
       FROM outbox o JOIN json_tree(json_extract(o.payload,'$.content')) token
       JOIN actions a ON a.token=token.value
-      WHERE o.chat_id=? AND substr(o.key,1,length(?))=? AND token.key='token'
+      WHERE o.chat_id=? AND o.key>=? AND o.key<? AND token.key='token'
         AND a.thread_id=? AND a.chat_id=o.chat_id AND json_extract(a.payload,'$.queue.kind')='cancel'`)
-      .all(binding.chat_id,prefix,prefix,binding.thread_id);
+      .all(binding.chat_id,prefix,prefixEnd,binding.thread_id);
     const visible = new Set(snapshot.queueRuns?.map(run => run.id));
     return pending.map(row => String(row.run_id)).filter(id => !visible.has(id));
   }
@@ -95,7 +96,7 @@ export class QueueFeedback {
       if(!origin)continue;
       const reactionKey=`queueReaction:${origin.id}`, priorReaction=this.reaction(reactionKey);
       const receipt=run?this.cardReceipt(binding.thread_id,run):this.savedReceipt(binding.thread_id,userMessageId);
-      const existingCard=Boolean(receipt&&this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(receipt.key));
+      const existingCard=Boolean(receipt&&this.store.hasOutbox(receipt.key));
       // 已有卡片仍原地更新以移除旧按钮、落到终态；没有卡片时，仅剩 Emoji 表达状态的
       // 无按钮排队项（如 steerPending）不再新建纯状态卡。
       const queueCard=Boolean(receipt&&(existingCard||run&&run.status==='queued'&&
@@ -147,13 +148,22 @@ export class QueueFeedback {
     }
   }
 
+  hasPendingReactions(): boolean {
+    return this.reactions.size > 0;
+  }
+
   private executionReaction(snapshot: ThreadSnapshot, threadId: string, runId: string): string {
     const status=snapshot.queueRuns?.find(run=>run.id===runId)?.status;
     if(status==='failed')return 'CrossMark';
     if(status==='interrupted'||status==='cancelled'||status==='rolled_back')return '';
-    const replyDelivered=status==='completed'&&snapshot.messages.some(message=>message.role==='assistant'&&
-      message.complete&&message.runId===runId&&this.store.deliveredId(`message:${threadId}:${message.id}:0`));
-    return replyDelivered?'CheckMark':'OnIt';
+    if(status!=='completed')return 'OnIt';
+    // 仅当该轮次存在需要投递正文卡片的可见 assistant 回复且尚未投递时保持 OnIt；
+    // 对 /compact 等无正文回复的完成轮次，或正文卡片均已投递的轮次，直接切为 CheckMark。
+    const visibleReplies=snapshot.messages.filter(message=>
+      message.role==='assistant'&&message.runId===runId&&message.replyPlacement!=='progress');
+    const hasUndeliveredReply=visibleReplies.some(message=>
+      !message.complete||!this.store.deliveredId(`message:${threadId}:${message.id}:0`));
+    return hasUndeliveredReply?'OnIt':'CheckMark';
   }
 
   private reaction(key: string): ReactionReceipt | undefined {
@@ -169,15 +179,22 @@ export class QueueFeedback {
       let previous=this.reaction(key);
       if(previous?.changing){
         this.store.setMeta(key,JSON.stringify({...previous,retryReadAt:Date.now()+30000}));
+        let readFailed=false;
         try{
           const candidates=new Set([previous.pendingEmoji??'OneSecond',previous.emoji]);
+          let found:ReactionReceipt|undefined;
           for(const candidate of candidates){
             if(!candidate)continue;
             const id=await this.feishu.findReaction(messageId,candidate);
-            if(id){previous={emoji:candidate,id};this.store.setMeta(key,JSON.stringify(previous));break;}
+            if(id){found={emoji:candidate,id};break;}
           }
-        }catch(error){this.log('reaction.read-deferred',{kind:errorCode(error)});}
-        if(previous.changing)continue;
+          previous=found??{emoji:''};
+          this.store.setMeta(key,JSON.stringify(previous));
+        }catch(error){
+          readFailed=true;
+          this.log('reaction.read-deferred',{kind:errorCode(error)});
+        }
+        if(readFailed||previous.changing)continue;
       }
       if((previous?.emoji??'')===emoji)continue;
       // A crash or ambiguous Feishu write must not resend the same reaction.

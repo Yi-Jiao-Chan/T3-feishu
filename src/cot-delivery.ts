@@ -8,7 +8,7 @@ const ORIGIN_WAIT_MS=30_000;
 interface Stream {
   key: string; thread_id: string; run_id: string; chat_id: string; root_id: string;
   origin_id: string; document: string; confirmed: string | null; state: string;
-  message_id: string | null; cot_id: string | null;
+  message_id: string | null; cot_id: string | null; created_at: string;
 }
 
 interface CotItemRow { item_id: string; position: number; payload: string; hash: string }
@@ -71,15 +71,6 @@ export class CotDelivery {
     const upsert=this.store.db.prepare(`INSERT INTO cot_items(stream_key,item_id,position,payload,hash) VALUES(?,?,?,?,?)
       ON CONFLICT(stream_key, item_id) DO UPDATE SET position=excluded.position, payload=excluded.payload, hash=excluded.hash`);
     for(const entry of entries)upsert.run(streamKey,entry.item_id,entry.position,entry.payload,entry.hash);
-  }
-
-  upsertItems(streamKey: string, items: CotItem[]): boolean {
-    const pending=this.diffItems(streamKey,items);
-    if(!pending.length)return false;
-    this.store.db.exec('BEGIN IMMEDIATE');
-    try{this.applyItems(streamKey,pending);this.store.db.exec('COMMIT');}
-    catch(error){this.store.db.exec('ROLLBACK');throw error;}
-    return true;
   }
 
   hasRun(threadId: string, runId: string): boolean {
@@ -199,7 +190,7 @@ export class CotDelivery {
   }
 
   async flush(): Promise<void> {
-    const rows=this.store.db.prepare("SELECT key FROM cot_streams WHERE state='ready' ORDER BY created_at LIMIT 8").all();
+    const rows=this.store.db.prepare("SELECT key FROM cot_streams WHERE state='ready' ORDER BY created_at LIMIT 64").all();
     let budget=24;
     for(const entry of rows){
       for(let step=0;step<6&&budget>0;step++){
@@ -216,7 +207,12 @@ export class CotDelivery {
           // T3 can resume a run with a hidden server input. A missing origin
           // must not hold its final reply in the outbox indefinitely.
           if(!origin&&doc.userMessageId&&doc.status!=='inProgress'&&
-              !this.store.db.prepare("SELECT 1 FROM outbox WHERE cot_key=? AND state IN ('pending','unknown') LIMIT 1").get(row.key))break;
+              !this.store.db.prepare("SELECT 1 FROM outbox WHERE cot_key=? AND state IN ('pending','unknown') LIMIT 1").get(row.key)){
+            if(Date.now()-Date.parse(row.created_at)>15*60_000){
+              this.store.db.prepare("UPDATE cot_streams SET state='closed' WHERE key=?").run(row.key);
+            }
+            break;
+          }
           const target={chatId:row.chat_id,rootId:row.root_id||undefined};
           phase='create';pending={target,origin};
           perform=()=>this.feishu.createCot(target,origin);
@@ -233,7 +229,11 @@ export class CotDelivery {
               !!doc.steerMessageId&&doc.steerMessageId!==state.lastSteerMessageId;
             batch=state?.closingSegment||steerClose?closeCotSegment(doc,state,Date.now()):planCot(doc,state,Date.now());
             if(batch.rollover&&!batch.events.length)batch=closeCotSegment(doc,batch.state,Date.now());
-          }catch{this.store.db.prepare("UPDATE cot_streams SET state='rejected' WHERE key=?").run(row.key);this.log('cot.planner-rejected');break;}
+          }catch(error){
+            this.store.db.prepare("UPDATE cot_streams SET state='rejected' WHERE key=?").run(row.key);
+            this.log('cot.planner-rejected',{streamKey:row.key,...errorFields(error)});
+            break;
+          }
           if(!batch.events.length){this.store.db.prepare("UPDATE cot_streams SET state='active' WHERE key=?").run(row.key);break;}
           phase='append';after=batch.state;pending={messageId:row.message_id,cotId:row.cot_id,events:batch.events,after};
           perform=()=>this.feishu.appendCot({messageId:row.message_id!,cotId:row.cot_id!},batch.events);

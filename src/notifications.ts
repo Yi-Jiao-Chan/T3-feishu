@@ -126,15 +126,20 @@ export function notificationStatus(policy:NotificationPolicy,now:number):string 
 
 function suppressedBetween(policy:NotificationPolicy,from:number,through:number):boolean {
   if(from>through)return false;
-  if(suppression(policy,from))return true;
+  if(suppression(policy,from)||inQuietHours(policy,through))return true;
   if(!policy.quiet)return false;
   // Quiet hours use minute precision. A waiting reply crossing two days
   // necessarily encountered the daily window, including a clock change.
   if(through-from>=48*60*minuteMs)return true;
-  for(let minute=(Math.floor(from/minuteMs)+1)*minuteMs;minute<=through;minute+=minuteMs){
-    if(inQuietHours(policy,minute))return true;
+  const {start,end}=policy.quiet;
+  const windowMinutes=start<end?end-start:1440-start+end;
+  // 步长不超过静默窗长度与 30 分钟，既能将 48h 扫描从 2880 次降到 ~96 次，也不会跳过窗口。
+  const stepMinutes=Math.max(1,Math.min(windowMinutes,30));
+  const stepMs=stepMinutes*minuteMs;
+  for(let ts=(Math.floor(from/minuteMs)+1)*minuteMs;ts<=through;ts+=stepMs){
+    if(inQuietHours(policy,ts))return true;
   }
-  return inQuietHours(policy,through);
+  return false;
 }
 
 export function suppressQueuedNotification(

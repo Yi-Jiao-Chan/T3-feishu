@@ -1,4 +1,4 @@
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { DEFAULT_NOTIFICATION_TIMEZONE, validateNotificationTimezone } from './notifications.js';
 
@@ -32,11 +32,17 @@ function path(value: unknown, name: string): string {
   return resolve(p);
 }
 export function readSecret(filename: string): string {
-  const stat = statSync(filename);
-  if (!stat.isFile() || stat.mode & 0o077 || stat.size > 16384) throw new Error('Credential file must be private (0600), regular and bounded');
-  const value = readFileSync(filename, 'utf8').trim();
-  if (!value || /\s/.test(value)) throw new Error('Invalid credential file');
-  return value;
+  const flags = constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0);
+  const fd = openSync(filename, flags);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.mode & 0o077 || stat.size > 16384) throw new Error('Credential file must be private (0600), regular and bounded');
+    const value = readFileSync(fd, 'utf8').trim();
+    if (!value || /\s/.test(value)) throw new Error('Invalid credential file');
+    return value;
+  } finally {
+    closeSync(fd);
+  }
 }
 export function loadConfig(filename: string): Config {
   const raw = object(JSON.parse(readFileSync(filename, 'utf8')));
@@ -63,7 +69,7 @@ export function loadConfig(filename: string): Config {
   let contextWindowOverrides: Record<string, number> | undefined;
   if (raw.contextWindowOverrides !== undefined) {
     const entries = object(raw.contextWindowOverrides);
-    contextWindowOverrides = {};
+    contextWindowOverrides = Object.create(null) as Record<string, number>;
     for (const [key, value] of Object.entries(entries)) {
       const normalized = key.trim();
       const limit = Number(value);
@@ -80,7 +86,7 @@ export function loadConfig(filename: string): Config {
     notifications:{timezone},
     stateDirectory: path(raw.stateDirectory, 'stateDirectory'),
     discovery: { enabled: discovery.enabled !== false, projectIds: strings(discovery.projectIds), roots: strings(discovery.roots).map(p => path(p, 'discovery.roots')), providers: strings(discovery.providers) },
-    defaults: { projectId: typeof defaults.projectId === 'string' ? defaults.projectId : undefined, provider: String(defaults.provider ?? 'antigravity') },
+    defaults: { projectId: typeof defaults.projectId === 'string' ? defaults.projectId : undefined, provider: defaults.provider === undefined ? 'antigravity' : string(defaults.provider, 'defaults.provider') },
     ...(contextWindowOverrides ? { contextWindowOverrides } : {}),
     pollMs, maxAttachmentBytes,
   };

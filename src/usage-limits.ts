@@ -89,9 +89,12 @@ function shortWindowLabel(window: RawUsageWindow): string {
       if (window.windowDurationMins >= 60 && window.windowDurationMins % 60 === 0) {
         return `${window.windowDurationMins / 60}h`;
       }
+      if (window.windowDurationMins < 60) {
+        return `${window.windowDurationMins}m`;
+      }
+      return `${Math.floor(window.windowDurationMins / 60)}h${window.windowDurationMins % 60}m`;
     }
-    if (/-5h$/i.test(window.id)) return '5h';
-    return '5h';
+    return window.label || '5h';
   }
   return window.label || window.id;
 }

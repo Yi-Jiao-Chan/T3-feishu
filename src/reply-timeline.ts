@@ -95,7 +95,7 @@ export function replyPlacements(
         let toolCount=0;
         const prior=priorAnswer(entries,last,entry=>entry.kind==='answer'?entry.async||entry.text.length<180:
           entry.kind==='work'&&housekeeping.test(entry.tool??'')&&++toolCount<=4);
-        if(prior&&prior.phase===undefined&&prior.text.length>=terminal.text.length*1.5&&!shortNarration(prior.text)){
+        if(prior&&(prior.phase===undefined||prior.provisionalFinal)&&prior.text.length>=terminal.text.length*1.5&&!shortNarration(prior.text)){
           visible.add(prior.id);
         }
       }

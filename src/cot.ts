@@ -263,7 +263,9 @@ class Planner {
       return this.note(item.id, cursor, [title + ' · ' + toolLabels[status], item.input ? '执行内容：\n' + item.input : '', item.output ? '结果：\n' + item.output : ''].filter(Boolean).join('\n\n'), item.timestamp);
     }
 
-    const result = status === 'inProgress' ? undefined : JSON.stringify([status, title, item.input, item.output, item.exitCode]);
+    const result = status === 'inProgress' ? undefined : createHash('sha256')
+      .update(JSON.stringify([status, title, item.input ?? '', item.output ?? '', item.exitCode ?? null]))
+      .digest('hex').slice(0, 32);
     const moved = cursor.call !== undefined && cursor.call.segment !== this.state.segment;
     // Live title/input updates stay silent; the terminal result event carries
     // the final title (as a prefix) together with the input and outcome once.
@@ -308,6 +310,7 @@ class Planner {
         while (Buffer.byteLength(JSON.stringify(this.wire('TOOL_CALL_ARGS', { toolCallId, delta }, observed))) > eventByteLimit && budget > 0);
       }
       if (!this.emit('TOOL_CALL_ARGS', { toolCallId, delta }, observed, -1)) return false;
+      delete call.input;
       call.phase = 'args';
     }
     if (call.phase === 'args') {

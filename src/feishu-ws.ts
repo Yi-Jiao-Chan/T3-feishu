@@ -25,7 +25,8 @@ export function enableCardFrames(socket: WSClient, diagnostic: Diagnostic = () =
       typeof internal.sendMessage !== 'function') throw new Error('Unsupported Feishu WebSocket SDK');
   const original = internal.handleEventData.bind(socket);
   internal.handleEventData = async frame => {
-    const headers = Object.fromEntries(frame.headers.map(header => [header.key, header.value]));
+    const rawHeaders = Array.isArray(frame.headers) ? frame.headers : [];
+    const headers = Object.fromEntries(rawHeaders.map(header => [header.key, header.value]));
     if (headers.type !== 'card') {
       if (headers.type === 'event') diagnostic('feishu.event_frame');
       return original(frame);
@@ -33,8 +34,13 @@ export function enableCardFrames(socket: WSClient, diagnostic: Diagnostic = () =
     const started = Date.now();
     const response: { code: number; data?: string } = { code: 200 };
     try {
+      const sum = Number(headers.sum);
+      const seq = Number(headers.seq);
+      if (!Number.isInteger(sum) || sum < 1 || sum > 1024 || !Number.isInteger(seq) || seq < 0 || seq >= sum) {
+        throw new Error('Invalid card fragment metadata');
+      }
       const payload = internal.dataCache.mergeData({
-        message_id: headers.message_id ?? '', sum: Number(headers.sum), seq: Number(headers.seq),
+        message_id: headers.message_id ?? '', sum, seq,
         trace_id: headers.trace_id ?? '', data: frame.payload,
       });
       if (!payload) return; // ACK only the assembled callback, after durable intake.

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { readFileSync, writeFileSync, mkdirSync, chmodSync, unlinkSync, existsSync, realpathSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, unlinkSync, existsSync, realpathSync, openSync, closeSync, renameSync, constants } from 'node:fs';
 import { join, dirname, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -14,12 +14,29 @@ import { Bridge } from './bridge.js';
 import { errorCode } from './cards.js';
 import { runLocked } from './lock.js';
 
-function arg(name:string):string|undefined{const i=process.argv.indexOf(name);return i<0?undefined:process.argv[i+1]}
+function arg(name:string):string|undefined{
+  const i=process.argv.indexOf(name);
+  if(i<0)return undefined;
+  const next=process.argv[i+1];
+  return next&&!next.startsWith('--')?next:undefined;
+}
 const configPath=resolve(arg('--config')??process.env.T3_FEISHU_CONFIG??join(homedir(),'.config/t3-feishu/config.json'));
 const command=process.argv[2]??'help';
 const print=(value:unknown)=>console.log(JSON.stringify(value));
 const log=(event:string,detail?:Record<string,unknown>)=>print({time:new Date().toISOString(),event,...detail});
-function privateWrite(file:string,text:string):void{mkdirSync(dirname(file),{recursive:true,mode:0o700});writeFileSync(file,text,{mode:0o600});chmodSync(file,0o600)}
+function privateWrite(file:string,text:string):void{
+  const dir=dirname(file);
+  mkdirSync(dir,{recursive:true,mode:0o700});
+  const tmp=join(dir,`.${randomBytes(8).toString('hex')}.tmp`);
+  const flags=constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|(constants.O_NOFOLLOW??0);
+  const fd=openSync(tmp,flags,0o600);
+  try{
+    writeFileSync(fd,text,'utf8');
+  }finally{
+    closeSync(fd);
+  }
+  renameSync(tmp,file);
+}
 async function main():Promise<void>{
   if(command==='help'||command==='--help'){
     console.log('T3-feishu\n\nsetup --credentials <private env file> [--config <path>]\ndoctor [--config <path>]\nserve [--config <path>]\nstatus [--config <path>]\npair-code [--config <path>]\nservice install|uninstall [--config <path>]\n\nSupports T3 Code orchestration protocol 2. Node >=22.16 required.');return;
@@ -63,7 +80,12 @@ async function main():Promise<void>{
   if(command==='service'){
     if(process.platform!=='linux')throw new Error('Service installation requires Linux systemd');
     const file=join(homedir(),'.config/systemd/user/t3-feishu.service');
-    if(process.argv[3]==='uninstall'){execFileSync('systemctl',['--user','disable','--now','t3-feishu.service']);if(existsSync(file))unlinkSync(file);execFileSync('systemctl',['--user','daemon-reload']);return;}
+    if(process.argv[3]==='uninstall'){
+      try{execFileSync('systemctl',['--user','disable','--now','t3-feishu.service'])}catch{/* service may already be disabled or missing */}
+      if(existsSync(file))unlinkSync(file);
+      execFileSync('systemctl',['--user','daemon-reload']);
+      return;
+    }
     if(process.argv[3]!=='install')throw new Error('Specify service install or uninstall');
     const entry=fileURLToPath(import.meta.url);
     const quote=(s:string)=>'"'+s.replaceAll('%','%%').replaceAll('$','$$').replaceAll('\\','\\\\').replaceAll('"','\\"').replaceAll('\n','\\n').replaceAll('\r','\\r')+'"';
@@ -74,7 +96,8 @@ async function main():Promise<void>{
     execFileSync('systemctl',['--user','daemon-reload']);execFileSync('systemctl',['--user','enable','--now','t3-feishu.service']);print({installed:true});return;
   }
   const t3=new T3Client({origin:config.t3.origin,tokenFile:config.t3.tokenFile});
-  const feishu=new FeishuGateway({appId:config.feishu.appId,appSecret:readSecret(config.feishu.secretFile),domain:config.feishu.domain,allowBotMessages:!!config.feishu.allowedBots?.length},{diagnostic:log});
+  let onFatal:(()=>void)|undefined;
+  const feishu=new FeishuGateway({appId:config.feishu.appId,appSecret:readSecret(config.feishu.secretFile),domain:config.feishu.domain,allowBotMessages:!!config.feishu.allowedBots?.length},{diagnostic:log,onFatalError:()=>onFatal?.()});
   if(command==='doctor'){
     let ownerConfigured=!!config.feishu.ownerId;
     const stateFile=join(config.stateDirectory,'bridge.sqlite');
@@ -89,7 +112,9 @@ async function main():Promise<void>{
   const store=new Store(config.stateDirectory),bridge=new Bridge(config,store,t3,feishu,log);
   let shutdown:Promise<void>|undefined;
   const stop=()=>shutdown??=(async()=>{await bridge.stop();store.close();log('stopped')})();
-  process.on('SIGTERM',()=>{void stop().then(()=>process.exit(0))});process.on('SIGINT',()=>{void stop().then(()=>process.exit(0))});
+  const exitWith=(code:number)=>{void stop().catch(()=>{}).finally(()=>process.exit(code));};
+  onFatal=()=>exitWith(1);
+  process.on('SIGTERM',()=>exitWith(0));process.on('SIGINT',()=>exitWith(0));
   try{await bridge.start();log('ready',{paired:!!config.feishu.ownerId})}catch(e){await stop();throw e}
 }
 main().catch(error=>{console.error(JSON.stringify({event:'fatal',kind:errorCode(error)}));process.exitCode=1});

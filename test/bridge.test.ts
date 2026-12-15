@@ -855,9 +855,10 @@ test('reacts to a directly started subagent topic input without sending a queue 
   child.messages.push(message('direct-answer','assistant','It finished',{runId:run.id,replyPlacement:'answer'}));
   await f.bridge.tick();
   assert.deepEqual(findSent(f.feishu,'It finished')?.target,{chatId:chat,rootId:input.rootId});
-  assert.equal(f.feishu.reactions.length,1,'completion reaction waits for reply delivery');
+  assert.deepEqual(f.feishu.reactions,[
+    {messageId:input.id,emoji:'OnIt'},{messageId:input.id,removed:'reaction_1'},{messageId:input.id,emoji:'CheckMark'},
+  ]);
   await f.restart();
-  await f.bridge.tick();
   await f.bridge.tick();
   assert.deepEqual(f.feishu.reactions,[
     {messageId:input.id,emoji:'OnIt'},{messageId:input.id,removed:'reaction_1'},{messageId:input.id,emoji:'CheckMark'},
@@ -2361,4 +2362,55 @@ test('applies contextWindowOverrides by provider, alias, and provider:model spec
   const secondFooter = String(JSON.parse(second.message.content).body.elements.at(-1)?.content);
   // 210K / 256K = 82% -> red (4 filled blocks)
   assert.equal(secondFooter, "<font color='red'>▰▰▰▰</font><font color='grey'>▱</font> <font color='grey'>210K/256K</font>");
+});
+
+test('updates reaction to CheckMark for slash commands like /compact that complete without an assistant reply', async t => {
+  const f = fixture(t);
+  const snap = f.t3.active.get('main')!;
+  const input = incoming('om_compact_cmd', '/compact');
+  await f.bridge.accept(input);
+  await f.bridge.tick();
+  const { messageId } = f.t3.submissions[0]!.submission;
+  const run: QueueRun = {
+    id: 'compact-run', userMessageId: messageId, status: 'running',
+    position: 0, held: false, steerPending: false, freshContext: false,
+  };
+  snap.queueRuns = [run];
+  await f.bridge.tick();
+  assert.deepEqual(f.feishu.reactions, [{ messageId: input.id, emoji: 'OnIt' }]);
+
+  // /compact completes with no assistant chat message.
+  run.status = 'completed';
+  await f.bridge.tick();
+  assert.deepEqual(f.feishu.reactions, [
+    { messageId: input.id, emoji: 'OnIt' },
+    { messageId: input.id, removed: 'reaction_1' },
+    { messageId: input.id, emoji: 'CheckMark' },
+  ]);
+});
+
+test('recovers from changing reaction state when Feishu has no existing reaction', async t => {
+  const f = fixture(t);
+  const snap = f.t3.active.get('main')!;
+  const input = incoming('om_stuck_reaction', '/compact');
+  await f.bridge.accept(input);
+  await f.bridge.tick();
+  const { messageId } = f.t3.submissions[0]!.submission;
+  const run: QueueRun = {
+    id: 'recover-run', userMessageId: messageId, status: 'completed',
+    position: 0, held: false, steerPending: false, freshContext: false,
+  };
+  snap.queueRuns = [run];
+
+  // Simulate an earlier addReaction failure that left changing: true with no reaction on Feishu.
+  f.store.setMeta(`queueReaction:${input.id}`, JSON.stringify({
+    changing: true, pendingEmoji: 'OnIt', retryReadAt: 0,
+  }));
+  f.feishu.findReaction = async () => undefined;
+
+  await f.bridge.tick();
+  assert.deepEqual(f.feishu.reactions, [{ messageId: input.id, emoji: 'CheckMark' }]);
+  const saved = JSON.parse(f.store.meta(`queueReaction:${input.id}`)!) as { changing?: boolean; emoji: string };
+  assert.equal(saved.changing, undefined);
+  assert.equal(saved.emoji, 'CheckMark');
 });

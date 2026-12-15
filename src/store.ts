@@ -33,6 +33,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS cot_items(stream_key TEXT NOT NULL,item_id TEXT NOT NULL,position INTEGER NOT NULL,payload TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(stream_key,item_id));
       CREATE INDEX IF NOT EXISTS cot_items_stream_pos ON cot_items(stream_key, position);
       CREATE TABLE IF NOT EXISTS thread_turn_usage(thread_id TEXT NOT NULL,turn_id TEXT NOT NULL,input_tokens INTEGER NOT NULL DEFAULT 0,output_tokens INTEGER NOT NULL DEFAULT 0,cached_input_tokens INTEGER NOT NULL DEFAULT 0,cache_creation_tokens INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(thread_id,turn_id));
+      CREATE INDEX IF NOT EXISTS outbox_chat_key_idx ON outbox(chat_id, key);
+      CREATE INDEX IF NOT EXISTS inbox_pending_idx ON inbox(state, created_at) WHERE state IN ('pending','unknown');
+      CREATE INDEX IF NOT EXISTS actions_thread_req_idx ON actions(thread_id, request_id);
+      CREATE INDEX IF NOT EXISTS actions_expires_idx ON actions(expires_at);
     `);
     if(!this.db.prepare('PRAGMA table_info(bindings)').all().some(row=>row.name==='subagent_parent_id')){
       this.db.exec('ALTER TABLE bindings ADD COLUMN subagent_parent_id TEXT');
@@ -43,6 +47,8 @@ export class Store {
     if(!outboxColumns.includes('cot_key'))this.db.exec('ALTER TABLE outbox ADD COLUMN cot_key TEXT');
     if(!outboxColumns.includes('after_key'))this.db.exec('ALTER TABLE outbox ADD COLUMN after_key TEXT');
     if(!outboxColumns.includes('reply_to_after'))this.db.exec('ALTER TABLE outbox ADD COLUMN reply_to_after INTEGER NOT NULL DEFAULT 0');
+    this.db.exec("CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox(state, retry_at) WHERE state IN ('pending','unknown')");
+    this.db.exec("CREATE INDEX IF NOT EXISTS cot_streams_ready_idx ON cot_streams(state, created_at) WHERE state='ready'");
     // In-flight effects survive process death as uncertain, never as unsent.
     this.db.exec("UPDATE inbox SET state='unknown' WHERE state='dispatching'; UPDATE outbox SET state='unknown' WHERE state='sending'; UPDATE groups SET state='unknown' WHERE state='creating'; UPDATE cot_streams SET state='unknown' WHERE state='dispatching'");
     if (!this.meta('discoverySince')) this.setMeta('discoverySince', new Date().toISOString());
@@ -126,7 +132,7 @@ export class Store {
       ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,hash=excluded.hash,
       cot_key=COALESCE(excluded.cot_key,outbox.cot_key),after_key=COALESCE(excluded.after_key,outbox.after_key),
       reply_to_after=CASE WHEN excluded.reply_to_after=1 THEN 1 ELSE outbox.reply_to_after END,
-      state=CASE WHEN outbox.hash=excluded.hash THEN outbox.state WHEN outbox.message_id IS NOT NULL THEN 'pending' ELSE outbox.state END`).run(key, target.chatId, target.rootId ?? '', payload, hash, randomUUID(), new Date().toISOString(),cotKey??null,afterKey??null,replyToAfter?1:0);
+      state=CASE WHEN outbox.hash=excluded.hash OR outbox.state='sending' THEN outbox.state WHEN outbox.message_id IS NOT NULL THEN 'pending' ELSE outbox.state END`).run(key, target.chatId, target.rootId ?? '', payload, hash, randomUUID(), new Date().toISOString(),cotKey??null,afterKey??null,replyToAfter?1:0);
   }
   deliveries(): Delivery[] {
     this.db.prepare("UPDATE outbox SET state='needs-review' WHERE state='unknown' AND message_id IS NULL AND first_attempt_at>0 AND first_attempt_at<?").run(Date.now()-50*60000);
@@ -145,6 +151,16 @@ export class Store {
       .run(row.attempt_payload,row.attempt_hash,Date.now(),row.key);
   }
   deliveredId(key: string): string | undefined { return (this.db.prepare('SELECT message_id FROM outbox WHERE key=?').get(key) as {message_id?: string} | undefined)?.message_id; }
+  hasOutbox(key: string): boolean { return Boolean(this.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key)); }
+  hasPendingWork(now = Date.now()): boolean {
+    if (this.db.prepare("SELECT 1 FROM inbox WHERE state IN ('pending','unknown') LIMIT 1").get()) return true;
+    if (this.db.prepare("SELECT 1 FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? LIMIT 1").get(now)) return true;
+    if (this.db.prepare("SELECT 1 FROM cot_streams WHERE state='ready' LIMIT 1").get()) return true;
+    return false;
+  }
+  pruneExpired(now = Date.now()): void {
+    this.db.prepare('DELETE FROM actions WHERE expires_at<?').run(new Date(now).toISOString());
+  }
   action(threadId: string, chatId: string, requestId: string, payload: unknown): string {
     const json = JSON.stringify(payload), token = stableId('action', threadId, chatId, requestId, json);
     // A still-pending request keeps its card usable; resolved requests are checked again on click.
@@ -193,6 +209,7 @@ export class Store {
   }
   status(): Record<string, unknown> {
     const count = (table:string) => this.db.prepare(`SELECT state,COUNT(*) AS count FROM ${table} GROUP BY state`).all();
-    return {bindings:this.bindings().length, inbox:count('inbox'), outbox:count('outbox'), groups:count('groups'), cot:count('cot_streams')};
+    const bindings = Number((this.db.prepare('SELECT COUNT(*) AS count FROM bindings').get() as { count: number } | undefined)?.count ?? 0);
+    return {bindings, inbox:count('inbox'), outbox:count('outbox'), groups:count('groups'), cot:count('cot_streams')};
   }
 }
