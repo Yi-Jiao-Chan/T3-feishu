@@ -110,8 +110,12 @@ function buildFusionCFooter(
     ? turn
     : (totals && totals.inputTokens > 0 && ((totals.cachedInputTokens ?? 0) > 0 || (totals.cacheCreationTokens ?? 0) > 0) ? totals : undefined);
   if (cacheSource) {
-    const pct = Math.min(100, Math.floor((cacheSource.cachedInputTokens ?? 0) * 100 / cacheSource.inputTokens));
-    cache = { percent: pct, ...(pct < 50 ? { color: 'red' as const } : pct < 80 ? { color: 'orange' as const } : {}) };
+    if ((cacheSource.cachedInputTokens ?? 0) === 0 && (cacheSource.cacheCreationTokens ?? 0) > 0) {
+      cache = { percent: 0, label: '写入缓存', color: 'grey' };
+    } else {
+      const pct = Math.min(100, Math.floor((cacheSource.cachedInputTokens ?? 0) * 100 / cacheSource.inputTokens));
+      cache = { percent: pct, ...(pct < 50 ? { color: 'red' as const } : pct < 80 ? { color: 'orange' as const } : {}) };
+    }
   }
 
   const quotas: NonNullable<ReplyFooterLayout['quotas']> = [];

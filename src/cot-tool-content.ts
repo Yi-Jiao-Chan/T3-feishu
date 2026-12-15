@@ -15,6 +15,7 @@ function code(text: string): string {
 export function toolContent(item: CotItem, prefix: string, fits: (content: string) => boolean): string {
   const input = item.input ?? '', output = item.output ?? '';
   const inLength = Array.from(input).length, outLength = Array.from(output).length;
+  const outputClip = item.status === 'failed' || (item.exitCode !== undefined && item.exitCode !== 0) ? { tailHeavy: true } : undefined;
   const build = (budget: number) => {
     let inCount = Math.min(inLength, budget), outCount = 0;
     if (outLength) {
@@ -22,7 +23,7 @@ export function toolContent(item: CotItem, prefix: string, fits: (content: strin
       outCount = Math.min(outLength, budget - inCount);
       inCount = Math.min(inLength, budget - outCount);
     }
-    return [prefix, input ? '执行内容：\n' + code(clipPreview(input, inCount)) : '', output ? '结果：\n' + code(clipPreview(output, outCount)) : ''].filter(Boolean).join('\n\n');
+    return [prefix, input ? '执行内容：\n' + code(clipPreview(input, inCount)) : '', output ? '结果：\n' + code(clipPreview(output, outCount, outputClip)) : ''].filter(Boolean).join('\n\n');
   };
   let lo = 0, hi = inLength + outLength;
   const full = build(hi);

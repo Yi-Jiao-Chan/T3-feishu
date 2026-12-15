@@ -205,7 +205,7 @@ function parseBody(text:string):{source:string;blocks:Block[]} {
 }
 
 export const MAX_CARD_REQUEST_BYTES=29_000;
-const PREVIEW_REQUEST_BYTES=8_000;
+const PREVIEW_REQUEST_BYTES=16_000;
 const MAX_PAGES=4;
 export function paginateBody(text:string,measure:(elements:Json[],first:boolean)=>number,complete:boolean):{pages:Json[][];overflow:boolean} {
   // Each unit is one block, one code line, or one table row. Rendering any

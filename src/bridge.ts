@@ -307,11 +307,11 @@ export class Bridge {
     try { return (JSON.parse(action.payload) as { new?: { rootId?: string } }).new?.rootId || undefined; }
     catch { return undefined; }
   }
-  private async processInboxRow(row: Inbox, threads: ThreadInfo[]): Promise<void> {
+  private async processInboxRow(row: Inbox, getThreads: () => Promise<ThreadInfo[]>): Promise<void> {
     const event = JSON.parse(row.payload) as Incoming | CardClick;
     if (!this.authorized(event)) { this.store.state(row.id, 'ignored'); return; }
     try {
-      if (row.kind === 'message') await handleMessage(this.ctx, row, threads); else await handleClick(this.ctx, row);
+      if (row.kind === 'message') await handleMessage(this.ctx, row, getThreads); else await handleClick(this.ctx, row);
       const resolved = this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state;
       if (resolved === 'done' && this.store.hasOutbox(`error:${row.id}`)) {
         if (row.kind === 'message') {
@@ -346,7 +346,8 @@ export class Bridge {
   private async fullRound(skipSettled = false): Promise<void> {
     const threads = await this.t3.threads();
     if (this.config.discovery.enabled && this.config.feishu.ownerId) { try { await discover(this.ctx, threads); } catch (e) { this.log('discovery.deferred', { kind: errorCode(e) }); } }
-    for (const row of this.store.pending()) await this.processInboxRow(row, threads);
+    const getThreads = async () => threads;
+    for (const row of this.store.pending()) await this.processInboxRow(row, getThreads);
     await discoverDesktopSides(this.ctx, threads);
     // 已归档会话不会再变化：连同以其为父会话的子任务绑定一起跳过；
     // 定时兜底对账同时跳过已 settled 且当前非活跃的旧会话，若重新活跃仍由 onChange(threadId) 唤醒。
@@ -366,20 +367,19 @@ export class Bridge {
     const dirty = new Set(this.dirtyThreads); this.dirtyThreads.clear();
     const pending = this.store.pending();
     let threads: ThreadInfo[] | undefined;
-    if (pending.length || doShell) {
+    const getThreads = async () => (threads ??= await this.t3.threads());
+    if (doShell) {
       threads = await this.t3.threads();
-      if (doShell) {
-        this.lastShellSyncAt = Date.now();
-        if (this.config.discovery.enabled && this.config.feishu.ownerId) {
-          try { await discover(this.ctx, threads); } catch (e) { this.log('discovery.deferred', { kind: errorCode(e) }); }
-        }
-        await discoverDesktopSides(this.ctx, threads);
+      this.lastShellSyncAt = Date.now();
+      if (this.config.discovery.enabled && this.config.feishu.ownerId) {
+        try { await discover(this.ctx, threads); } catch (e) { this.log('discovery.deferred', { kind: errorCode(e) }); }
       }
-      for (const row of pending) {
-        await this.processInboxRow(row, threads);
-        const handled = this.store.db.prepare('SELECT thread_id FROM inbox WHERE id=?').get(row.id) as { thread_id: string | null } | undefined;
-        if (handled?.thread_id) dirty.add(handled.thread_id);
-      }
+      await discoverDesktopSides(this.ctx, threads);
+    }
+    for (const row of pending) {
+      await this.processInboxRow(row, getThreads);
+      const handled = this.store.db.prepare('SELECT thread_id FROM inbox WHERE id=?').get(row.id) as { thread_id: string | null } | undefined;
+      if (handled?.thread_id) dirty.add(handled.thread_id);
     }
     for (const threadId of dirty) {
       const binding = this.store.binding(threadId);
@@ -510,7 +510,7 @@ export class Bridge {
       const willStageBody = message.id !== rootInputId && !commentary.has(message.id) && !(message.replyPlacement === 'pending' && !old);
       const legacyLayout = typeof old === 'string' && old < bodyLayoutSince;
       const embedInCard = willStageBody && !legacyLayout;
-      const { topImages, cardImages, cardFiles, deferredOutbox } = await syncMessageMedia(this.ctx, binding, target, message, embedInCard);
+      const { topImages, cardImages, cardFiles, failedVisuals, deferredOutbox } = await syncMessageMedia(this.ctx, binding, target, message, embedInCard);
       if (willStageBody) {
         const input = message.role === 'user';
         const run = message.runId ? replyRuns.get(message.runId) : undefined;
@@ -526,8 +526,8 @@ export class Bridge {
         } else {
           // 已完成且已投递过的正文，内容、附件和 footer 未变时跳过重复的分页、
           // Markdown AST 解析与字节测量；有变化则重算并刷新签名缓存。
-          const bodyAttachments = topImages.length || cardImages.length || cardFiles.length
-            ? { topImages, images: cardImages, files: cardFiles, filesInThread: !target.rootId } : undefined;
+          const bodyAttachments = topImages.length || cardImages.length || cardFiles.length || failedVisuals.length
+            ? { topImages, images: cardImages, files: cardFiles, failedVisuals, filesInThread: !target.rootId } : undefined;
           const stable = Boolean(input || message.complete) && Boolean(existingMirror.get(`${key}:0`));
           const sig = stable ? stableId('body-stage', JSON.stringify([message.text, label, footer, cotKey ?? '', bodyAttachments ?? null])) : undefined;
           if (sig === undefined || this.bodyStageCache.get(key) !== sig) {
@@ -607,13 +607,15 @@ export class Bridge {
   private async stageBody(
     key: string, target: Target, text: string, complete: boolean, label: string,
     footer: Partial<ReplyFooter>, cotKey?: string,
-    attachments?: { topImages: CardImage[]; images: CardImage[]; files: string[]; filesInThread: boolean },
+    attachments?: { topImages: CardImage[]; images: CardImage[]; files: string[]; failedVisuals?: string[]; filesInThread: boolean },
   ): Promise<void> {
-    const build = (elements: Json[], first: boolean, last: boolean) => card(label, '', [], undefined, {
-      ...footer, mention: first ? footer.mention : undefined, bodyElements: elements,
+    const build = (elements: Json[], first: boolean, last: boolean, pageInfo?: { index: number; total: number }) => card(label, '', [], undefined, {
+      ...(last ? footer : { source: footer.source, pageNote: pageInfo ? `第 ${pageInfo.index + 1} / ${pageInfo.total} 页 · 续见下条` : undefined }),
+      mention: first ? footer.mention : undefined, bodyElements: elements,
       ...(first && attachments?.topImages.length ? { topImages: attachments.topImages } : {}),
       ...(last && attachments?.images.length ? { images: attachments.images } : {}),
       ...(last && attachments?.files.length ? { files: attachments.files, filesInThread: attachments.filesInThread } : {}),
+      ...(last && attachments?.failedVisuals?.length ? { failedVisuals: attachments.failedVisuals } : {}),
     });
     const measure = (elements: Json[], first: boolean) => Buffer.byteLength(JSON.stringify(
       feishuSendBody(target, build(elements, first, true), '00000000-0000-4000-8000-000000000000'),
@@ -625,8 +627,10 @@ export class Bridge {
         complete ? '正文预览 · 完整内容请在 T3 查看。' : '正文预览 · 将在本轮结束后同步完整内容。';
       pages[0]!.push(markdown(note, 'notation'));
     }
+    const multiPage = pages.length > 1;
     for (const [index, elements] of pages.entries()) {
-      this.store.stage(`${key}:${index}`, target, build(elements, index === 0, index === pages.length - 1), cotKey,
+      const pageInfo = multiPage ? { index, total: pages.length } : undefined;
+      this.store.stage(`${key}:${index}`, target, build(elements, index === 0, index === pages.length - 1, pageInfo), cotKey,
         index > 0 ? `${key}:${index - 1}` : undefined);
     }
     if (file) this.store.stage(`${key}:full-markdown`, target, file, cotKey, `${key}:0`);

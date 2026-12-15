@@ -2544,3 +2544,124 @@ test('handleClick recovers pending operation and sends feedback cards on expired
   f.t3.respond = origRespond;
   assert(findSent(f.feishu, 'T3 或飞书拒绝了这次卡片操作'));
 });
+
+test('round 2 UX: cache write label, /new project name match, single-question /answer, rich /status, multi-page footer dedup, failed visual placeholder, and lazy threads', async t => {
+  const f = fixture(t);
+  const snap = f.t3.active.get('main')!;
+
+  // 1. First cache write renders grey 写入缓存 instead of red 缓存 0%.
+  snap.messages.push(message('cache-write', 'assistant', '首次写入缓存回复', {
+    runId: 'run-cache-write',
+    providerLabel: 'Claude Code',
+    model: 'claude-sonnet-4',
+    effort: 'high',
+    contextWindow: { usedTokens: 40_000, maxTokens: 200_000 },
+    turnMetrics: {
+      turnId: 'turn-cw',
+      durationMs: 2500,
+      turnUsage: { inputTokens: 10_000, outputTokens: 500, cachedInputTokens: 0, cacheCreationTokens: 8_000 },
+    },
+  }));
+  await f.bridge.tick();
+  const cacheCard = findSent(f.feishu, '首次写入缓存回复')!;
+  assert(cacheCard.message.content.includes("<font color='grey'>写入缓存</font>"), 'first cache write should show grey 写入缓存');
+  assert(!cacheCard.message.content.includes('缓存 0%'), 'first cache write must not show red 缓存 0%');
+
+  // 2. /new matches project name case-insensitively when unique and strips it from firstInput.
+  f.t3.choices.projects.push({ id: 'project-two', name: 'AlphaApp' });
+  await f.bridge.accept({ ...incoming('new-by-name', '/new alphaapp 修复登录'), isPrivate: false, mentioned: true, chatId: 'oc_name_match' });
+  await f.bridge.tick();
+  const nameCard = findSent(f.feishu, '新建 T3 会话')!;
+  const nameForm = JSON.parse(nameCard.message.content).body.elements.find((e: { tag?: string }) => e.tag === 'form').elements as { name?: string; initial_index?: number; default_value?: string }[];
+  assert.equal(nameForm.find(e => e.name === 'q0')?.initial_index, 1, '/new should preselect uniquely matched project name');
+  assert.equal(nameForm.find(e => e.name === 'q3')?.default_value, '修复登录', '/new should strip matched project name from firstInput');
+
+  // 3. Single pending question allows /answer <回答> without ID.
+  snap.requests.push({
+    id: 'req-q-only',
+    kind: 'question',
+    title: '选择方案',
+    questions: [{ id: 'plan', text: '选哪个方案？', options: ['方案 A', '方案 B'], multiple: false }],
+    decisions: [],
+    raw: {},
+  });
+  await f.bridge.accept(incoming('om_answer_short', '/answer 方案 A'));
+  await f.bridge.tick();
+  assert.deepEqual(
+    f.t3.responses.at(-1),
+    { threadId: 'main', requestId: 'req-q-only', answers: { plan: ['方案 A'] } },
+    'single pending question should accept /answer without request ID',
+  );
+  snap.requests.length = 0;
+
+  // 4. /status includes title, state, model/effort, queued, approvals/questions, active subagents, and context %.
+  snap.activeRunId = 'run-active';
+  snap.queueRuns = [{ id: 'q1', userMessageId: 'u1', status: 'queued', position: 1, held: false, steerPending: false, freshContext: false }];
+  snap.requests.push(
+    structuredClone(approval),
+    { id: 'req-q2', kind: 'question', title: '确认', questions: [{ id: 'q', text: '确认？', options: [], multiple: false }], decisions: [], raw: {} },
+  );
+  snap.subagents = [
+    { id: 'sa1', title: '子任务', status: 'running', updatedAt: new Date().toISOString() },
+    { id: 'sa2', title: '已完成子任务', status: 'completed', updatedAt: new Date().toISOString() },
+  ];
+  await f.bridge.accept(incoming('om_status_rich', '/status'));
+  await f.bridge.tick();
+  const statusCard = findSent(f.feishu, '活跃子 Agent 1')!;
+  assert.ok(statusCard, '/status should report active subagent count');
+  assert(statusCard.message.content.includes(snap.thread.title), '/status should include thread title');
+  assert(statusCard.message.content.includes('运行中'), '/status should show running state');
+  assert(statusCard.message.content.includes('排队 1'), '/status should show queued count');
+  assert(statusCard.message.content.includes('审批 1') && statusCard.message.content.includes('问答 1'), '/status should split approval and question counts');
+  assert(statusCard.message.content.includes('Claude Code · claude-sonnet-4 (High)'), '/status should show latest model and effort');
+  assert(statusCard.message.content.includes('20%'), '/status should include context usage percentage');
+  snap.activeRunId = undefined;
+  snap.queueRuns = [];
+  snap.requests.length = 0;
+  snap.subagents = [];
+
+  // 5. Multi-page reply renders page note on non-final pages (with mention on page 1) and full footer only on final page.
+  await f.bridge.accept(incoming('om_multi_origin', '发一条多页任务'));
+  await f.bridge.tick();
+  const multiOriginId = f.t3.submissions.at(-1)!.submission.messageId;
+  const longCode = ['```ts', ...Array.from({ length: 175 }, (_, i) => `// line ${i} ${'🙂'.repeat(60)}`), '```'].join('\n');
+  snap.messages.push(message('multi-footer', 'assistant', longCode, {
+    runId: 'run-multi',
+    providerLabel: 'Agy',
+    model: 'Gemini 4 Neon',
+    turnMetrics: { turnId: 'turn-multi', durationMs: 4000 },
+  }));
+  snap.queueRuns = [{ id: 'run-multi', userMessageId: multiOriginId, status: 'completed', position: 0, held: false, steerPending: false, freshContext: false }];
+  await f.bridge.tick();
+  const page0Id = f.store.deliveredId('message:main:multi-footer:0')!;
+  const page1Id = f.store.deliveredId('message:main:multi-footer:1')!;
+  assert.ok(page0Id && page1Id, 'long reply should paginate into multiple pages');
+  const page0Content = [...f.feishu.sent.values()].find(s => s.id === page0Id)!.message.content;
+  const page1Content = [...f.feishu.sent.values()].find(s => s.id === page1Id)!.message.content;
+  assert(page0Content.includes('第 1 / 2 页 · 续见下条'), 'first page should show lightweight page note');
+  assert(!page0Content.includes('Gemini 4 Neon'), 'non-final page should omit full model footer');
+  assert(page0Content.includes(`<at id=\\"${owner}\\"></at>`), 'first page should retain owner mention');
+  assert(page1Content.includes('Gemini 4 Neon'), 'final page should render full model footer');
+  assert(!page1Content.includes('续见下条'), 'final page should not show continuation page note');
+
+  // 6. Failed renderedVisuals attach a grey placeholder note instead of dropping silently.
+  snap.messages.push(message('visual-fail', 'assistant', '请看图表', {
+    renderedVisuals: [{ id: 'vis-missing', title: '营收趋势图', pngPath: '/nonexistent/missing-chart.png' }],
+  }));
+  await f.bridge.tick();
+  const visualCard = findSent(f.feishu, '请看图表')!;
+  assert(visualCard.message.content.includes('可视化「营收趋势图」暂未同步，请在 T3 查看'), 'failed visual should render placeholder note');
+
+  // 7. incrementalRound lazily skips t3.threads() for ordinary bound messages, but loads it for /sessions.
+  let threadsCalls = 0;
+  const origThreads = f.t3.threads.bind(f.t3);
+  f.t3.threads = async () => { threadsCalls++; return origThreads(); };
+  await f.bridge.accept(incoming('om_lazy_ordinary', '普通消息不需要 threads'));
+  await (f.bridge as unknown as { incrementalRound(doShell?: boolean): Promise<void> }).incrementalRound(false);
+  assert.equal(threadsCalls, 0, 'ordinary bound message in incrementalRound should not call t3.threads()');
+
+  await f.bridge.accept(incoming('om_lazy_sessions', '/sessions'));
+  await (f.bridge as unknown as { incrementalRound(doShell?: boolean): Promise<void> }).incrementalRound(false);
+  assert.equal(threadsCalls, 1, '/sessions command should lazily call t3.threads() once');
+  f.t3.threads = origThreads;
+});

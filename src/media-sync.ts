@@ -25,6 +25,7 @@ export type SyncedMessageMedia = {
   topImages: CardImage[];
   cardImages: CardImage[];
   cardFiles: string[];
+  failedVisuals: string[];
   deferredOutbox: DeferredOutboxItem[];
 };
 
@@ -67,6 +68,7 @@ export async function syncMessageMedia(
   const topImages: CardImage[] = [];
   const cardImages: CardImage[] = [];
   const cardFiles: string[] = [];
+  const failedVisuals: string[] = [];
   const deferredOutbox: DeferredOutboxItem[] = [];
 
   for (const visual of message.renderedVisuals ?? []) {
@@ -120,10 +122,12 @@ export async function syncMessageMedia(
       } else {
         ctx.store.setMeta(`attachmentRetry:${attKey}`, String(Date.now() + 300000));
         if (lastErr) ctx.log('attachment.deferred', errorFields(lastErr));
-        continue;
       }
     }
-    if (!cached) continue;
+    if (!cached) {
+      failedVisuals.push((visual.title || '未命名可视化').slice(0, 80));
+      continue;
+    }
     const record = JSON.parse(cached) as PlatformMessage;
     if (record.type === 'image' && embedInCard) {
       const imageKey = (JSON.parse(record.content) as { image_key?: string }).image_key;
@@ -182,7 +186,7 @@ export async function syncMessageMedia(
     deferredOutbox.push({ key: outboxKey, record, replyInCardThread: false });
   }
 
-  return { topImages, cardImages, cardFiles, deferredOutbox };
+  return { topImages, cardImages, cardFiles, failedVisuals, deferredOutbox };
 }
 
 export async function fullBodyFile(

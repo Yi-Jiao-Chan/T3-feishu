@@ -391,3 +391,52 @@ test('maskEmails preserves package version specifiers and multi_select_static om
   assert(!('initial_index' in multi));
   assert.equal(single.initial_index, 1);
 });
+
+test('renders streaming status badge, cache write label, page note and failed visual placeholder', () => {
+  const streamingCard = render('T3 正在回复', '部分内容', [], undefined, {
+    footerLayout: {
+      identity: 'Agy · Gemini 4 Neon',
+      effort: 'High',
+      perf: [],
+    },
+  });
+  assert.equal(
+    streamingCard.body.elements.at(-1).content,
+    "<text_tag color='indigo'>Agy · Gemini 4 Neon</text_tag> <font color='grey'>High</font> <font color='blue'>生成中…</font>",
+    'streaming card should append blue 生成中… badge on footer line 1',
+  );
+
+  const doneCard = render('T3 回复', '完整内容', [], undefined, {
+    footerLayout: {
+      identity: 'Agy · Gemini 4 Neon',
+      effort: 'High',
+      perf: ['首字 1.2s', '耗时 5s'],
+      cache: { percent: 0, label: '写入缓存', color: 'grey' },
+    },
+  });
+  assert(!doneCard.body.elements.at(-2).content.includes('生成中…'), 'completed card must not show 生成中…');
+  assert.equal(
+    doneCard.body.elements.at(-1).content,
+    "<font color='grey'>写入缓存</font>",
+    'cache write label should render in grey instead of red 0%',
+  );
+
+  const firstPage = render('T3 回复', '第一页', [], undefined, {
+    pageNote: '第 1 / 2 页 · 续见下条',
+    mention: 'ou_owner',
+  });
+  assert.equal(
+    firstPage.body.elements.at(-1).content,
+    "<font color='grey'>第 1 / 2 页 · 续见下条 · </font><at id=\"ou_owner\"></at>",
+    'non-final page should render lightweight page note with mention intact',
+  );
+
+  const visualFallback = render('T3 回复', '分析完成', [], undefined, {
+    failedVisuals: ['架构图'],
+  });
+  assert(
+    visualFallback.body.elements.some((el: { content?: string }) =>
+      typeof el.content === 'string' && el.content.includes("<font color='grey'>可视化「架构图」暂未同步，请在 T3 查看</font>")),
+    'failed visuals should render grey placeholder note',
+  );
+});

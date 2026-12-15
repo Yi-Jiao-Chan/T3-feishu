@@ -245,3 +245,19 @@ test('rollover reserves enough hard-budget slots for every simultaneously open e
   assert.equal(all.at(-1)!.event_type, 'RUN_FINISHED');
   assertClock(all);
 });
+
+test('RUN_ERROR includes redacted brief title of the last failed tool when present', () => {
+  const withFailedTools = drain(document([
+    { ...tool('t1', 'failed'), title: '执行：npm run build' },
+    { ...tool('t2', 'failed'), title: '执行：curl -H "Authorization: Bearer secret_token_12345" https://api.example.com' },
+  ], 'failed'));
+  const errEvent = bodies(withFailedTools.events, 'RUN_ERROR')[0];
+  assert.ok(errEvent, 'RUN_ERROR event should be emitted');
+  assert.equal(errEvent.code, 'NATIVE_TURN_FAILED', 'error code should stay NATIVE_TURN_FAILED');
+  assert.match(String(errEvent.message), /^本轮执行失败（执行：curl -H "Authorization: Bearer \[敏感内容已省略\]"/, 'RUN_ERROR should include redacted last failed tool title');
+  assert(!String(errEvent.message).includes('secret_token_12345'), 'RUN_ERROR must redact credentials in tool title');
+
+  const withoutFailedTool = drain(document([tool('t1', 'completed')], 'failed'));
+  const fallbackErr = bodies(withoutFailedTool.events, 'RUN_ERROR')[0];
+  assert.equal(fallbackErr?.message, '本轮执行失败，请在 T3 查看详情。', 'RUN_ERROR without failed tool should keep default message');
+});

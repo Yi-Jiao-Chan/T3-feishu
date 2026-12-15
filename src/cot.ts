@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { CotDocument, CotEvent, CotItem } from './types.js';
 import { toolContent } from './cot-tool-content.js';
-import { clipPreview } from './tool-preview.js';
+import { clipPreview, publicToolText } from './tool-preview.js';
 
 const batchLimit = 50;
 const eventByteLimit = 4096;
@@ -327,6 +327,15 @@ class Planner {
   }
 }
 
+function failureMessage(doc: CotDocument): string {
+  const lastFailed = [...doc.items].reverse().find(item => item.kind === 'tool' && item.status === 'failed');
+  const rawTitle = lastFailed?.title ? publicToolText(lastFailed.title).replace(/\s+/gu, ' ').trim() : '';
+  if (!rawTitle) return '本轮执行失败，请在 T3 查看详情。';
+  const chars = Array.from(rawTitle);
+  const brief = chars.length > 80 ? `${chars.slice(0, 79).join('')}…` : rawTitle;
+  return `本轮执行失败（${brief}），请在 T3 查看详情。`;
+}
+
 export function planCot(doc: CotDocument, confirmed: CotState | undefined, now: number): CotBatch {
   const state = stateFor(doc, confirmed);
   const p = new Planner(doc, state, now);
@@ -362,7 +371,7 @@ export function planCot(doc: CotDocument, confirmed: CotState | undefined, now: 
   }
   const failed = doc.status === 'failed';
   const content = failed
-    ? { message: '本轮执行失败，请在 T3 查看详情。', code: 'NATIVE_TURN_FAILED' }
+    ? { message: failureMessage(doc), code: 'NATIVE_TURN_FAILED' }
     : p.runContent(doc.status === 'interrupted' ? 'interrupted' : 'done');
   if (!p.emit(failed ? 'RUN_ERROR' : 'RUN_FINISHED', content, now)) return p.batch();
   state.finished = true;

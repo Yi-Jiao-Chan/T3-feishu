@@ -63,17 +63,19 @@ export interface ReplyFooterLayout {
   effort?: string;
   perf: string[];
   context?: { text: string; bar?: FooterProgressBar };
-  cache?: { percent: number; color?: 'orange' | 'red' };
+  cache?: { percent: number; color?: 'grey' | 'orange' | 'red'; label?: string };
   quotas?: { label: string; percent: number; bar: FooterProgressBar; reset?: string }[];
 }
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
   model?: string; effort?: string; context?: string; footerTags?: FooterTag[]; footerMetrics?: FooterMetricItem[]; footerQuotas?: FooterQuotaItem[]; footerLayout?: ReplyFooterLayout; metrics?: string; mention?: string;
   bodyElements?: Json[];
+  pageNote?: string;
   topImages?: CardImage[];
   images?: CardImage[];
   files?: string[];
   filesInThread?: boolean;
+  failedVisuals?: string[];
 };
 type CardButton = { label: string; token: string };
 
@@ -348,6 +350,7 @@ function imageElements(images: CardImage[]): Json[] {
 
 export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
   const reply = title === 'T3 回复' || title === 'Agy / T3 回复' || title === 'T3 正在回复';
+  const streaming = title === 'T3 正在回复';
   const input = title === '用户消息';
   const sideChat = title === 'T3 侧聊';
   const progress = title === '执行进度';
@@ -376,7 +379,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       const color = label.startsWith('侧聊回传') ? 'purple' : 'wathet';
       elements.push({ tag: 'markdown', content: `<text_tag color='${color}'>${safe(label)}</text_tag>`, margin: '0px' });
     }
-    const hasAttachments = Boolean(options.topImages?.length || options.images?.length || options.files?.length);
+    const hasAttachments = Boolean(options.topImages?.length || options.images?.length || options.files?.length || options.failedVisuals?.length);
     if (options.topImages?.length) elements.push(...imageElements(options.topImages));
     const bodyNodes = reply || input
       ? (options.bodyElements?.length ? options.bodyElements : (text || !hasAttachments ? markdownBody(body) : []))
@@ -388,6 +391,12 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       const prefix = options.filesInThread ? '附件（见回复话题）：' : '附件：';
       elements.push({ tag: 'markdown', content: `<font color='grey'>${prefix}${names}</font>`, text_size: 'notation', margin: '0px' });
     }
+    if (options.failedVisuals?.length) {
+      const notes = options.failedVisuals
+        .map(name => `<font color='grey'>可视化「${footerText(name.slice(0, 80))}」暂未同步，请在 T3 查看</font>`)
+        .join('\n');
+      elements.push({ tag: 'markdown', content: notes, text_size: 'notation', margin: '0px' });
+    }
     if (options.details) elements.push(panel('详情', options.details));
     if (sideChat) {
       elements.push({ tag: 'hr', margin: '0px' });
@@ -396,7 +405,10 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     if (reply) {
       const hasMention=/^ou_[\w-]+$/.test(options.mention??'');
       elements.push({tag:'hr',margin:'0px'});
-      if(options.footerLayout){
+      if(options.pageNote){
+        const mention=hasMention?` · </font><at id="${options.mention}"></at>`:'</font>';
+        elements.push({tag:'markdown',content:`<font color='grey'>${footerText(options.pageNote)}${mention}`,text_size:'notation',margin:'0px'});
+      }else if(options.footerLayout){
         const layout=options.footerLayout;
         const line1Parts:string[]=[`<text_tag color='indigo'>${footerText(layout.identity)}</text_tag>`];
         const perfText=layout.perf.map(footerText).join(' · ');
@@ -407,6 +419,9 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
         }else if(perfText){
           line1Parts.push(`<font color='grey'>${perfText}</font>`);
         }
+        if(streaming){
+          line1Parts.push(`<font color='blue'>生成中…</font>`);
+        }
         let line1=line1Parts.join(' ');
 
         const leftSegments:string[]=[];
@@ -416,7 +431,8 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
         }
         if(layout.cache){
           const color=layout.cache.color??'grey';
-          leftSegments.push(`<font color='${color}'>缓存 ${layout.cache.percent}%</font>`);
+          const cacheLabel=layout.cache.label?footerText(layout.cache.label):`缓存 ${layout.cache.percent}%`;
+          leftSegments.push(`<font color='${color}'>${cacheLabel}</font>`);
         }
         const rightSegments:string[]=[];
         for(const q of layout.quotas??[]){

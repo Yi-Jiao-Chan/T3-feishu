@@ -18,7 +18,7 @@ const BRIDGE_HELP_ROWS: { cmd: string; desc: string }[] = [
   { cmd: '`/btw <问题>`', desc: '创建侧聊话题，与主会话并行讨论（别名 `/side`）' },
   { cmd: '`/stop`', desc: '停止当前执行轮次（子 Agent 话题内停止该任务）' },
   { cmd: '`/status`', desc: '查看当前会话标题、运行状态与待处理请求数' },
-  { cmd: '`/answer <ID> <回答>`', desc: '以文字或 JSON 回答挂起的问题请求' },
+  { cmd: '`/answer [ID] <回答>`', desc: '以文字或 JSON 回答挂起的问题（单问题可省 ID）' },
   { cmd: '`/notify at status`', desc: '查看你在所有会话的 @ 设置（发 `/help notify` 查看完整用法）' },
   { cmd: '`@机器人 /allow @成员`', desc: '所有者授权群成员在当前群内使用机器人' },
 ];
@@ -175,10 +175,10 @@ function reply(ctx: ActionContext, row: Inbox, target: Target, text: string): vo
   ctx.store.stage(`reply:${row.id}`, target, card('T3 飞书', text));
 }
 
-async function helpMessage(ctx: ActionContext, binding: Binding | undefined, threads: ThreadInfo[]): Promise<PlatformMessage> {
+async function helpMessage(ctx: ActionContext, binding: Binding | undefined, getThreads: () => Promise<ThreadInfo[]>): Promise<PlatformMessage> {
   try {
     const choices = await ctx.t3.sessionCreationChoices();
-    const activeProvider = binding ? threads.find(t => t.id === binding.thread_id)?.provider : undefined;
+    const activeProvider = binding ? (await getThreads()).find(t => t.id === binding.thread_id)?.provider : undefined;
     return buildHelpCard(choices.providers, activeProvider);
   } catch {
     return helpCard(HELP_INTRO, [{ title: '飞书桥接指令', rows: BRIDGE_HELP_ROWS }]);
@@ -211,7 +211,12 @@ async function newSessionCard(ctx: ActionContext, row: Inbox, target: Target, m:
   const rank = ['low', 'medium', 'high', 'xhigh', 'max', 'ultrathink'];
   const union = [...new Set(models.flatMap(model => model.effort?.choices.map(choice => choice.id) ?? []))];
   const efforts = [...rank.filter(id => union.includes(id)), ...union.filter(id => !rank.includes(id))];
-  const explicit = projects.findIndex(p => p.id === args[0]);
+  let explicit = args[0] ? projects.findIndex(p => p.id === args[0]) : -1;
+  if (explicit < 0 && args[0]) {
+    const lower = args[0].toLowerCase();
+    const matches = projects.reduce<number[]>((acc, p, idx) => (p.name.toLowerCase() === lower ? [...acc, idx] : acc), []);
+    if (matches.length === 1) explicit = matches[0]!;
+  }
   const projectPick = explicit >= 0 ? explicit : projects.length === 1 ? 0 :
     projects.findIndex(p => p.id === ctx.config.defaults.projectId);
   const modelPick = models.findIndex(model => choices.defaultSelection &&
@@ -400,7 +405,55 @@ async function createNewSession(ctx: ActionContext, row: Inbox, click: CardClick
   });
 }
 
-export async function handleMessage(ctx: ActionContext, row: Inbox, threads: ThreadInfo[]): Promise<void> {
+function formatStatusReply(ctx: ActionContext, binding: Binding, snap: ThreadSnapshot): string {
+  const lines: string[] = [`**${snap.thread.title}**`];
+  const stateParts = [snap.activeRunId ? '运行中' : '空闲'];
+  const queued = snap.queueRuns?.filter(r => r.status === 'queued').length ?? 0;
+  const held = snap.heldQueueCount ?? 0;
+  if (queued || held) {
+    stateParts.push(held ? `排队 ${queued}（暂停 ${held}）` : `排队 ${queued}`);
+  }
+  const approvals = snap.requests.filter(r => r.kind === 'approval').length;
+  const questions = snap.requests.filter(r => r.kind === 'question').length;
+  if (approvals || questions) {
+    const reqParts = [approvals ? `审批 ${approvals}` : '', questions ? `问答 ${questions}` : ''].filter(Boolean);
+    stateParts.push(`待处理 ${reqParts.join(' · ')}`);
+  } else {
+    stateParts.push('待处理 0');
+  }
+  const activeSubagents = snap.subagents?.filter(a => a.status === 'pending' || a.status === 'running' || a.status === 'waiting').length ?? 0;
+  if (activeSubagents) stateParts.push(`活跃子 Agent ${activeSubagents}`);
+  lines.push(`状态：${stateParts.join(' · ')}`);
+
+  const latestAssistant = [...snap.messages].reverse().find(m => m.role === 'assistant');
+  const savedMetaRaw = latestAssistant?.runId ? ctx.store.meta(`replyMetadata:${binding.thread_id}:${latestAssistant.runId}`) : undefined;
+  const savedMeta = savedMetaRaw ? JSON.parse(savedMetaRaw) as {
+    providerLabel?: string; model?: string; effort?: string; context?: string;
+    footerLayout?: { context?: { text: string; bar?: { percent: number } } };
+  } : undefined;
+  const providerLabel = latestAssistant?.providerLabel ?? savedMeta?.providerLabel;
+  const modelName = latestAssistant?.model ?? savedMeta?.model;
+  const rawEffort = latestAssistant?.effort ?? savedMeta?.effort;
+  const effort = rawEffort === 'xhigh' ? 'Extra High' : rawEffort?.replace(/^\w/, c => c.toUpperCase());
+  const modelLabel = [providerLabel, modelName].filter(Boolean).join(' · ') || snap.thread.provider;
+  if (modelLabel) lines.push(`模型：${modelLabel}${effort ? ` (${effort})` : ''}`);
+
+  const cw = latestAssistant?.contextWindow;
+  let ctxLabel: string | undefined;
+  if (savedMeta?.footerLayout?.context) {
+    const fc = savedMeta.footerLayout.context;
+    ctxLabel = fc.bar ? `${fc.text} (${fc.bar.percent}%)` : fc.text;
+  } else if (cw?.usedTokens !== undefined && cw?.maxTokens) {
+    const pct = Math.max(0, Math.min(100, Math.round(cw.usedTokens * 100 / cw.maxTokens)));
+    ctxLabel = `${pct}%`;
+  } else if (savedMeta?.context) {
+    ctxLabel = savedMeta.context;
+  }
+  if (ctxLabel) lines.push(`上下文：${ctxLabel}`);
+  return lines.join('\n');
+}
+
+export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: () => Promise<ThreadInfo[]>): Promise<void> {
   const m = JSON.parse(row.payload) as Incoming;
   // A message on a topic group's timeline opens its own topic and arrives
   // without a root; the message itself is that topic's root, so route and
@@ -456,7 +509,7 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, threads: Thr
   if (command === '/help') {
     const notify = args.length === 1 && args[0]!.replace(/^\//, '') === 'notify';
     if (notify) reply(ctx, row, target, NOTIFY_HELP);
-    else ctx.store.stage(`reply:${row.id}`, target, await helpMessage(ctx, binding, threads));
+    else ctx.store.stage(`reply:${row.id}`, target, await helpMessage(ctx, binding, getThreads));
     ctx.store.state(row.id, 'done'); return;
   }
   if (command === '/notify') {
@@ -464,12 +517,12 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, threads: Thr
     return;
   }
   if (command === '/sessions') {
-    const list = threads.filter(t => allowed(ctx.config, t) && !t.sideChat && !t.parentId).slice(-25);
+    const list = (await getThreads()).filter(t => allowed(ctx.config, t) && !t.sideChat && !t.parentId).slice(-25);
     reply(ctx, row, target, list.map(t => `${t.title}\n\`${t.id}\``).join('\n\n') || '没有可绑定的会话。'); ctx.store.state(row.id, 'done'); return;
   }
   if (command === '/bind') {
     if (m.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
-    const thread = threads.find(t => t.id === args[0] && allowed(ctx.config, t));
+    const thread = (await getThreads()).find(t => t.id === args[0] && allowed(ctx.config, t));
     if (!thread || ctx.store.binding(thread.id) || ctx.store.target(m.chatId, m.rootId)) { reply(ctx, row, target, '会话不存在、不在允许范围或已绑定。'); ctx.store.state(row.id, 'done'); return; }
     ctx.store.bind(thread.id, target, thread.title, new Date().toISOString());
     reply(ctx, row, target, '已绑定。此后输入和回复会双向同步，旧历史不会批量重发。'); ctx.store.state(row.id, 'done'); return;
@@ -488,7 +541,7 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, threads: Thr
   }
   const snap = await ctx.t3.snapshot(binding.thread_id);
   if (!allowedBinding(ctx.config, ctx.store, binding, snap.thread)) { ctx.store.state(row.id, 'ignored'); return; }
-  if (command === '/status') { reply(ctx, row, target, `${snap.thread.title}\n${snap.activeRunId ? '执行中' : '空闲'} · 待处理请求 ${snap.requests.length}${heldQueueNote(snap)}`); ctx.store.state(row.id, 'done'); return; }
+  if (command === '/status') { reply(ctx, row, target, formatStatusReply(ctx, binding, snap)); ctx.store.state(row.id, 'done'); return; }
   if (command === '/stop') {
     if (binding.subagent_parent_id) {
       await operation(ctx, row, { kind: 'stop-subagent', threadId: binding.thread_id }); return;
@@ -497,9 +550,12 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, threads: Thr
     await operation(ctx, row, { kind: 'stop', threadId: binding.thread_id, runId: snap.activeRunId }); return;
   }
   if (command === '/answer') {
-    const req = snap.requests.find(r => r.id === args[0] && r.kind === 'question');
+    const questionReqs = snap.requests.filter(r => r.kind === 'question');
+    const byId = args[0] ? questionReqs.find(r => r.id === args[0]) : undefined;
+    const implicit = !byId && questionReqs.length === 1 && args.length > 0 ? questionReqs[0] : undefined;
+    const req = byId ?? implicit;
     if (!req) { reply(ctx, row, target, '问题已结束，或请求 ID 不存在。'); ctx.store.state(row.id, 'done'); return; }
-    const body = args.slice(1).join(' '); let answers: Record<string, string[]>;
+    const body = (byId ? args.slice(1) : args).join(' '); let answers: Record<string, string[]>;
     try {
       answers = body.startsWith('{') ? JSON.parse(body) : { [req.questions[0]?.id ?? 'answer']: [body] };
       if (!body || !req.questions.every(q => Array.isArray(answers[q.id]) && answers[q.id]!.every(v => typeof v === 'string'))) throw new Error('Invalid answers');

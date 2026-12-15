@@ -47,3 +47,24 @@ test('publicToolText resists ReDoS and redacts ANSI-wrapped secrets, Basic auth,
   assert(wrapped.includes('https://[敏感内容已省略]@example.com/api'));
   assert(wrapped.includes('Basic [敏感内容已省略]'));
 });
+
+test('clipPreview and toolPreview use tail-heavy truncation for failed outputs',()=>{
+  const headNoise='LOG_HEAD_'.repeat(300);
+  const tailTrace='Error: fatal crash at src/app.ts:42\n    at main (src/app.ts:10:3)';
+  const combined=headNoise+'\n'+tailTrace;
+
+  const tailClipped=clipPreview(combined,160,{tailHeavy:true});
+  assert(tailClipped.endsWith(tailTrace),'tailHeavy clipPreview should preserve full trailing error trace');
+  const [beforeMarker,afterMarker]=tailClipped.split('\n…（详情已省略，请在 T3 查看）\n');
+  assert(beforeMarker!==undefined&&afterMarker!==undefined,'tailHeavy clipPreview should include omission marker');
+  assert(Array.from(afterMarker).length>Array.from(beforeMarker).length*2,'tailHeavy should allocate roughly 3/4 budget to tail');
+
+  const bigOutput='H'.repeat(3000)+'\n'+tailTrace;
+  const failedByExit=toolPreview({type:'command_execution',input:'npm test',output:bigOutput,exitCode:1});
+  assert(failedByExit.output?.endsWith(tailTrace),'non-zero exitCode should preserve trailing stack trace');
+  const failedByStatus=toolPreview({type:'command_execution',input:'npm test',output:bigOutput,status:'failed'});
+  assert(failedByStatus.output?.endsWith(tailTrace),'failed status should preserve trailing stack trace');
+  const okOutput=toolPreview({type:'command_execution',input:'npm test',output:bigOutput,exitCode:0});
+  const [okHead,okTail]=okOutput.output!.split('\n…（详情已省略，请在 T3 查看）\n');
+  assert(Array.from(okHead!).length>Array.from(okTail!).length,'successful output should keep head-heavy truncation');
+});
