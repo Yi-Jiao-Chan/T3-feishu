@@ -1,5 +1,25 @@
 import { execFile } from 'node:child_process';
+import { accessSync, constants } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { DEFAULT_NOTIFICATION_TIMEZONE } from './notifications.js';
+
+function resolveAgyBinary(explicit?: string): string {
+  if (explicit) return explicit;
+  const home = homedir();
+  const candidates = [
+    process.env.AGY_BIN,
+    join(home, '.local', 'bin', 'agy'),
+    join(home, '.gemini', 'antigravity-cli', 'bin', 'agy'),
+  ].filter((p): p is string => Boolean(p));
+  for (const candidate of candidates) {
+    try {
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch { /* try next */ }
+  }
+  return 'agy';
+}
 
 export interface QuotaBucket {
   remainingPercent: number;
@@ -123,7 +143,7 @@ export class AgyQuotaPoller implements AgyQuotaProvider {
 
   constructor(options: { refreshMs?: number; command?: string } = {}) {
     this.#refreshMs = options.refreshMs ?? 120_000;
-    this.#command = options.command ?? 'agy';
+    this.#command = resolveAgyBinary(options.command);
   }
 
   warm(): void {
