@@ -9,6 +9,7 @@ export interface Config {
   stateDirectory: string;
   discovery: { enabled: boolean; projectIds: string[]; roots: string[]; providers: string[] };
   defaults: { projectId?: string; provider: string };
+  contextWindowOverrides?: Record<string, number>;
   pollMs: number;
   maxAttachmentBytes: number;
 }
@@ -59,6 +60,19 @@ export function loadConfig(filename: string): Config {
   const pollMs = Number(raw.pollMs ?? 3000), maxAttachmentBytes = Number(raw.maxAttachmentBytes ?? 30 * 1024 * 1024);
   if (!Number.isInteger(pollMs) || pollMs < 1000 || pollMs > 60000) throw new Error('pollMs must be 1000..60000');
   if (!Number.isInteger(maxAttachmentBytes) || maxAttachmentBytes < 1 || maxAttachmentBytes > 50 * 1024 * 1024) throw new Error('Invalid attachment limit');
+  let contextWindowOverrides: Record<string, number> | undefined;
+  if (raw.contextWindowOverrides !== undefined) {
+    const entries = object(raw.contextWindowOverrides);
+    contextWindowOverrides = {};
+    for (const [key, value] of Object.entries(entries)) {
+      const normalized = key.trim();
+      const limit = Number(value);
+      if (!normalized || !Number.isInteger(limit) || limit < 1000 || limit > 100_000_000) {
+        throw new Error(`Invalid contextWindowOverrides entry: ${key}`);
+      }
+      contextWindowOverrides[normalized] = limit;
+    }
+  }
   return {
     t3: { origin: origin.origin, tokenFile: path(t3.tokenFile, 't3.tokenFile'), ...(t3.expectedVersion !== undefined ? { expectedVersion: String(t3.expectedVersion) } : {}) },
     feishu: { appId: string(feishu.appId, 'feishu.appId'), secretFile: path(feishu.secretFile, 'feishu.secretFile'), ownerId,
@@ -67,6 +81,7 @@ export function loadConfig(filename: string): Config {
     stateDirectory: path(raw.stateDirectory, 'stateDirectory'),
     discovery: { enabled: discovery.enabled !== false, projectIds: strings(discovery.projectIds), roots: strings(discovery.roots).map(p => path(p, 'discovery.roots')), providers: strings(discovery.providers) },
     defaults: { projectId: typeof defaults.projectId === 'string' ? defaults.projectId : undefined, provider: String(defaults.provider ?? 'antigravity') },
+    ...(contextWindowOverrides ? { contextWindowOverrides } : {}),
     pollMs, maxAttachmentBytes,
   };
 }

@@ -180,6 +180,42 @@ function contextWindowText(window:ChatMessage['contextWindow']):string|undefined
   if(maxTokens!==undefined)return `窗口 ${formatWindowLimit(maxTokens)}`;
 }
 
+const providerOverrideAliases: Record<string, string[]> = {
+  agy: ['antigravity'],
+  'claude code': ['claudeagent'],
+};
+
+function resolveContextWindowOverride(
+  overrides: Record<string, number> | undefined,
+  providerLabel: string | undefined,
+  modelName: string | undefined,
+): number | undefined {
+  if (!overrides) return undefined;
+  const byLower = new Map<string, number>();
+  for (const [key, value] of Object.entries(overrides)) {
+    byLower.set(key.trim().toLowerCase(), value);
+  }
+  if (!byLower.size) return undefined;
+  const pLower = providerLabel?.trim().toLowerCase();
+  const mLower = modelName?.trim().toLowerCase();
+  const pKeys = pLower ? [pLower, ...(providerOverrideAliases[pLower] ?? [])] : [];
+  if (pKeys.length && mLower) {
+    for (const pKey of pKeys) {
+      const hit = byLower.get(`${pKey}:${mLower}`);
+      if (hit !== undefined) return hit;
+    }
+  }
+  if (mLower) {
+    const hit = byLower.get(mLower);
+    if (hit !== undefined) return hit;
+  }
+  for (const pKey of pKeys) {
+    const hit = byLower.get(pKey);
+    if (hit !== undefined) return hit;
+  }
+  return undefined;
+}
+
 function buildFusionCFooter(
   providerLabel:string|undefined,
   modelName:string|undefined,
@@ -1465,18 +1501,20 @@ export class Bridge {
     const key=message.runId?`replyMetadata:${binding.thread_id}:${message.runId}`:undefined;
     const stored=key?this.store.meta(key):undefined;
     const saved=(stored?JSON.parse(stored):{}) as ReplyMetadata;
-    const legacyContext=/^上下文 ([\d,]+) \/ ([\d,]+) tokens$/.exec(saved.context??'');
-    const window=message.contextWindow??(legacyContext?{
-      usedTokens:Number(legacyContext[1]!.replaceAll(',','')),maxTokens:Number(legacyContext[2]!.replaceAll(',','')),
-    }:undefined);
-    const resolvedContext=contextWindowText(window)??saved.context?.replace(/^上下文 /,'').replace(/ \(\d+%\)$/,'');
-    if(message.turnMetrics?.turnId&&message.turnMetrics.turnUsage){
-      this.store.recordTurnUsage(binding.thread_id,message.turnMetrics.turnId,message.turnMetrics.turnUsage);
-    }
     const providerLabel=message.providerLabel??saved.providerLabel;
     const modelName=message.model??saved.model;
     const rawEffort=message.effort??saved.effort;
     const effort=rawEffort==='xhigh'?'Extra High':rawEffort?.replace(/^\w/,first=>first.toUpperCase());
+    const legacyContext=/^上下文 ([\d,]+) \/ ([\d,]+) tokens$/.exec(saved.context??'');
+    const rawWindow=message.contextWindow??(legacyContext?{
+      usedTokens:Number(legacyContext[1]!.replaceAll(',','')),maxTokens:Number(legacyContext[2]!.replaceAll(',','')),
+    }:undefined);
+    const overrideMax=resolveContextWindowOverride(this.config.contextWindowOverrides,providerLabel,modelName);
+    const window=rawWindow&&overrideMax!==undefined?{...rawWindow,maxTokens:overrideMax}:rawWindow;
+    const resolvedContext=contextWindowText(window)??saved.context?.replace(/^上下文 /,'').replace(/ \(\d+%\)$/,'');
+    if(message.turnMetrics?.turnId&&message.turnMetrics.turnUsage){
+      this.store.recordTurnUsage(binding.thread_id,message.turnMetrics.turnId,message.turnMetrics.turnUsage);
+    }
     const totals=message.complete?this.store.threadTokenTotals(binding.thread_id):undefined;
     const quotas=message.complete?message.usageLimits:undefined;
     const hasLegacyFrozen=Boolean(!saved.footerLayout&&(saved.footerTags?.length||saved.footerMetrics?.length||saved.footerQuotas?.length||saved.metrics));

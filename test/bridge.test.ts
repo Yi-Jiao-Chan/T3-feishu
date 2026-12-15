@@ -2327,3 +2327,38 @@ test('displays cache hit rate, TTFT, tok/s, duration and T3 usageLimits countdow
     "<font color='orange'>缓存 65%</font>",
   );
 });
+
+test('applies contextWindowOverrides by provider, alias, and provider:model specificity', async t => {
+  const f = fixture(t, {
+    contextWindowOverrides: {
+      antigravity: 512_000,
+      'Agy:Gemini 4 Special': 256_000,
+    },
+  });
+  const snap = f.t3.active.get('main')!;
+  snap.messages.push(message('reply-override-1', 'assistant', '普通 Agy 回复', {
+    runId: 'run-ov-1',
+    providerLabel: 'Agy',
+    model: 'Gemini 4 Neon',
+    contextWindow: { usedTokens: 400_000, maxTokens: 1_048_576 },
+  }));
+  snap.messages.push(message('reply-override-2', 'assistant', '特定模型回复', {
+    runId: 'run-ov-2',
+    providerLabel: 'Agy',
+    model: 'Gemini 4 Special',
+    contextWindow: { usedTokens: 210_000, maxTokens: 1_048_576 },
+  }));
+  await f.bridge.tick();
+
+  const first = findSent(f.feishu, '普通 Agy 回复');
+  assert(first);
+  const firstFooter = String(JSON.parse(first.message.content).body.elements.at(-1)?.content);
+  // 400K / 512K = 78% -> orange (4 filled blocks)
+  assert.equal(firstFooter, "<font color='orange'>▰▰▰▰</font><font color='grey'>▱</font> <font color='grey'>400K/512K</font>");
+
+  const second = findSent(f.feishu, '特定模型回复');
+  assert(second);
+  const secondFooter = String(JSON.parse(second.message.content).body.elements.at(-1)?.content);
+  // 210K / 256K = 82% -> red (4 filled blocks)
+  assert.equal(secondFooter, "<font color='red'>▰▰▰▰</font><font color='grey'>▱</font> <font color='grey'>210K/256K</font>");
+});
