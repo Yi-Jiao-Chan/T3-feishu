@@ -2230,6 +2230,36 @@ test('embeds html_render preview PNG above the mirrored reply text in the Feishu
   assert.match(String(doc.body.elements[1]?.content), /4 个决策点/);
 });
 
+test('uploads inline base64 visual PNG to card and deduplicates visual by visual.id across message switches', async t => {
+  const f = fixture(t);
+  const uploads: Array<{ kind: 'image' | 'file'; name: string; size: number }> = [];
+  f.feishu.upload = async (kind, bytes, name) => {
+    uploads.push({ kind, name, size: bytes.byteLength });
+    return `mock-res-${uploads.length}`;
+  };
+  const pngB64 = Buffer.from([0x89, 0x50, 0x4e, 0x47, 9, 8, 7, 6]).toString('base64');
+  f.t3.active.get('main')!.messages.push(message('msg-b64-1', 'assistant', '看看上面三套 Demo。', {
+    renderedVisuals: [{ id: 'rend-b64', title: '额度 Demo', imageBase64: pngB64, imageMimeType: 'image/png', htmlAttachmentId: 'att-html-b64' }],
+  }));
+
+  await f.bridge.tick();
+
+  const replyMsg = findSent(f.feishu, '看看上面三套 Demo。');
+  assert(replyMsg, '回复卡片应已发出');
+  const doc = JSON.parse(replyMsg.message.content);
+  assert.equal(doc.body.elements[0]?.tag, 'img', 'base64 截图应直接上传为图片嵌在正文上方');
+  assert.equal(doc.body.elements[0]?.alt?.content, '额度 Demo');
+  assert.equal([...f.feishu.sent.values()].filter(s => s.message.type === 'file').length, 0, '不应降级发送 HTML 文件');
+  assert.deepEqual(uploads, [{ kind: 'image', name: '额度 Demo.png', size: 8 }]);
+
+  // 同一 visual.id 即使换挂到另一条消息，也不应重复上传
+  f.t3.active.get('main')!.messages.push(message('msg-b64-2', 'assistant', '补充说明。', {
+    renderedVisuals: [{ id: 'rend-b64', title: '额度 Demo', imageBase64: pngB64, imageMimeType: 'image/png', htmlAttachmentId: 'att-html-b64' }],
+  }));
+  await f.bridge.tick();
+  assert.equal(uploads.length, 1, '同一 visual.id 应命中缓存不重复上传');
+});
+
 test('displays cache hit rate, TTFT, tok/s, duration and Agy quota on 2-line reply footer', async t => {
   const f = fixture(t);
   f.setQuota({

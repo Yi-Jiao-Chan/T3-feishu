@@ -63,6 +63,8 @@ export interface RenderedVisual {
   id: string;
   title: string;
   pngPath?: string;
+  imageBase64?: string;
+  imageMimeType?: string;
   htmlAttachmentId?: string;
 }
 export interface TokenUsage {

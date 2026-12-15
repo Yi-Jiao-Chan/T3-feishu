@@ -537,6 +537,53 @@ test('attaches html_render visuals with their preceding html_preview PNG to the 
   }]);
 });
 
+test('extracts inline base64 PNG from MCP html_preview output and waits for non-pending answer',async t=>{
+  const base={threadId:'thread',runId:'vis-b64-run',startedAt:time,updatedAt:time,status:'completed'};
+  const pngB64=Buffer.from([0x89,0x50,0x4e,0x47,1,2,3,4]).toString('base64');
+  // 运行中仅有未定性的前置消息（无 final_answer），不应提前挂载 visual
+  const {client:runningClient}=await mock(t,3000,'0.1.15',{
+    providerThreads:[{id:'agy-thread',driver:'antigravity'}],
+    runs:[{id:'vis-b64-run',status:'running',providerThreadId:'agy-thread'}],
+    messages:[{...base,id:'vis-lead',role:'assistant',text:'我先做个 Demo 给你看：',createdAt:time}],
+    turnItems:[
+      {...base,id:'lead-item',type:'assistant_message',messageId:'vis-lead',ordinal:1},
+      {...base,id:'prev-b64',type:'dynamic_tool',toolName:'t3-code.html_preview',ordinal:2,
+        output:{content:[{type:'image',mimeType:'image/png',data:pngB64}]}},
+      {...base,id:'rend-b64',type:'dynamic_tool',toolName:'t3-code.html_render',ordinal:3,
+        output:JSON.stringify({htmlRender:{attachmentId:'att-html-b64',title:'额度 Demo'}})},
+    ],
+  });
+  const runningSnap=await runningClient.snapshot('thread');
+  assert.equal(runningSnap.messages.find(m=>m.id==='vis-lead')?.renderedVisuals,undefined);
+
+  // 最终回答出现后，挂载到最终回答并携带 imageBase64
+  const {client:doneClient}=await mock(t,3000,'0.1.15',{
+    providerThreads:[{id:'agy-thread',driver:'antigravity'}],
+    runs:[{id:'vis-b64-run',status:'completed',providerThreadId:'agy-thread'}],
+    messages:[
+      {...base,id:'vis-lead',role:'assistant',text:'我先做个 Demo 给你看：',createdAt:time},
+      {...base,id:'vis-final',role:'assistant',text:'你看 Demo 1/2/3 选哪个？',createdAt:time},
+    ],
+    turnItems:[
+      {...base,id:'lead-item',type:'assistant_message',messageId:'vis-lead',ordinal:1},
+      {...base,id:'prev-b64',type:'dynamic_tool',toolName:'t3-code.html_preview',ordinal:2,
+        output:{content:[{type:'image',mimeType:'image/png',data:pngB64}]}},
+      {...base,id:'rend-b64',type:'dynamic_tool',toolName:'t3-code.html_render',ordinal:3,
+        output:JSON.stringify({htmlRender:{attachmentId:'att-html-b64',title:'额度 Demo'}})},
+      {...base,id:'final-item',type:'assistant_message',phase:'final_answer',messageId:'vis-final',ordinal:4},
+    ],
+  });
+  const doneSnap=await doneClient.snapshot('thread');
+  assert.equal(doneSnap.messages.find(m=>m.id==='vis-lead')?.renderedVisuals,undefined);
+  assert.deepEqual(doneSnap.messages.find(m=>m.id==='vis-final')?.renderedVisuals,[{
+    id:'rend-b64',
+    title:'额度 Demo',
+    imageBase64:pngB64,
+    imageMimeType:'image/png',
+    htmlAttachmentId:'att-html-b64',
+  }]);
+});
+
 test('omits empty cancelled or steer-promoted placeholder runs from cotRuns',async t=>{
   const base={threadId:'thread',startedAt:time,updatedAt:time};
   const {client}=await mock(t,3000,'0.1.15',{

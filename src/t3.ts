@@ -38,8 +38,9 @@ const htmlPreviewTool = /(?:^|[._:/-])html_preview$/i;
 const htmlRenderTool = /(?:^|[._:/-])html_render$/i;
 const offloadedImagePattern = /\[Resource offloaded to file:\/\/([^\]]+\.(?:png|jpe?g|webp))\]/i;
 
-function extractOffloadedImagePath(output: unknown): string | undefined {
-  const raw = typeof output === 'string' ? output : '';
+type PreviewImage = { pngPath?: string; imageBase64?: string; imageMimeType?: string };
+
+function extractOffloadedImagePath(raw: string): string | undefined {
   const match = offloadedImagePattern.exec(raw);
   if (!match?.[1]) return undefined;
   try {
@@ -47,6 +48,35 @@ function extractOffloadedImagePath(output: unknown): string | undefined {
   } catch {
     return match[1];
   }
+}
+
+function extractPreviewImage(output: unknown): PreviewImage | undefined {
+  if (typeof output === 'string') {
+    const pngPath = extractOffloadedImagePath(output);
+    if (pngPath) return { pngPath };
+    const trimmed = output.trim();
+    if (!trimmed.startsWith('{')) return undefined;
+    try {
+      output = JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+  const obj = record(output);
+  for (const entry of rows(obj.content)) {
+    if (entry.type === 'image') {
+      const data = optional(entry.data);
+      const mimeType = optional(entry.mimeType) || 'image/png';
+      if (data && /^image\/(?:png|jpe?g|webp)$/i.test(mimeType)) {
+        return { imageBase64: data, imageMimeType: mimeType.toLowerCase() };
+      }
+    }
+    if (entry.type === 'text') {
+      const pngPath = extractOffloadedImagePath(string(entry.text));
+      if (pngPath) return { pngPath };
+    }
+  }
+  return undefined;
 }
 
 function extractHtmlRender(output: unknown): { attachmentId?: string; title: string } | undefined {
@@ -1267,16 +1297,18 @@ export class T3Client implements T3Port {
     };
     const reasoning: Reasoning[] = [];
     const itemsByRun = new Map<string, CotItem[]>();
-    const latestPreviewByRun = new Map<string, string>();
+    const latestPreviewByRun = new Map<string, PreviewImage>();
     const pendingVisualsByRun = new Map<string, RenderedVisual[]>();
     const lastAnswerByRun = new Map<string, ChatMessage>();
     const credentials = [this.#token()];
+    const isVisualHost = (msg: ChatMessage | undefined): msg is ChatMessage =>
+      Boolean(msg && msg.role === 'assistant' && msg.replyPlacement !== 'progress' && msg.replyPlacement !== 'pending');
     for (const projected of orderedItems) {
       if (projected.type === 'assistant_message') {
         const msgId = optional(projected.messageId);
         const msgRunId = optional(projected.runId);
         const msg = msgId ? messages.get(msgId) : undefined;
-        if (msgRunId && msg?.role === 'assistant' && msg.replyPlacement !== 'progress') {
+        if (msgRunId && isVisualHost(msg)) {
           lastAnswerByRun.set(msgRunId, msg);
           const pending = pendingVisualsByRun.get(msgRunId);
           if (pending?.length) {
@@ -1318,18 +1350,19 @@ export class T3Client implements T3Port {
         if (item.type === 'dynamic_tool' && runId && item.status === 'completed') {
           const toolName = string(item.toolName);
           if (htmlPreviewTool.test(toolName)) {
-            const pngPath = extractOffloadedImagePath(item.output);
-            if (pngPath) latestPreviewByRun.set(runId, pngPath);
+            const preview = extractPreviewImage(item.output);
+            if (preview) latestPreviewByRun.set(runId, preview);
           } else if (htmlRenderTool.test(toolName)) {
             const info = extractHtmlRender(item.output);
             if (info) {
-              const pngPath = latestPreviewByRun.get(runId);
-              if (pngPath) latestPreviewByRun.delete(runId);
+              const preview = latestPreviewByRun.get(runId);
+              if (preview) latestPreviewByRun.delete(runId);
               const list = pendingVisualsByRun.get(runId) ?? [];
               list.push({
                 id,
                 title: info.title,
-                ...(pngPath ? { pngPath } : {}),
+                ...(preview?.pngPath ? { pngPath: preview.pngPath } : {}),
+                ...(preview?.imageBase64 ? { imageBase64: preview.imageBase64, imageMimeType: preview.imageMimeType } : {}),
                 ...(info.attachmentId ? { htmlAttachmentId: info.attachmentId } : {}),
               });
               pendingVisualsByRun.set(runId, list);
@@ -1358,7 +1391,7 @@ export class T3Client implements T3Port {
     for (const [runId, pending] of pendingVisualsByRun) {
       if (!pending.length) continue;
       const targetMsg = lastAnswerByRun.get(runId)
-        ?? [...messages.values()].reverse().find(m => m.runId === runId && m.role === 'assistant' && m.replyPlacement !== 'progress');
+        ?? [...messages.values()].reverse().find(m => m.runId === runId && isVisualHost(m));
       if (targetMsg) targetMsg.renderedVisuals = [...(targetMsg.renderedVisuals ?? []), ...pending];
     }
     const promotedSteerMessages=new Set(promotedSteers.map(steer=>steer.userMessageId));
