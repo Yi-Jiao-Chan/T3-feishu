@@ -200,8 +200,8 @@ function buildFooterPresentation(
     const pct=Math.min(100,Math.floor((cacheSource.cachedInputTokens??0)*100/cacheSource.inputTokens));
     tags.push({text:`缓存 ${pct}%`,color:cacheHitTagColor(pct)});
   }
+  if(turnMetrics?.ttftMs!==undefined)tags.push({text:`首字 ${formatTtftMs(turnMetrics.ttftMs)}`,color:'indigo'});
   if(turnMetrics?.tokensPerSec!==undefined)tags.push({text:`${turnMetrics.tokensPerSec} tok/s`,color:'blue'});
-  if(turnMetrics?.durationMs!==undefined)tags.push({text:formatDurationMs(turnMetrics.durationMs),color:'indigo'});
 
   const footerMetrics:FooterMetricItem[]=[];
   if(turn&&(turn.inputTokens>0||turn.outputTokens>0)){
@@ -210,7 +210,7 @@ function buildFooterPresentation(
   if(totals&&(totals.inputTokens>0||totals.outputTokens>0)){
     footerMetrics.push({label:'累计',value:`↑${formatCompactTokens(totals.inputTokens)} ↓${formatCompactTokens(totals.outputTokens)}`});
   }
-  if(turnMetrics?.ttftMs!==undefined)footerMetrics.push({label:'首字',value:formatTtftMs(turnMetrics.ttftMs)});
+  if(turnMetrics?.durationMs!==undefined)footerMetrics.push({label:'耗时',value:formatDurationMs(turnMetrics.durationMs)});
   return {tags,footerMetrics};
 }
 
@@ -1441,11 +1441,13 @@ export class Bridge {
     // 冻结本轮完成时的指标快照；若 turnTokenUsage 稍晚于正文完成才到达，或从旧格式升级，允许补齐一次完整指标。
     const shouldUpgradeMetrics=fresh.footerMetrics.length>0&&(
       !saved.footerMetrics?.length||
+      saved.footerMetrics.some(m=>m.label==='首字')||
       (fresh.footerMetrics.some(m=>m.label==='本轮')&&!saved.footerMetrics.some(m=>m.label==='本轮'))
     );
     const shouldUpgradeTags=fresh.tags.length>0&&(
       !saved.footerTags?.length||
       saved.footerTags.some(t=>t.color==='neutral'||t.text.startsWith('上下文 '))||
+      (fresh.tags.some(t=>t.text.startsWith('首字 '))&&!saved.footerTags.some(t=>t.text.startsWith('首字 ')))||
       (fresh.tags.some(t=>t.text.startsWith('缓存 '))&&!saved.footerTags.some(t=>t.text.startsWith('缓存 ')))||
       (fresh.tags.some(t=>t.text.endsWith(' tok/s'))&&!saved.footerTags.some(t=>t.text.endsWith(' tok/s')))
     );

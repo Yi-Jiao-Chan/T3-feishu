@@ -2254,11 +2254,11 @@ test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s 
   const firstDoc = JSON.parse(firstReply.message.content);
   assert.match(
     String(firstDoc.body.elements.at(-2)?.content),
-    /<text_tag color='wathet'>200K\/1\.05M<\/text_tag> <text_tag color='green'>缓存 98%<\/text_tag> <text_tag color='blue'>160 tok\/s<\/text_tag> <text_tag color='indigo'>10s<\/text_tag>/,
+    /<text_tag color='wathet'>200K\/1\.05M<\/text_tag> <text_tag color='green'>缓存 98%<\/text_tag> <text_tag color='indigo'>首字 5\.2s<\/text_tag> <text_tag color='blue'>160 tok\/s<\/text_tag>/,
   );
   assert.match(
     String(firstDoc.body.elements.at(-1)?.content),
-    /\*\*本轮\*\* ↑200K ↓800 · \*\*累计\*\* ↑200K ↓800 · \*\*首字\*\* 5\.2s/,
+    /\*\*本轮\*\* ↑200K ↓800 · \*\*累计\*\* ↑200K ↓800 · \*\*耗时\*\* 10s/,
   );
 
   // 第二轮完成后（中等命中率 65% -> orange），累计值应正确累加第一轮 + 第二轮
@@ -2284,10 +2284,10 @@ test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s 
   const secondDoc = JSON.parse(secondReply.message.content);
   assert.match(
     String(secondDoc.body.elements.at(-2)?.content),
-    /<text_tag color='orange'>缓存 65%<\/text_tag> <text_tag color='blue'>150 tok\/s<\/text_tag> <text_tag color='indigo'>1m 15s<\/text_tag>/,
+    /<text_tag color='orange'>缓存 65%<\/text_tag> <text_tag color='indigo'>首字 4\.1s<\/text_tag> <text_tag color='blue'>150 tok\/s<\/text_tag>/,
   );
   assert.match(
     String(secondDoc.body.elements.at(-1)?.content),
-    /\*\*本轮\*\* ↑300K ↓1\.2K · \*\*累计\*\* ↑500K ↓2K · \*\*首字\*\* 4\.1s/,
+    /\*\*本轮\*\* ↑300K ↓1\.2K · \*\*累计\*\* ↑500K ↓2K · \*\*耗时\*\* 1m 15s/,
   );
 });

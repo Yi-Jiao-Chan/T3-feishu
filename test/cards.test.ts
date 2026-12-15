@@ -354,13 +354,13 @@ test('renders reply footer tags on line 1 and bolded metric labels with mention 
     footerTags: [
       { text: '279K/1.05M', color: 'wathet' },
       { text: '缓存 98%', color: 'green' },
+      { text: '首字 17.7s', color: 'indigo' },
       { text: '162 tok/s', color: 'blue' },
-      { text: '1m 31s', color: 'indigo' },
     ],
     footerMetrics: [
       { label: '本轮', value: '↑1.4M ↓8.5K' },
       { label: '累计', value: '↑36.8M ↓150K' },
-      { label: '首字', value: '17.7s' },
+      { label: '耗时', value: '1m 31s' },
     ],
     mention: 'ou_owner',
   });
@@ -368,11 +368,11 @@ test('renders reply footer tags on line 1 and bolded metric labels with mention 
   assert.equal(elements.at(-3).tag, 'hr');
   assert.equal(
     elements.at(-2).content,
-    "<font color='grey'>Agy · **Gemini 4 Neon** (Medium)</font> <text_tag color='wathet'>279K/1.05M</text_tag> <text_tag color='green'>缓存 98%</text_tag> <text_tag color='blue'>162 tok/s</text_tag> <text_tag color='indigo'>1m 31s</text_tag>",
+    "<font color='grey'>Agy · **Gemini 4 Neon** (Medium)</font> <text_tag color='wathet'>279K/1.05M</text_tag> <text_tag color='green'>缓存 98%</text_tag> <text_tag color='indigo'>首字 17.7s</text_tag> <text_tag color='blue'>162 tok/s</text_tag>",
   );
   assert(!elements.at(-2).content.includes('<at id='));
   assert.equal(
     elements.at(-1).content,
-    "<font color='grey'>**本轮** ↑1.4M ↓8.5K · **累计** ↑36.8M ↓150K · **首字** 17.7s · </font><at id=\"ou_owner\"></at>",
+    "<font color='grey'>**本轮** ↑1.4M ↓8.5K · **累计** ↑36.8M ↓150K · **耗时** 1m 31s · </font><at id=\"ou_owner\"></at>",
   );
 });
