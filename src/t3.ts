@@ -38,7 +38,7 @@ const htmlPreviewTool = /(?:^|[._:/-])html_preview$/i;
 const htmlRenderTool = /(?:^|[._:/-])html_render$/i;
 const offloadedImagePattern = /\[Resource offloaded to file:\/\/([^\]]+\.(?:png|jpe?g|webp))\]/i;
 
-type PreviewImage = { pngPath?: string; imageBase64?: string; imageMimeType?: string };
+type PreviewImage = { pngPath?: string; imageBase64?: string; imageMimeType?: string; width?: number; height?: number };
 
 function extractOffloadedImagePath(raw: string): string | undefined {
   const match = offloadedImagePattern.exec(raw);
@@ -48,6 +48,10 @@ function extractOffloadedImagePath(raw: string): string | undefined {
   } catch {
     return match[1];
   }
+}
+
+function positiveInt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
 }
 
 function extractPreviewImage(output: unknown): PreviewImage | undefined {
@@ -63,39 +67,63 @@ function extractPreviewImage(output: unknown): PreviewImage | undefined {
     }
   }
   const obj = record(output);
+  const sc = record(obj.structuredContent);
+  const width = positiveInt(sc.width);
+  const height = positiveInt(sc.contentHeight) ?? positiveInt(sc.capturedHeight);
+  const dims = {
+    ...(width !== undefined ? { width } : {}),
+    ...(height !== undefined ? { height } : {}),
+  };
   for (const entry of rows(obj.content)) {
     if (entry.type === 'image') {
       const data = optional(entry.data);
       const mimeType = optional(entry.mimeType) || 'image/png';
       if (data && /^image\/(?:png|jpe?g|webp)$/i.test(mimeType)) {
-        return { imageBase64: data, imageMimeType: mimeType.toLowerCase() };
+        return { imageBase64: data, imageMimeType: mimeType.toLowerCase(), ...dims };
       }
     }
     if (entry.type === 'text') {
       const pngPath = extractOffloadedImagePath(string(entry.text));
-      if (pngPath) return { pngPath };
+      if (pngPath) return { pngPath, ...dims };
     }
   }
-  return undefined;
+  return width !== undefined || height !== undefined ? dims : undefined;
 }
 
-function extractHtmlRender(output: unknown): { attachmentId?: string; title: string } | undefined {
-  const raw = typeof output === 'string' ? output.trim() : '';
-  if (!raw) return undefined;
+function extractHtmlRender(output: unknown): { attachmentId?: string; title: string; width?: number; height?: number } | undefined {
   let parsed: Json | undefined;
-  try {
-    parsed = record(JSON.parse(raw));
-  } catch {
-    const start = raw.indexOf('{');
-    const end = raw.lastIndexOf('}');
-    if (start >= 0 && end > start) {
-      try { parsed = record(JSON.parse(raw.slice(start, end + 1))); } catch { return undefined; }
+  if (typeof output === 'string') {
+    const raw = output.trim();
+    if (!raw) return undefined;
+    try {
+      parsed = record(JSON.parse(raw));
+    } catch {
+      const start = raw.indexOf('{');
+      const end = raw.lastIndexOf('}');
+      if (start >= 0 && end > start) {
+        try { parsed = record(JSON.parse(raw.slice(start, end + 1))); } catch { return undefined; }
+      }
     }
+  } else if (output && typeof output === 'object') {
+    parsed = record(output);
   }
   const render = record(parsed?.htmlRender);
   const attachmentId = optional(render.attachmentId);
   const title = optional(render.title) || '可视化预览';
-  return attachmentId || optional(render.title) ? { attachmentId, title } : undefined;
+  let width: number | undefined;
+  let height = positiveInt(render.height);
+  if (Array.isArray(render.heights)) {
+    const pair728 = render.heights.find(
+      (p): p is [number, number] => Array.isArray(p) && p.length >= 2 && Number(p[0]) === 728 && Number.isFinite(Number(p[1])) && Number(p[1]) > 0,
+    );
+    if (pair728) {
+      width = 728;
+      height = Math.max(height ?? 0, Math.round(Number(pair728[1])));
+    }
+  }
+  return attachmentId || optional(render.title)
+    ? { attachmentId, title, ...(width !== undefined ? { width } : {}), ...(height !== undefined ? { height } : {}) }
+    : undefined;
 }
 
 // Pure housekeeping tools carry no user-visible progress; keep them out of CoT.
@@ -1357,6 +1385,8 @@ export class T3Client implements T3Port {
             if (info) {
               const preview = latestPreviewByRun.get(runId);
               if (preview) latestPreviewByRun.delete(runId);
+              const width = info.width ?? preview?.width;
+              const height = info.height ?? preview?.height;
               const list = pendingVisualsByRun.get(runId) ?? [];
               list.push({
                 id,
@@ -1364,6 +1394,8 @@ export class T3Client implements T3Port {
                 ...(preview?.pngPath ? { pngPath: preview.pngPath } : {}),
                 ...(preview?.imageBase64 ? { imageBase64: preview.imageBase64, imageMimeType: preview.imageMimeType } : {}),
                 ...(info.attachmentId ? { htmlAttachmentId: info.attachmentId } : {}),
+                ...(width !== undefined ? { width } : {}),
+                ...(height !== undefined ? { height } : {}),
               });
               pendingVisualsByRun.set(runId, list);
             }

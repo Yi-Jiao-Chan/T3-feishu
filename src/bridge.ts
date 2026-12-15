@@ -6,6 +6,7 @@ import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
 import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterMetricItem, type FooterQuotaItem, type FooterTag, type FooterTagColor, type HelpTableSection } from './cards.js';
 import { AgyQuotaPoller, formatQuotaReset, type AgyQuotaProvider, type QuotaGroupSnapshot } from './agy-quota.js';
+import { renderHtmlToPng } from './html-screenshot.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
@@ -1184,9 +1185,15 @@ export class Bridge {
               const htmlPath=join(homedir(),'.t3','userdata','attachments',`${visual.htmlAttachmentId}.html`);
               const st=statSync(htmlPath);
               if(st.isFile()&&st.size>0&&st.size<=this.config.maxAttachmentBytes){
-                const bytes=new Uint8Array(readFileSync(htmlPath));
-                const resourceKey=await this.feishu.upload('file',bytes,`${visual.title.slice(0,80)}.html`);
-                uploaded={type:'file',content:JSON.stringify({file_key:resourceKey})};
+                const renderedPng=await renderHtmlToPng(htmlPath,{width:visual.width,height:visual.height});
+                if(renderedPng&&renderedPng.byteLength>0&&renderedPng.byteLength<=maxImgBytes){
+                  const resourceKey=await this.feishu.upload('image',renderedPng,`${visual.title.slice(0,80)}.png`);
+                  uploaded={type:'image',content:JSON.stringify({image_key:resourceKey})};
+                }else{
+                  const bytes=new Uint8Array(readFileSync(htmlPath));
+                  const resourceKey=await this.feishu.upload('file',bytes,`${visual.title.slice(0,80)}.html`);
+                  uploaded={type:'file',content:JSON.stringify({file_key:resourceKey})};
+                }
               }
             }
             if(uploaded){

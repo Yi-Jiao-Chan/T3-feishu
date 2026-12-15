@@ -66,6 +66,8 @@ export interface RenderedVisual {
   imageBase64?: string;
   imageMimeType?: string;
   htmlAttachmentId?: string;
+  width?: number;
+  height?: number;
 }
 export interface TokenUsage {
   inputTokens: number;
