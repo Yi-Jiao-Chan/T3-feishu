@@ -190,12 +190,21 @@ async function mock(t: TestContext, timeoutMs = 3000, version = '0.1.15', extraP
                 { id: 'unrelated', type: 'boolean' },
                 { id: 'thought_level', type: 'select', options: [{ id: 'low' }, { id: 'high', isDefault: true }] },
               ] } },
-            ] },
+            ], usageLimits: {
+              checkedAt: time,
+              windows: [
+                { id: 'gemini-5h', kind: 'session', label: 'Gemini · 5h', usedPercent: 16, resetsAt: '2026-12-15T12:40:45.000Z', windowDurationMins: 300 },
+                { id: 'gemini-weekly', kind: 'weekly', label: 'Gemini · Weekly', usedPercent: 8, resetsAt: '2026-12-21T13:26:58.000Z', windowDurationMins: 10080 },
+              ],
+            } },
             { instanceId: 'claude-work', driver: 'claudeAgent', enabled: true },
             { instanceId: 'codex-side', driver: 'codex', enabled: true, models: [{ slug: 'reasoner', capabilities: { optionDescriptors: [
               { id: 'effort', type: 'select', options: [{ id: 'low' }, { id: 'xhigh' }] },
             ] } }] },
           ] });
+          break;
+        case 'server.refreshProviders':
+          result({ providers: [] });
           break;
         case 'orchestration.getTurnItem':
           if (payload.itemId !== 'thought' || Object.hasOwn(fullItems,'thought')) { result({ item: fullItems[String(payload.itemId)] }); break; }

@@ -501,9 +501,7 @@ function fixture(testContext: TestContext, overrides: Partial<Config> = {}) {
   const feishu = new FeishuStub();
   let store = new Store(directory);
   store.bind('main', { chatId: chat }, 'main', oldTimestamp);
-  let quotaSnapshot: { fiveHour?: { remainingPercent: number; resetTime?: string }; weekly?: { remainingPercent: number; resetTime?: string } } | undefined;
-  const agyQuota = { warm() {}, get: () => quotaSnapshot };
-  let bridge = new Bridge(structuredClone(config), store, t3, feishu, () => {}, agyQuota);
+  let bridge = new Bridge(structuredClone(config), store, t3, feishu, () => {});
   testContext.after(async () => {
     await bridge.stop();
     store.close();
@@ -511,14 +509,13 @@ function fixture(testContext: TestContext, overrides: Partial<Config> = {}) {
   });
   return {
     t3, feishu,
-    setQuota(next: typeof quotaSnapshot) { quotaSnapshot = next; },
     get store() { return store; },
     get bridge() { return bridge; },
     async restart(nextConfig = config) {
       await bridge.stop();
       store.close();
       store = new Store(directory);
-      bridge = new Bridge(structuredClone(nextConfig), store, t3, feishu, () => {}, agyQuota);
+      bridge = new Bridge(structuredClone(nextConfig), store, t3, feishu, () => {});
     },
   };
 }
@@ -2262,12 +2259,11 @@ test('uploads inline base64 visual PNG to card and deduplicates visual by visual
   assert.equal(uploads.length, 1, '同一 visual.id 应命中缓存不重复上传');
 });
 
-test('displays cache hit rate, TTFT, tok/s, duration and Agy quota on 2-line reply footer', async t => {
+test('displays cache hit rate, TTFT, tok/s, duration and T3 usageLimits countdown on 2-line reply footer', async t => {
   const f = fixture(t);
-  f.setQuota({
-    fiveHour: { remainingPercent: 85, resetTime: '2026-12-15T12:40:45Z' },
-    weekly: { remainingPercent: 92, resetTime: '2026-12-21T13:26:58Z' },
-  });
+  const now = Date.now();
+  const fiveHourReset = new Date(now + (80 * 60 + 30) * 1000).toISOString();
+  const weeklyReset = new Date(now + ((6 * 24 + 1) * 3600 + 30) * 1000).toISOString();
   const snap = f.t3.active.get('main')!;
   snap.completedTurnUsages = [
     { turnId: 'turn-1', usage: { inputTokens: 200_000, cachedInputTokens: 196_000, outputTokens: 800 } },
@@ -2285,6 +2281,10 @@ test('displays cache hit rate, TTFT, tok/s, duration and Agy quota on 2-line rep
       tokensPerSec: 160,
       durationMs: 10_000,
     },
+    usageLimits: [
+      { label: '5h', remainingPercent: 85, resetsAt: fiveHourReset },
+      { label: '7d', remainingPercent: 92, resetsAt: weeklyReset },
+    ],
   }));
   await f.bridge.tick();
 
@@ -2297,10 +2297,10 @@ test('displays cache hit rate, TTFT, tok/s, duration and Agy quota on 2-line rep
   );
   assert.equal(
     String(firstDoc.body.elements.at(-1)?.content),
-    "<font color='blue'>▰</font><font color='grey'>▱▱▱▱</font> <font color='grey'>200K/1.05M</font><font color='grey'> · </font><font color='grey'>缓存 98%</font><font color='grey'> │ </font><font color='grey'>5h </font><font color='green'>▰▰▰▰</font><font color='grey'>▱</font><font color='grey'> 85% (20:40)</font><font color='grey'> · </font><font color='grey'>7d </font><font color='green'>▰▰▰▰▰</font><font color='grey'> 92%</font>",
+    "<font color='blue'>▰</font><font color='grey'>▱▱▱▱</font> <font color='grey'>200K/1.05M</font><font color='grey'> · </font><font color='grey'>缓存 98%</font><font color='grey'> │ </font><font color='grey'>5h </font><font color='green'>▰▰▰▰</font><font color='grey'>▱</font><font color='grey'> 85% (1h 20m)</font><font color='grey'> · </font><font color='grey'>7d </font><font color='green'>▰▰▰▰▰</font><font color='grey'> 92% (6d 1h)</font>",
   );
 
-  // 非 Agy（如 Claude Code）会话不展示 Agy 额度，缓存 65% -> orange
+  // 无 usageLimits 时仅展示缓存，缓存 65% -> orange
   snap.messages.push(message('reply-turn-2', 'assistant', '第二轮回答', {
     runId: 'run-2',
     providerLabel: 'Claude Code',

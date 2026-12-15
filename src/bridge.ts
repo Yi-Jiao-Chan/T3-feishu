@@ -5,13 +5,13 @@ import { homedir } from 'node:os';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
 import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterMetricItem, type FooterQuotaItem, type FooterTag, type FooterTagColor, type HelpTableSection, type ReplyFooterLayout } from './cards.js';
-import { AgyQuotaPoller, formatQuotaReset, type AgyQuotaProvider, type QuotaGroupSnapshot } from './agy-quota.js';
+import { formatQuotaReset } from './usage-limits.js';
 import { renderHtmlToPng } from './html-screenshot.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type Submission, type Subagent, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage, type SlashCommand, type TokenUsage, type TurnMetrics } from './types.js';
+import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type QuotaWindow, type Submission, type Subagent, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage, type SlashCommand, type TokenUsage, type TurnMetrics } from './types.js';
 
 const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'stop', 'answer', 'btw', 'side']);
 
@@ -188,7 +188,7 @@ function buildFusionCFooter(
   contextText:string|undefined,
   turnMetrics?:TurnMetrics,
   totals?:TokenUsage,
-  agyQuota?:QuotaGroupSnapshot,
+  usageLimits?:QuotaWindow[],
 ):ReplyFooterLayout {
   const identity=[providerLabel,modelName].filter(Boolean).join(' · ')||'T3';
   const perf:string[]=[];
@@ -216,19 +216,13 @@ function buildFusionCFooter(
 
   const quotas:NonNullable<ReplyFooterLayout['quotas']>=[];
   const quotaBarColor=(pct:number):'green'|'orange'|'red'=>pct>=50?'green':pct>=20?'orange':'red';
-  if(agyQuota?.fiveHour){
+  for(const q of usageLimits??[]){
+    const reset=formatQuotaReset(q.resetsAt);
     quotas.push({
-      label:'5h',
-      percent:agyQuota.fiveHour.remainingPercent,
-      bar:{percent:agyQuota.fiveHour.remainingPercent,color:quotaBarColor(agyQuota.fiveHour.remainingPercent)},
-      reset:formatQuotaReset(agyQuota.fiveHour.resetTime,'5h'),
-    });
-  }
-  if(agyQuota?.weekly){
-    quotas.push({
-      label:'7d',
-      percent:agyQuota.weekly.remainingPercent,
-      bar:{percent:agyQuota.weekly.remainingPercent,color:quotaBarColor(agyQuota.weekly.remainingPercent)},
+      label:q.label,
+      percent:q.remainingPercent,
+      bar:{percent:q.remainingPercent,color:quotaBarColor(q.remainingPercent)},
+      ...(reset?{reset}:{}),
     });
   }
 
@@ -329,7 +323,6 @@ export class Bridge {
   constructor(
     readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,
     private log:Log=()=>{},
-    private readonly agyQuota:AgyQuotaProvider=new AgyQuotaPoller(),
   ) {
     this.cot=new CotDelivery(store,feishu,(event,fields)=>this.log(event,fields));
     this.queue=new QueueFeedback(store,feishu,log);
@@ -369,7 +362,6 @@ export class Bridge {
     }
   }
   async start(): Promise<void> {
-    this.agyQuota.warm();
     let info: { version: string; environmentId: string };
     try {
       info = await this.t3.info();
@@ -1486,13 +1478,13 @@ export class Bridge {
     const rawEffort=message.effort??saved.effort;
     const effort=rawEffort==='xhigh'?'Extra High':rawEffort?.replace(/^\w/,first=>first.toUpperCase());
     const totals=message.complete?this.store.threadTokenTotals(binding.thread_id):undefined;
-    const quota=message.complete&&providerLabel==='Agy'?this.agyQuota.get(modelName):undefined;
+    const quotas=message.complete?message.usageLimits:undefined;
     const hasLegacyFrozen=Boolean(!saved.footerLayout&&(saved.footerTags?.length||saved.footerMetrics?.length||saved.footerQuotas?.length||saved.metrics));
     let footerLayout=saved.footerLayout;
     if(!hasLegacyFrozen){
       const freshLayout=buildFusionCFooter(
         providerLabel,modelName,effort,window,resolvedContext,
-        message.complete?message.turnMetrics:undefined,totals,quota,
+        message.complete?message.turnMetrics:undefined,totals,quotas,
       );
       if(!footerLayout){
         footerLayout=freshLayout;

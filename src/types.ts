@@ -82,6 +82,11 @@ export interface TurnMetrics {
   tokensPerSec?: number;
   durationMs?: number;
 }
+export interface QuotaWindow {
+  label: string;
+  remainingPercent: number;
+  resetsAt?: string;
+}
 export interface ChatMessage {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
   runId?: string; complete: boolean; attachments: Attachment[];
@@ -93,6 +98,7 @@ export interface ChatMessage {
   effort?: string;
   contextWindow?: { usedTokens?: number; maxTokens?: number };
   turnMetrics?: TurnMetrics;
+  usageLimits?: QuotaWindow[];
 }
 export interface Reasoning { id: string; runId?: string; text: string; createdAt: string; complete: boolean; detailOmitted?: true }
 export interface Question {

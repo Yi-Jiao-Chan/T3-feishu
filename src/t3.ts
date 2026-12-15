@@ -4,6 +4,11 @@ import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
 import { clipPreview, publicToolText, toolPreview, toolSummaryTitle } from './tool-preview.js';
 import {
+  parseProviderUsageLimits,
+  selectProviderQuotaWindows,
+  type ProviderUsageLimits,
+} from './usage-limits.js';
+import {
   UncertainWriteError,
   type AnsweredRequest,
   type Attachment,
@@ -641,9 +646,11 @@ export class T3Client implements T3Port {
   #itemBodies = new Map<string, { revision: string; item: Json }>();
   #providerLabels = new Map<string, string>();
   #modelLabels = new Map<string, string>();
+  #providerUsageLimits = new Map<string, ProviderUsageLimits>();
   #runStreamMetrics = new Map<string, RunStreamMetrics>();
   readonly #bootedAt = Date.now();
   #catalogReadAt = 0;
+  #limitsRefreshAt = 0;
 
   constructor(options: Options) {
     this.#options = options;
@@ -1146,13 +1153,26 @@ export class T3Client implements T3Port {
   }
 
   async #loadProviderLabels(): Promise<void> {
-    if(Date.now()-this.#catalogReadAt<60000)return;
+    const now=Date.now();
+    if(now-this.#catalogReadAt<60000)return;
     try{
       const config=await this.#rpc('server.getConfig',{});
-      this.#providerLabels=new Map(rows(config.providers).map(p=>[string(p.instanceId),providerNames[string(p.driver)]||string(p.displayName)||string(p.name)||string(p.driver)||string(p.instanceId)]));
-      this.#modelLabels=new Map(rows(config.providers).flatMap(provider=>rows(provider.models).flatMap(model=>
+      const providers=rows(config.providers);
+      this.#providerLabels=new Map(providers.map(p=>[string(p.instanceId),providerNames[string(p.driver)]||string(p.displayName)||string(p.name)||string(p.driver)||string(p.instanceId)]));
+      this.#modelLabels=new Map(providers.flatMap(provider=>rows(provider.models).flatMap(model=>
         string(model.name)&&string(model.slug)?[[JSON.stringify([provider.instanceId,model.slug]),string(model.name)] as const]:[])));
-      this.#catalogReadAt=Date.now();
+      const limits=new Map<string,ProviderUsageLimits>();
+      for(const provider of providers){
+        const id=string(provider.instanceId);
+        const parsed=id?parseProviderUsageLimits(provider):undefined;
+        if(id&&parsed)limits.set(id,parsed);
+      }
+      this.#providerUsageLimits=limits;
+      this.#catalogReadAt=now;
+      if(now-this.#limitsRefreshAt>=120000){
+        this.#limitsRefreshAt=now;
+        void this.#rpc('server.refreshProviders',{limitsOnly:true,fresh:false}).catch(()=>{});
+      }
     }catch{/* A catalog read failure must not stop conversation synchronization. */}
   }
 
@@ -1253,7 +1273,12 @@ export class T3Client implements T3Port {
         if(instance)message.providerLabel=this.#providerLabels.get(instance)||instance;
         if(message.role==='assistant'&&message.runId){
           Object.assign(message,replyMetadata.get(message.runId));
+          const rawModelSlug=message.model;
           if(instance&&message.model)message.model=this.#modelLabels.get(JSON.stringify([instance,message.model]))??message.model;
+          if(message.complete&&instance){
+            const quotas=selectProviderQuotaWindows(this.#providerUsageLimits.get(instance),rawModelSlug,message.model);
+            if(quotas.length)message.usageLimits=quotas;
+          }
         }
         messages.set(message.id, message);
       }
