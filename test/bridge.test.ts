@@ -10,6 +10,7 @@ import type { Config } from '../src/config.js';
 import { Store, stableId } from '../src/store.js';
 import {
   FeishuRateLimitError,
+  RetryableCotError,
   UncertainWriteError,
   type Attachment,
   type CardClick,
@@ -905,6 +906,7 @@ test('skips finished historical agents and never forwards an unbound board card 
   assert.equal(findSent(f.feishu,'子任务看板仅同步进度'),undefined,'发送尚未确认时回复先等待对账');
   f.store.db.prepare("UPDATE outbox SET retry_at=0 WHERE key LIKE 'subagent%'").run();
   await f.bridge.tick();
+  f.store.db.prepare('UPDATE inbox SET retry_at=0').run();
   await f.bridge.tick();
   assert.equal(f.t3.submissions.length,0);
   assert.equal(findSent(f.feishu,'子任务看板仅同步进度')?.target.rootId,board.id);
@@ -1347,10 +1349,11 @@ test('reconciles a committed T3 message after ACK loss and a SQLite reopen', asy
   await app.bridge.accept(input);
   await app.bridge.tick();
   assert.equal(app.t3.submissions.length, 1);
-  assert.equal(app.store.pending().length, 1);
+  assert.equal(app.store.pending(Date.now() + 60_000).length, 1);
   const committed = app.t3.submissions[0]!.submission.messageId;
 
   await app.restart();
+  app.store.db.prepare('UPDATE inbox SET retry_at=0').run();
   await app.bridge.accept(input);
   await app.bridge.tick();
   await app.bridge.tick();
@@ -1684,6 +1687,7 @@ test('attaches an existing T3 desktop side chat to its parent group exactly once
   assert.equal(f.t3.submissions.length,0,'an uncertain topic must never route to the main session');
   f.store.db.prepare("UPDATE outbox SET retry_at=0 WHERE key LIKE 'desktop-side:%'").run();
   await f.bridge.tick();
+  f.store.db.prepare('UPDATE inbox SET retry_at=0').run();
   await f.bridge.tick();
   assert.equal(f.store.binding(child.thread.id)?.root_id,root.id);
   assert.deepEqual(f.t3.submissions.map(call=>call.threadId),[child.thread.id]);
@@ -2413,4 +2417,130 @@ test('recovers from changing reaction state when Feishu has no existing reaction
   const saved = JSON.parse(f.store.meta(`queueReaction:${input.id}`)!) as { changing?: boolean; emoji: string };
   assert.equal(saved.changing, undefined);
   assert.equal(saved.emoji, 'CheckMark');
+});
+
+test('CoT retries with exponential backoff on rate limit or transient origin GET errors', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const f = fixture(t);
+  const snap = f.t3.active.get('main')!;
+  const now = new Date().toISOString();
+  snap.activeRunId = 'run-cot-retry';
+  snap.cotRuns = [{
+    threadId: 'main', runId: 'run-cot-retry', createdAt: now, status: 'inProgress',
+    items: [{ id: 'r1', kind: 'reasoning', text: '分析中', complete: false, timestamp: Date.now() }],
+  }];
+
+  let calls = 0;
+  const origCreateCot = f.feishu.createCot.bind(f.feishu);
+  f.feishu.createCot = async (target, origin) => {
+    calls++;
+    if (calls === 1) throw new RetryableCotError('HTTP 503');
+    if (calls === 2) throw new FeishuRateLimitError('rate limited');
+    return origCreateCot(target, origin);
+  };
+
+  await f.bridge.tick();
+  assert.equal(calls, 1);
+  const key = stableId('cot', 'main', 'run-cot-retry');
+  const row1 = f.store.db.prepare('SELECT state, attempts, retry_at FROM cot_streams WHERE key=?').get(key) as { state: string; attempts: number; retry_at: number };
+  assert.equal(row1.state, 'ready');
+  assert.equal(row1.attempts, 1);
+  assert(row1.retry_at >= Date.now() + 5_000);
+
+  // Too early: must not retry before retry_at.
+  await f.bridge.tick();
+  assert.equal(calls, 1);
+
+  // After 5s: second attempt hits rate limit -> backs off 10s.
+  t.mock.timers.tick(5_000);
+  await f.bridge.tick();
+  assert.equal(calls, 2);
+  const row2 = f.store.db.prepare('SELECT state, attempts, retry_at FROM cot_streams WHERE key=?').get(key) as { state: string; attempts: number; retry_at: number };
+  assert.equal(row2.state, 'ready');
+  assert.equal(row2.attempts, 2);
+  assert(row2.retry_at >= Date.now() + 10_000);
+
+  // After 10s: succeeds and resets attempts.
+  t.mock.timers.tick(10_000);
+  await f.bridge.tick();
+  assert.equal(calls, 3);
+  const row3 = f.store.db.prepare('SELECT state, attempts, cot_id FROM cot_streams WHERE key=?').get(key) as { state: string; attempts: number; cot_id: string | null };
+  assert.equal(row3.attempts, 0);
+  assert.ok(row3.cot_id);
+});
+
+test('reports clear cards for oversized incoming messages and attachments without retrying forever', async t => {
+  const f = fixture(t);
+
+  // Oversized text (>48000 chars) and too many attachments (>8) stage clear warning cards.
+  await f.bridge.accept(incoming('om_huge_text', 'a'.repeat(48_001)));
+  await f.bridge.accept({
+    ...incoming('om_many_files', 'too many'),
+    resources: Array.from({ length: 9 }, (_, i) => ({ kind: 'file' as const, key: `fk_${i}`, name: `f${i}.txt` })),
+  });
+  await f.bridge.tick();
+  const warnings = [...f.feishu.sent.values()].filter(s => s.message.content.includes('消息过长或附件数量超过上限'));
+  assert.equal(warnings.length, 2);
+  assert.equal(f.t3.submissions.length, 0);
+
+  // Attachment exceeding maxAttachmentBytes marks inbox row as failed and sends a clear card.
+  let downloads = 0;
+  f.feishu.download = async () => {
+    downloads++;
+    throw new Error('Feishu resource exceeds the size limit');
+  };
+  await f.bridge.accept({
+    ...incoming('om_big_file', 'check this'),
+    resources: [{ kind: 'file', key: 'fk_big', name: 'huge.zip' }],
+  });
+  await f.bridge.tick();
+  await f.bridge.tick();
+  assert.equal(downloads, 1, 'oversized attachment must fail permanently without retrying');
+  assert(findSent(f.feishu, '附件为空或超过大小限制'));
+  const inboxRow = f.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(stableId('in', appId, 'om_big_file')) as { state: string };
+  assert.equal(inboxRow.state, 'failed');
+});
+
+test('handleClick recovers pending operation and sends feedback cards on expired, invalid or failed clicks', async t => {
+  const f = fixture(t);
+
+  // 1. Expired action token sends an expiry feedback card instead of going silent.
+  const expiredToken = f.store.action('main', chat, 'req_expired', { decision: 'accept' });
+  f.store.db.prepare('UPDATE actions SET expires_at=? WHERE token=?').run(new Date(Date.now() - 60_000).toISOString(), expiredToken);
+  await f.bridge.acceptClick({ id: 'cb_expired', appId, senderId: owner, chatId: chat, messageId: 'om_any', token: expiredToken });
+  await f.bridge.tick();
+  assert(findSent(f.feishu, '这张操作卡片已过期或失效'));
+
+  // 2. Blank firstInput on /new card sends a clear validation prompt.
+  await f.bridge.accept({ ...incoming('om_new_blank', '/new'), isPrivate: false, mentioned: true, chatId: 'oc_blank_new' });
+  await f.bridge.tick();
+  const picker = findSent(f.feishu, '新建 T3 会话')!;
+  await f.bridge.acceptClick(formClick(picker, 'cb_blank_new', { q0: 'option_0', q1: 'option_0', q2: 'option_0', q3: '   ' }));
+  await f.bridge.tick();
+  assert(findSent(f.feishu, '请先选择项目并填写首轮输入后再提交'));
+
+  // 3. handleClick resumes a persisted operation:<row.id> even if the original action token was pruned.
+  const resumeId = stableId('click', appId, 'cb_resume_op');
+  f.store.accept('action', resumeId, { id: 'cb_resume_op', appId, senderId: owner, chatId: 'oc_resume_new', messageId: 'om_p', token: 'pruned_token' });
+  const draftId = stableId('new-draft', 'resumed');
+  f.store.setMeta(`operation:${resumeId}`, JSON.stringify({
+    kind: 'create', project: 'proj-1', id: stableId('new', draftId), firstInput: '恢复创建任务',
+    draftId, target: { chatId: 'oc_resume_new' }, createdAt: new Date().toISOString(),
+  }));
+  await f.bridge.tick();
+  assert(f.store.target('oc_resume_new'), 'operation:<row.id> must recover through handleClick');
+  assert.equal(f.t3.submissions.at(-1)?.submission.text, '恢复创建任务');
+
+  // 4. Failed action click (e.g. T3 rejects respond) sends an error feedback card.
+  f.t3.active.get('main')!.requests.push(structuredClone(approval));
+  await f.bridge.tick();
+  const approvalCard = findSent(f.feishu, approval.title)!;
+  const origRespond = f.t3.respond.bind(f.t3);
+  f.t3.respond = async () => { throw new Error('command rejected by server'); };
+  await f.bridge.acceptClick({
+    id: 'cb_reject_err', appId, senderId: owner, chatId: chat, messageId: approvalCard.id, token: cardToken(approvalCard),
+  });
+  await f.bridge.tick();
+  f.t3.respond = origRespond;
+  assert(findSent(f.feishu, 'T3 或飞书拒绝了这次卡片操作'));
 });

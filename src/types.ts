@@ -15,6 +15,7 @@ export interface PlatformMessage { type: 'interactive' | 'text' | 'image' | 'fil
 export interface CotMessage { messageId: string; cotId: string }
 export interface CotEvent { event_type: string; content: string; timestamp: number }
 export class CotRejectedError extends Error {}
+export class RetryableCotError extends Error {}
 export interface CotItem {
   id: string; kind: 'reasoning' | 'tool'; text?: string; title?: string;
   messageId?: string; detailOmitted?: true;

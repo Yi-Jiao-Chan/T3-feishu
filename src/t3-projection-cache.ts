@@ -53,10 +53,10 @@ export class ProjectionCache {
   }
 
   setWatched(threadId: string, sequence: number): void {
-    this.#watchedThreads.set(threadId, sequence);
+    if (this.#watchedThreads.has(threadId)) this.#watchedThreads.set(threadId, sequence);
   }
 
-  watch(threadId: string, sequence: number): void {
+  watch(threadId: string, sequence: number): string | undefined {
     const prevWatched = this.#watchedThreads.get(threadId);
     this.#watchedThreads.delete(threadId);
     this.#watchedThreads.set(threadId, prevWatched === undefined ? sequence : Math.max(prevWatched, sequence));
@@ -66,8 +66,10 @@ export class ProjectionCache {
         this.#watchedThreads.delete(oldest);
         this.#projections.delete(oldest);
         this.#history.delete(oldest);
+        return oldest;
       }
     }
+    return undefined;
   }
 
   getProjection(threadId: string): CachedProjection | undefined {

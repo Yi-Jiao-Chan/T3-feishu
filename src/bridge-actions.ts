@@ -3,7 +3,7 @@ import { Store, stableId, type Binding, type Inbox } from './store.js';
 import { card, helpCard, type HelpTableSection } from './cards.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP } from './notifications.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { UncertainWriteError, type CardClick, type FeishuPort, type Incoming, type PendingRequest, type PlatformMessage, type Question, type QueueAction, type SlashCommand, type Submission, type T3Port, type Target, type ThreadInfo, type ThreadSnapshot } from './types.js';
+import { UncertainWriteError, type Attachment, type CardClick, type FeishuPort, type Incoming, type PendingRequest, type PlatformMessage, type Question, type QueueAction, type SlashCommand, type Submission, type T3Port, type Target, type ThreadInfo, type ThreadSnapshot } from './types.js';
 import { uploadIncomingResources } from './media-sync.js';
 import { activateTopic, allowed, allowedBinding, ensureManagedGroup } from './session-routing.js';
 
@@ -331,17 +331,20 @@ async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<
         if (!ensured) throw new Error('group creation needs review');
         bound = { chatId: ensured.chatId };
       }
-      if (!ctx.store.binding(op.id)) ctx.store.bind(op.id, bound, title, op.createdAt);
-      if (op.kind === 'create' && op.draftId) {
-        // Retire the picker form so it cannot be submitted again.
-        ctx.store.stage(`new-draft:${op.draftId}`, op.target, card('会话已创建',
-          op.group ? `${title}\n\n已在新群「📌 🤖 ${title}」中继续，回复会同步到该群。` :
-            `${title}\n\n首轮输入已提交，回复会继续同步到${op.target.rootId ? '本话题' : '本群'}。`));
-      }
       const submission = op.kind === 'create'
         ? { commandId: stableId('create-send', op.id), messageId: stableId('create-message', op.id), text: op.firstInput, attachments: [] }
         : { commandId: stableId('side-send', row.id), messageId: stableId('side-message', row.id), text: op.question, attachments: [] };
-      ctx.store.prepare(row.id, op.id, submission); ctx.store.state(row.id, 'pending');
+      ctx.store.transaction(() => {
+        if (!ctx.store.binding(op.id)) ctx.store.bind(op.id, bound, title, op.createdAt);
+        if (op.kind === 'create' && op.draftId) {
+          // Retire the picker form so it cannot be submitted again.
+          ctx.store.stage(`new-draft:${op.draftId}`, op.target, card('会话已创建',
+            op.group ? `${title}\n\n已在新群「📌 🤖 ${title}」中继续，回复会同步到该群。` :
+              `${title}\n\n首轮输入已提交，回复会继续同步到${op.target.rootId ? '本话题' : '本群'}。`));
+        }
+        ctx.store.prepare(row.id, op.id, submission);
+        ctx.store.state(row.id, 'pending');
+      });
       // Sending has its own journal and read reconciliation; do not classify a failed read as a failed write.
       await dispatch(ctx, { ...row, thread_id: op.id }, submission); return;
     }
@@ -384,7 +387,10 @@ async function createNewSession(ctx: ActionContext, row: Inbox, click: CardClick
     reply(ctx, row, { chatId: click.chatId, rootId: draft.rootId || undefined }, '当前位置已绑定会话，这张卡片已失效。');
     ctx.store.state(row.id, 'done'); return;
   }
-  if (!project || !firstInput) { ctx.store.state(row.id, 'ignored'); return; }
+  if (!project || !firstInput) {
+    reply(ctx, row, { chatId: click.chatId, rootId: draft.rootId || undefined }, '请先选择项目并填写首轮输入后再提交。');
+    ctx.store.state(row.id, 'ignored'); return;
+  }
   // The draft ID keeps every submission of the same card on one thread ID, so
   // resubmitting or retrying a click reconciles instead of duplicating.
   await operation(ctx, row, {
@@ -406,7 +412,7 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, threads: Thr
     const topic = ctx.store.managedTopic(m.chatId, m.rootId);
     if (topic) {
       if (topic.message_id) binding = activateTopic(ctx.store, topic.key, m.chatId, m.rootId, ctx.onTopicActivated);
-      else if (topic.state !== 'needs-review') return;
+      else if (topic.state !== 'needs-review') { ctx.store.deferInbox(row.id, 3_000); return; }
       if (!binding) {
         if (topic.key.startsWith('subagent-board:')) {
           reply(ctx, row, target, '子任务看板仅同步进度。如需输入或提问，请直接在主会话中发送消息。');
@@ -505,7 +511,18 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, threads: Thr
     if (!args.length || m.resources.length) { reply(ctx, row, target, '用法 /btw <问题>，这一入口只接收文字。'); ctx.store.state(row.id, 'done'); return; }
     await sideChat(ctx, row, binding, args.join(' ')); return;
   }
-  const attachments = await uploadIncomingResources(ctx, row, m, binding.thread_id);
+  let attachments: Attachment[];
+  try {
+    attachments = await uploadIncomingResources(ctx, row, m, binding.thread_id);
+  } catch (e) {
+    if (e instanceof Error && /exceeds the (?:size|supported size)/i.test(e.message)) {
+      const limitMb = Math.round((ctx.config.maxAttachmentBytes / (1024 * 1024)) * 10) / 10;
+      reply(ctx, row, target, `附件为空或超过大小限制（单文件上限 ${limitMb} MB，图片上限 10 MB），请检查后重新发送。`);
+      ctx.store.state(row.id, 'failed');
+      return;
+    }
+    throw e;
+  }
   const submission: Submission = { commandId: stableId('command', row.id), messageId: stableId('message', row.id), text: text || '请查看附件。', attachments };
   ctx.store.prepare(row.id, binding.thread_id, submission);
   await dispatch(ctx, { ...row, thread_id: binding.thread_id }, submission);
@@ -514,8 +531,23 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, threads: Thr
 export async function handleClick(ctx: ActionContext, row: Inbox): Promise<void> {
   // A card-driven create that already bound its thread retries only the send.
   if (row.submission) { await dispatch(ctx, row, JSON.parse(row.submission) as Submission); return; }
+  const pendingOperation = ctx.store.meta(`operation:${row.id}`);
+  if (pendingOperation) { await operation(ctx, row, JSON.parse(pendingOperation)); return; }
   const click = JSON.parse(row.payload) as CardClick, a = ctx.store.getAction(click.token);
-  if (!a || a.chat_id !== click.chatId || Date.parse(a.expires_at) < Date.now()) { ctx.store.state(row.id, 'ignored'); return; }
+  if (!a || a.chat_id !== click.chatId || Date.parse(a.expires_at) < Date.now()) {
+    if (!a || a.chat_id === click.chatId) {
+      let rootId: string | undefined;
+      if (a) {
+        const binding = a.thread_id ? ctx.store.binding(a.thread_id) : undefined;
+        rootId = binding?.root_id || undefined;
+        if (!rootId) {
+          try { rootId = (JSON.parse(a.payload) as { new?: { rootId?: string } }).new?.rootId || undefined; } catch { /* ignore */ }
+        }
+      }
+      ctx.store.stage(`expired-action:${click.messageId}`, { chatId: click.chatId, rootId }, card('T3 飞书', '这张操作卡片已过期或失效，请重新触发后再提交。'));
+    }
+    ctx.store.state(row.id, 'ignored'); return;
+  }
   const action = JSON.parse(a.payload) as { decision?: string; question?: boolean; queue?: QueueAction; new?: NewSessionDraft };
   if (action.new) { await createNewSession(ctx, row, click, action.new); return; }
   if (!action.queue && ctx.store.deliveredId(`request:${a.thread_id}:${a.request_id}`) !== click.messageId) {
@@ -545,18 +577,22 @@ export async function handleClick(ctx: ActionContext, row: Inbox): Promise<void>
   if (!req) { ctx.store.state(row.id, 'done'); return; }
   if (action.decision) { if (!req.decisions.includes(action.decision)) { ctx.store.state(row.id, 'ignored'); return; } await performResponse(ctx, row, a.thread_id, req, { decision: action.decision }); }
   else if (action.question) {
+    const invalidQuestion = () => {
+      reply(ctx, row, { chatId: click.chatId, rootId: binding.root_id || undefined }, '请完整填写所有问题的有效选项或内容后再提交。');
+      ctx.store.state(row.id, 'ignored');
+    };
     const answers: Record<string, string[]> = {};
     for (let i = 0; i < req.questions.length; i++) {
       const q = req.questions[i]!, value = click.form?.[`q${i}`];
       if (q.options.length) {
         const selected = q.multiple ? value : [value];
-        if (!Array.isArray(selected) || !selected.length || !selected.every(v => typeof v === 'string')) { ctx.store.state(row.id, 'ignored'); return; }
+        if (!Array.isArray(selected) || !selected.length || !selected.every(v => typeof v === 'string')) { invalidQuestion(); return; }
         const labels = selected.map(v => q.options.find((_, index) => v === `option_${index}`));
-        if (labels.some(label => label === undefined)) { ctx.store.state(row.id, 'ignored'); return; }
+        if (labels.some(label => label === undefined)) { invalidQuestion(); return; }
         // Keep option labels intact, including commas; T3 maps them to native option values.
         answers[q.id] = [...new Set(labels as string[])];
       } else {
-        if (typeof value !== 'string' || !value.trim()) { ctx.store.state(row.id, 'ignored'); return; }
+        if (typeof value !== 'string' || !value.trim()) { invalidQuestion(); return; }
         answers[q.id] = [value];
       }
     }

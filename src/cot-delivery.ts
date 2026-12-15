@@ -1,7 +1,7 @@
 import { Store, stableId } from './store.js';
 import { card, errorFields, splitText } from './cards.js';
 import { planCot, closeCotSegment, nextCotSegment, type CotState } from './cot.js';
-import { CotRejectedError, type CotDocument, type CotItem, type CotMessage, type FeishuPort, type Target } from './types.js';
+import { CotRejectedError, FeishuRateLimitError, RetryableCotError, type CotDocument, type CotItem, type CotMessage, type FeishuPort, type Target } from './types.js';
 
 const ORIGIN_WAIT_MS=30_000;
 
@@ -9,6 +9,7 @@ interface Stream {
   key: string; thread_id: string; run_id: string; chat_id: string; root_id: string;
   origin_id: string; document: string; confirmed: string | null; state: string;
   message_id: string | null; cot_id: string | null; created_at: string;
+  retry_at: number; attempts: number;
 }
 
 interface CotItemRow { item_id: string; position: number; payload: string; hash: string }
@@ -46,13 +47,11 @@ export class CotDelivery {
     if(items.length||!meta.items.length)return {...meta,items};
     // Legacy rows from before the split keep their items inline. Migrate them
     // once inside a transaction, then slim the stored document.
-    this.store.db.exec('BEGIN IMMEDIATE');
-    try{
+    this.store.transaction(()=>{
       const insert=this.store.db.prepare('INSERT INTO cot_items(stream_key,item_id,position,payload,hash) VALUES(?,?,?,?,?)');
       meta.items.forEach((item,position)=>{const payload=JSON.stringify(item);insert.run(row.key,item.id,position,payload,stableId(payload));});
       this.store.db.prepare('UPDATE cot_streams SET document=? WHERE key=?').run(JSON.stringify({...meta,items:[]}),row.key);
-      this.store.db.exec('COMMIT');
-    }catch(error){this.store.db.exec('ROLLBACK');throw error;}
+    });
     return meta;
   }
 
@@ -132,13 +131,11 @@ export class CotDelivery {
         const merged={...doc,items:mergeItems()};
         const next=nextCotSegment(merged,confirmed,true);
         next.lastSteerMessageId=merged.steerMessageId;
-        this.store.db.exec('BEGIN IMMEDIATE');
-        try{
+        this.store.transaction(()=>{
           this.applyItems(key,this.diffItems(key,merged.items));
           this.store.db.prepare("UPDATE cot_streams SET state='ready',document=?,confirmed=?,message_id=NULL,cot_id=NULL,origin_id='' WHERE key=?")
             .run(JSON.stringify({...merged,items:[]}),JSON.stringify(next),key);
-          this.store.db.exec('COMMIT');
-        }catch(error){this.store.db.exec('ROLLBACK');throw error;}
+        });
         return staged(merged);
       }
       doc={...doc,items:mergeItems()};
@@ -147,15 +144,13 @@ export class CotDelivery {
     // unchanged document no longer masks item deltas, so the wake-up condition
     // also considers whether any cot_items row was touched.
     const pending=this.diffItems(key,doc.items);
-    this.store.db.exec('BEGIN IMMEDIATE');
-    try{
+    this.store.transaction(()=>{
       this.applyItems(key,pending);
       this.store.db.prepare(`INSERT INTO cot_streams(key,thread_id,run_id,chat_id,root_id,document,created_at) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(key) DO UPDATE SET document=excluded.document,
         state=CASE WHEN cot_streams.state='active' AND (cot_streams.document<>excluded.document OR ?<>0) THEN 'ready' ELSE cot_streams.state END`)
         .run(key,doc.threadId,doc.runId,target.chatId,target.rootId??'',JSON.stringify({...doc,items:[]}),new Date().toISOString(),pending.length?1:0);
-      this.store.db.exec('COMMIT');
-    }catch(error){this.store.db.exec('ROLLBACK');throw error;}
+    });
     if(previous?.state==='fallback')this.fallback(this.get(key)!);
     return staged(doc);
   }
@@ -190,7 +185,7 @@ export class CotDelivery {
   }
 
   async flush(): Promise<void> {
-    const rows=this.store.db.prepare("SELECT key FROM cot_streams WHERE state='ready' ORDER BY created_at LIMIT 64").all();
+    const rows=this.store.db.prepare("SELECT key FROM cot_streams WHERE state='ready' AND retry_at<=? ORDER BY created_at LIMIT 64").all(Date.now());
     let budget=24;
     for(const entry of rows){
       for(let step=0;step<6&&budget>0;step++){
@@ -246,20 +241,30 @@ export class CotDelivery {
           const result=await perform();
           if(phase==='create'){
             if(!result?.messageId||!result.cotId)throw new Error('Native CoT identity not confirmed');
-            this.store.db.prepare("UPDATE cot_streams SET state='ready',message_id=?,cot_id=?,origin_id=? WHERE key=?")
+            this.store.db.prepare("UPDATE cot_streams SET state='ready',message_id=?,cot_id=?,origin_id=?,attempts=0,retry_at=0 WHERE key=?")
               .run(result.messageId,result.cotId,origin??'',row.key);
           }else if(phase==='complete'&&state?.segmentFinished&&!state.finished){
             const next=nextCotSegment(doc,state);
             next.lastSteerMessageId=doc.steerMessageId;
             // Clear the stored origin so the next segment re-resolves it —
             // potentially the fresh steer message instead of the old input.
-            this.store.db.prepare("UPDATE cot_streams SET state='ready',confirmed=?,message_id=NULL,cot_id=NULL,origin_id='' WHERE key=?")
+            this.store.db.prepare("UPDATE cot_streams SET state='ready',confirmed=?,message_id=NULL,cot_id=NULL,origin_id='',attempts=0,retry_at=0 WHERE key=?")
               .run(JSON.stringify(next),row.key);
           }else{
-            this.store.db.prepare('UPDATE cot_streams SET state=?,confirmed=? WHERE key=?')
+            this.store.db.prepare('UPDATE cot_streams SET state=?,confirmed=?,attempts=0,retry_at=0 WHERE key=?')
               .run(phase==='complete'?'closed':'ready',JSON.stringify(after),row.key);
           }
         }catch(error){
+          if(error instanceof FeishuRateLimitError || error instanceof RetryableCotError){
+            const attempts=(row.attempts??0)+1;
+            if(attempts<=8){
+              const delay=Math.min(300_000,5_000*(1<<Math.min(attempts-1,6)));
+              this.store.db.prepare("UPDATE cot_streams SET state='ready',attempts=?,retry_at=? WHERE key=?")
+                .run(attempts,Date.now()+delay,row.key);
+              this.log('cot.deferred',{streamKey:row.key,attempts,delayMs:delay,...errorFields(error)});
+              break;
+            }
+          }
           const rejected=error instanceof CotRejectedError;
           const fallback=rejected&&phase==='create'&&!state?.started&&!(state?.segment);
           this.store.db.prepare('UPDATE cot_streams SET state=? WHERE key=?').run(fallback?'fallback':rejected?'rejected':'unknown',row.key);

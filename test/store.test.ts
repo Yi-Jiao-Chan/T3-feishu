@@ -89,3 +89,53 @@ test('stage does not overwrite in-flight sending state and pruneExpired removes 
   assert.equal(store.getAction(expiredToken), undefined);
   assert(store.getAction(freshToken));
 });
+
+test('delivered clears attempt payload/hash on sent and hasPendingWork skips blocked or deferred rows', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  const store = fixture(t);
+
+  store.stage('parent', { chatId: 'c1' }, card('p', 'p'));
+  const parent = store.deliveries()[0]!;
+  store.delivering('parent', parent.payload, parent.hash);
+  store.delivered('parent', 'om_parent', parent.hash);
+  const sentRow = store.db.prepare('SELECT state, attempt_payload, attempt_hash FROM outbox WHERE key=?').get('parent') as {
+    state: string; attempt_payload: string | null; attempt_hash: string | null;
+  };
+  assert.equal(sentRow.state, 'sent');
+  assert.equal(sentRow.attempt_payload, null);
+  assert.equal(sentRow.attempt_hash, null);
+
+  // Child blocked by a needs-review parent must not wake hasPendingWork.
+  store.stage('stuck-parent', { chatId: 'c1' }, card('s', 's'));
+  store.db.prepare("UPDATE outbox SET state='needs-review' WHERE key='stuck-parent'").run();
+  store.stage('blocked-child', { chatId: 'c1' }, card('c', 'c'), undefined, 'stuck-parent');
+  assert.equal(store.hasPendingWork(Date.now()), false);
+
+  // Deferred inbox row backs off exponentially and respects retry_at.
+  store.accept('message', 'in-1', {
+    id: 'om_1', appId: 'cli_a', senderId: 'ou_1', chatId: 'c1', isPrivate: true, mentioned: false, text: 'hi', resources: [],
+  });
+  assert.equal(store.hasPendingWork(Date.now()), true);
+  store.deferInbox('in-1'); // +3s
+  assert.equal(store.pending(Date.now()).length, 0);
+  assert.equal(store.hasPendingWork(Date.now()), false);
+  t.mock.timers.tick(3_000);
+  assert.equal(store.pending(Date.now()).length, 1);
+  assert.equal(store.hasPendingWork(Date.now()), true);
+  store.deferInbox('in-1'); // +6s
+  t.mock.timers.tick(5_000);
+  assert.equal(store.pending(Date.now()).length, 0);
+  t.mock.timers.tick(1_000);
+  assert.equal(store.pending(Date.now()).length, 1);
+
+  // Nested transaction rolls back atomically on error.
+  assert.throws(() => {
+    store.transaction(() => {
+      store.bind('t-tx', { chatId: 'c-tx' }, 'Tx', new Date().toISOString());
+      store.prepare('in-1', 't-tx', { commandId: 'cmd', messageId: 'msg', text: 'hi', attachments: [] });
+      throw new Error('boom');
+    });
+  }, /boom/);
+  assert.equal(store.binding('t-tx'), undefined);
+  assert.equal(store.isOrigin('msg'), false);
+});

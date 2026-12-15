@@ -4,7 +4,7 @@ import * as lark from '@larksuiteoapi/node-sdk';
 import { enableCardFrames, type Diagnostic } from './feishu-ws.js';
 import { feishuSendBody, normalizeCardContent } from './cards.js';
 import {
-  CotRejectedError, FeishuRateLimitError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
+  CotRejectedError, FeishuRateLimitError, RetryableCotError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
   type Incoming, type Json, type PlatformMessage,
   type Resource, type Target, UncertainWriteError,
 } from './types.js';
@@ -270,6 +270,13 @@ class FeishuApiError extends Error {
   }
 }
 
+function isRateLimitError(error: unknown, includeCot = false): error is FeishuApiError {
+  if (!(error instanceof FeishuApiError)) return false;
+  if (error.status === 429) return true;
+  const statusOk = error.status === undefined || (error.status < 500 && error.status !== 408);
+  return statusOk && (error.code === 99991400 || error.code === 230020 || (includeCot && error.code === 230049));
+}
+
 function createHttpClient(timeoutMs: number) {
   const http = lark.defaultHttpInstance.create({
     timeout: timeoutMs,
@@ -443,7 +450,7 @@ export class FeishuGateway implements FeishuPort {
 
   async createGroup(ownerId: string, title: string, uuid: string): Promise<string> {
     const operation = 'create group';
-    const result = await this.json(operation, {
+    const result = await this.messageWrite(operation, {
       method: 'POST', url: `${IM}/chats`,
       params: { user_id_type: 'open_id', uuid, set_bot_manager: true },
       data: {
@@ -539,9 +546,18 @@ export class FeishuGateway implements FeishuPort {
     const receiveId = pathSegment(target.chatId);
     const source = target.rootId || origin;
     if (source) {
-      const result = await this.json('verify native CoT origin', {
-        method: 'GET', url: `${IM}/messages/${pathSegment(source)}`,
-      });
+      let result: Json;
+      try {
+        result = await this.json('verify native CoT origin', {
+          method: 'GET', url: `${IM}/messages/${pathSegment(source)}`,
+        });
+      } catch (error) {
+        if (isRateLimitError(error)) throw new FeishuRateLimitError('Feishu verify native CoT origin was rate limited');
+        if (error instanceof FeishuApiError && (error.status === 408 || (error.status !== undefined && error.status >= 500) || (error.status === undefined && !error.code))) {
+          throw new RetryableCotError(error.message);
+        }
+        throw error;
+      }
       const items = object(result.data)?.items;
       const matched = Array.isArray(items) && items.some(raw => {
         const item = object(raw);
@@ -736,9 +752,7 @@ export class FeishuGateway implements FeishuPort {
     try{
       return await this.json(operation,request);
     }catch(error){
-      if(error instanceof FeishuApiError&&(error.status===429||
-          (error.status===undefined||error.status<500&&error.status!==408)&&
-          (error.code===99991400||error.code===230020))){
+      if(isRateLimitError(error)){
         throw new FeishuRateLimitError(`Feishu ${operation} was rate limited`);
       }
       throw error;
@@ -749,9 +763,11 @@ export class FeishuGateway implements FeishuPort {
     try {
       return await this.json(operation, request);
     } catch (error) {
+      if (isRateLimitError(error, true)) {
+        throw new FeishuRateLimitError(`Feishu ${operation} was rate limited`);
+      }
       if (error instanceof FeishuApiError && error.code &&
-          error.code !== 230049 && error.code !== 99991400 &&
-          error.status !== 408 && error.status !== 429 && (error.status === undefined || error.status < 500)) {
+          error.status !== 408 && (error.status === undefined || error.status < 500)) {
         throw new CotRejectedError(error.message);
       }
       throw error;

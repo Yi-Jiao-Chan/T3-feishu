@@ -156,7 +156,16 @@ export class Bridge {
       }
     }
     if (!this.authorized(message)) { this.log('input.ignored', { messageId: message.id, reason: 'unauthorized' }); return; }
-    if (!message.id || message.text.length > 48000 || message.resources.length > 8) { this.log('input.ignored', { messageId: message.id, reason: 'invalid-or-oversized' }); return; }
+    if (!message.id) { this.log('input.ignored', { messageId: message.id, reason: 'invalid-or-oversized' }); return; }
+    if (message.text.length > 48000 || message.resources.length > 8) {
+      this.log('input.ignored', { messageId: message.id, reason: 'invalid-or-oversized' });
+      if (message.isPrivate || message.mentioned) {
+        this.store.stage(`oversized:${stableId('in', message.appId, message.id)}`, { chatId: message.chatId, rootId: message.rootId },
+          card('T3 飞书', '消息过长或附件数量超过上限（最多 48,000 字 / 8 个附件），请精简或分批发送。'));
+        if (this.timer) this.scheduleTick('inbox');
+      }
+      return;
+    }
     const accepted = this.store.accept('message', stableId('in', message.appId, message.id), message);
     this.log('input.received', { messageId: message.id, chatId: message.chatId, accepted, mentioned: message.mentioned });
     // Only durable intake here. Platform ACK must not wait for T3 or Feishu I/O.
@@ -290,25 +299,47 @@ export class Bridge {
     } catch (e) { this.log('poll.deferred', { kind: errorCode(e) }); }
     finally { this.running = false; }
   }
+  private actionRootId(click: CardClick): string | undefined {
+    const action = this.store.getAction(click.token);
+    if (!action) return undefined;
+    const binding = action.thread_id ? this.store.binding(action.thread_id) : undefined;
+    if (binding?.root_id) return binding.root_id;
+    try { return (JSON.parse(action.payload) as { new?: { rootId?: string } }).new?.rootId || undefined; }
+    catch { return undefined; }
+  }
   private async processInboxRow(row: Inbox, threads: ThreadInfo[]): Promise<void> {
     const event = JSON.parse(row.payload) as Incoming | CardClick;
     if (!this.authorized(event)) { this.store.state(row.id, 'ignored'); return; }
     try {
       if (row.kind === 'message') await handleMessage(this.ctx, row, threads); else await handleClick(this.ctx, row);
       const resolved = this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state;
-      if (row.kind === 'message' && resolved === 'done' && this.store.hasOutbox(`error:${row.id}`)) {
-        const m = event as Incoming;
-        const rootId = m.rootId || (!m.isPrivate && this.topicGroups.get(m.chatId) ? m.id : undefined);
-        this.store.stage(`error:${row.id}`, { chatId: m.chatId, rootId }, card('输入已确认', '已恢复连接并确认处理，请继续在此会话中查看回复。'));
+      if (resolved === 'done' && this.store.hasOutbox(`error:${row.id}`)) {
+        if (row.kind === 'message') {
+          const m = event as Incoming;
+          const rootId = m.rootId || (!m.isPrivate && this.topicGroups.get(m.chatId) ? m.id : undefined);
+          this.store.stage(`error:${row.id}`, { chatId: m.chatId, rootId }, card('输入已确认', '已恢复连接并确认处理，请继续在此会话中查看回复。'));
+        } else {
+          const click = event as CardClick;
+          this.store.stage(`error:${row.id}`, { chatId: click.chatId, rootId: this.actionRootId(click) }, card('操作已确认', '已恢复连接并确认处理这次卡片操作。'));
+        }
       }
     }
     catch (e) {
       this.log('input.deferred', { kind: errorCode(e) });
+      const currentState = this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state;
+      const failed = currentState === 'failed';
+      if (currentState === 'pending' || currentState === 'unknown') {
+        this.store.deferInbox(row.id);
+      }
       if (row.kind === 'message') {
-        const m = JSON.parse(row.payload) as Incoming;
+        const m = event as Incoming;
         const rootId = m.rootId || (!m.isPrivate && this.topicGroups.get(m.chatId) ? m.id : undefined);
-        const failed = this.store.db.prepare('SELECT state FROM inbox WHERE id=?').get(row.id)?.state === 'failed';
         this.store.stage(`error:${row.id}`, { chatId: m.chatId, rootId }, failed ? card('输入未被接受', 'T3 或飞书拒绝了这次操作，桥已停止自动重试。请在 T3 核对会话和配置后再提交。') : card('输入尚未确认', '这条输入暂未完成。桥会核对持久收据；请勿重复发送同一任务。可在 T3 查看当前状态。'));
+      } else {
+        const click = event as CardClick;
+        this.store.stage(`error:${row.id}`, { chatId: click.chatId, rootId: this.actionRootId(click) }, failed
+          ? card('操作未被接受', 'T3 或飞书拒绝了这次卡片操作，桥已停止自动重试。请在 T3 核对状态后再试。')
+          : card('操作尚未确认', '这次卡片提交暂未完成，桥会自动核对并重试，请稍候。'));
       }
     }
   }
@@ -511,7 +542,7 @@ export class Bridge {
       }
     }
     const priorRun = this.store.meta(`activeRun:${binding.thread_id}`);
-    if (priorRun && priorRun !== snapshot.activeRunId && this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(`progress:${binding.thread_id}:${priorRun}`)) this.store.stage(`progress:${binding.thread_id}:${priorRun}`, target, card('执行进度', this.store.meta(`progressBody:${binding.thread_id}:${priorRun}`) || '本轮已结束。', [], undefined, { complete: true }));
+    if (priorRun && priorRun !== snapshot.activeRunId && this.store.hasOutbox(`progress:${binding.thread_id}:${priorRun}`)) this.store.stage(`progress:${binding.thread_id}:${priorRun}`, target, card('执行进度', this.store.meta(`progressBody:${binding.thread_id}:${priorRun}`) || '本轮已结束。', [], undefined, { complete: true }));
     if (snapshot.activeRunId && snapshot.progress.length && !cotKeys.has(snapshot.activeRunId)) {
       const progress = snapshot.progress.slice(-12).join('\n').slice(-6000);
       this.store.setMeta(`progressBody:${binding.thread_id}:${snapshot.activeRunId}`, progress);
@@ -530,13 +561,13 @@ export class Bridge {
       if (pendingIds.includes(request.id)) continue;
       const key = `request:${binding.thread_id}:${request.id}`;
       // Only update cards this bridge already created; never broadcast old questions.
-      if (!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key)) continue;
+      if (!this.store.hasOutbox(key)) continue;
       this.store.stage(key, target, answeredCard(request)); answeredIds.add(request.id);
     }
     for (const request of snapshot.resolvedApprovals ?? []) {
       if (pendingIds.includes(request.id)) continue;
       const key = `request:${binding.thread_id}:${request.id}`;
-      if (!this.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key)) continue;
+      if (!this.store.hasOutbox(key)) continue;
       this.store.stage(key, target, card('审批已处理', `${request.title}\n\n你的选择：${decisionLabel(request.decision)}`)); answeredIds.add(request.id);
     }
     for (const id of old.filter(id => !pendingIds.includes(id) && !answeredIds.has(id))) this.store.stage(`request:${binding.thread_id}:${id}`, target, card('请求已结束', '该请求已由飞书或 T3 处理，旧按钮已失效。'));

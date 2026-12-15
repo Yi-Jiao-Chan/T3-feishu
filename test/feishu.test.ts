@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import type { Client, WSClient } from '@larksuiteoapi/node-sdk';
 import { decodeCardClick, decodeMessage, FeishuGateway } from '../src/feishu.js';
-import { CotRejectedError, FeishuRateLimitError, UncertainWriteError, type CotEvent } from '../src/types.js';
+import { CotRejectedError, FeishuRateLimitError, RetryableCotError, UncertainWriteError, type CotEvent } from '../src/types.js';
 
 const appId = 'cli_test';
 const botId = 'ou_bot';
@@ -562,4 +562,25 @@ test('distinguishes a definite message rate limit from an in-flight duplicate',a
       (error:unknown)=>(error instanceof FeishuRateLimitError)===retry);
     await assert.rejects(gateway.update('om_reply',body),(error:unknown)=>(error instanceof FeishuRateLimitError)===retry);
   }
+});
+
+test('createGroup and CoT endpoints classify rate limits and retryable origin GET failures', async () => {
+  for (const code of [230020, 99991400]) {
+    const gateway = new FeishuGateway(config, { api: { request: async () => ({ code }) } });
+    await assert.rejects(gateway.createGroup('ou_owner', 'Title', 'uuid-1'), FeishuRateLimitError);
+  }
+  const http429 = new FeishuGateway(config, { api: { request: async () => { throw { response: { status: 429, data: {} } }; } } });
+  await assert.rejects(http429.createGroup('ou_owner', 'Title', 'uuid-2'), FeishuRateLimitError);
+  await assert.rejects(http429.createCot({ chatId: 'oc_group' }), FeishuRateLimitError);
+
+  for (const code of [99991400, 230020, 230049]) {
+    const gateway = new FeishuGateway(config, { api: { request: async () => ({ code }) } });
+    await assert.rejects(gateway.createCot({ chatId: 'oc_group' }), FeishuRateLimitError);
+  }
+
+  // Transient 5xx on the read-only origin GET check throws RetryableCotError instead of permanently rejecting.
+  const transientGet = new FeishuGateway(config, {
+    api: { request: async () => { throw { response: { status: 503, data: {} } }; } },
+  });
+  await assert.rejects(transientGet.createCot({ chatId: 'oc_group' }, 'om_origin'), RetryableCotError);
 });

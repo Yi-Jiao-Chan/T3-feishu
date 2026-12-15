@@ -143,7 +143,7 @@ export async function syncMessageMedia(
   for (const attachment of message.attachments) {
     const attKey = stableId('out-file', binding.thread_id, message.id, attachment.id);
     const outboxKey = `attachment:${attKey}`;
-    const standalone = Boolean(ctx.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(outboxKey));
+    const standalone = ctx.store.hasOutbox(outboxKey);
     let cached = ctx.store.attachment(attKey);
     if (!cached && Number(ctx.store.meta(`attachmentRetry:${attKey}`) ?? 0) <= Date.now()) {
       try {

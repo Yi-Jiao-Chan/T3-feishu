@@ -136,7 +136,7 @@ export async function discoverDesktopSides(ctx: SessionRoutingContext, threads: 
     const key = desktopSideKey(child.id);
     const delivered = ctx.store.deliveredId(key);
     if (delivered) { activateTopic(ctx.store, key, parent.chat_id, delivered, ctx.onTopicActivated); continue; }
-    if (ctx.store.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key)) continue;
+    if (ctx.store.hasOutbox(key)) continue;
     try {
       const snap = await ctx.t3.snapshot(child.id);
       if (!snap.thread.sideChat || snap.thread.parentId !== parent.thread_id || !allowed(ctx.config, snap.thread)) continue;

@@ -7,12 +7,13 @@ import type { Incoming, CardClick, PlatformMessage, Target, Submission, TokenUsa
 
 export const stableId = (...parts: string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
 export interface Binding { thread_id: string; chat_id: string; root_id: string; title: string; cutoff: string; subagent_parent_id: string | null }
-export interface Inbox { id: string; kind: 'message' | 'action'; payload: string; state: string; submission: string | null; thread_id: string | null; created_at: string }
+export interface Inbox { id: string; kind: 'message' | 'action'; payload: string; state: string; submission: string | null; thread_id: string | null; created_at: string; retry_at?: number; attempts?: number }
 export interface Delivery { key: string; chat_id: string; root_id: string; payload: string; hash: string; sent_hash: string | null; message_id: string | null; state: string; nonce: string; created_at: string; attempt_payload: string|null; attempt_hash: string|null; after_key?: string|null; reply_to_after?: number }
 export interface Action { token: string; thread_id: string; chat_id: string; request_id: string; payload: string; expires_at: string; message_id: string | null }
 
 export class Store {
   readonly db: DatabaseSync;
+  private inTransaction = false;
   constructor(directory: string) {
     mkdirSync(directory, { recursive: true, mode: 0o700 }); chmodSync(directory, 0o700);
     const filename = join(directory, 'bridge.sqlite');
@@ -47,6 +48,10 @@ export class Store {
     if(!outboxColumns.includes('cot_key'))this.db.exec('ALTER TABLE outbox ADD COLUMN cot_key TEXT');
     if(!outboxColumns.includes('after_key'))this.db.exec('ALTER TABLE outbox ADD COLUMN after_key TEXT');
     if(!outboxColumns.includes('reply_to_after'))this.db.exec('ALTER TABLE outbox ADD COLUMN reply_to_after INTEGER NOT NULL DEFAULT 0');
+    const inboxColumns=this.db.prepare('PRAGMA table_info(inbox)').all().map(row=>row.name);
+    for(const column of ['retry_at','attempts'])if(!inboxColumns.includes(column))this.db.exec(`ALTER TABLE inbox ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    const cotColumns=this.db.prepare('PRAGMA table_info(cot_streams)').all().map(row=>row.name);
+    for(const column of ['retry_at','attempts'])if(!cotColumns.includes(column))this.db.exec(`ALTER TABLE cot_streams ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
     this.db.exec("CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox(state, retry_at) WHERE state IN ('pending','unknown')");
     this.db.exec("CREATE INDEX IF NOT EXISTS cot_streams_ready_idx ON cot_streams(state, created_at) WHERE state='ready'");
     // In-flight effects survive process death as uncertain, never as unsent.
@@ -66,6 +71,21 @@ export class Store {
     }
   }
   close(): void { this.db.close(); }
+  transaction<T>(fn: () => T): T {
+    if (this.inTransaction) return fn();
+    this.db.exec('BEGIN IMMEDIATE');
+    this.inTransaction = true;
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      this.inTransaction = false;
+    }
+  }
   meta(key: string): string | undefined { return (this.db.prepare('SELECT value FROM meta WHERE key=?').get(key) as {value: string} | undefined)?.value; }
   setMeta(key: string, value: string): void { this.db.prepare('INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, value); }
   bindings(): Binding[] { return this.db.prepare('SELECT * FROM bindings').all() as unknown as Binding[]; }
@@ -88,15 +108,21 @@ export class Store {
   accept(kind: 'message' | 'action', id: string, payload: Incoming | CardClick): boolean {
     return this.db.prepare('INSERT OR IGNORE INTO inbox(id,kind,payload,created_at) VALUES(?,?,?,?)').run(id, kind, JSON.stringify(payload), new Date().toISOString()).changes === 1;
   }
-  pending(): Inbox[] { return this.db.prepare("SELECT * FROM inbox WHERE state IN ('pending','unknown') ORDER BY created_at LIMIT 100").all() as unknown as Inbox[]; }
+  pending(now = Date.now()): Inbox[] { return this.db.prepare("SELECT * FROM inbox WHERE state IN ('pending','unknown') AND retry_at<=? ORDER BY created_at LIMIT 100").all(now) as unknown as Inbox[]; }
   state(id: string, state: string): void { this.db.prepare('UPDATE inbox SET state=? WHERE id=?').run(state, id); }
+  deferInbox(id: string, delayMs?: number): void {
+    const now = Date.now();
+    if (delayMs !== undefined) {
+      this.db.prepare('UPDATE inbox SET retry_at=? WHERE id=?').run(now + delayMs, id);
+    } else {
+      this.db.prepare('UPDATE inbox SET attempts=attempts+1,retry_at=?+MIN(60000,3000*(1 << MIN(attempts,5))) WHERE id=?').run(now, id);
+    }
+  }
   prepare(id: string, threadId: string, submission: Submission): void {
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.transaction(() => {
       this.db.prepare('UPDATE inbox SET submission=?,thread_id=? WHERE id=?').run(JSON.stringify(submission), threadId, id);
       this.db.prepare('INSERT OR IGNORE INTO origins VALUES(?,?)').run(submission.messageId, id);
-      this.db.exec('COMMIT');
-    } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+    });
   }
   isOrigin(messageId: string): boolean { return !!this.db.prepare('SELECT 1 FROM origins WHERE message_id=?').get(messageId); }
   allowGroupMember(chatId: string, userId: string): void {
@@ -113,16 +139,11 @@ export class Store {
   finishNotification(
     rowId:string,target:Target,reply:PlatformMessage,user:string,now:number,policy?:NotificationPolicy,
   ):void{
-    this.db.exec('BEGIN IMMEDIATE');
-    try{
+    this.transaction(()=>{
       if(policy)this.db.prepare('INSERT INTO notification_rules(user_id,changed_at,policy) VALUES(?,?,?)').run(user,now,JSON.stringify(policy));
       this.stage(`reply:${rowId}`,target,reply);
       this.state(rowId,'done');
-      this.db.exec('COMMIT');
-    }catch(error){
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
   attachment(key: string): string | undefined { return (this.db.prepare('SELECT value FROM attachments WHERE key=?').get(key) as {value: string} | undefined)?.value; }
   cacheAttachment(key: string, value: unknown): void { this.db.prepare('INSERT INTO attachments VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(key, JSON.stringify(value)); }
@@ -142,7 +163,10 @@ export class Store {
     return this.db.prepare("SELECT * FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? AND NOT EXISTS(SELECT 1 FROM cot_streams c WHERE c.key=outbox.cot_key AND c.state IN ('ready','active','dispatching') AND c.message_id IS NULL AND c.confirmed IS NULL) AND (after_key IS NULL OR EXISTS(SELECT 1 FROM outbox parent WHERE parent.key=outbox.after_key AND parent.state='sent')) ORDER BY message_id IS NOT NULL,retry_at,created_at LIMIT 50").all(Date.now()) as unknown as Delivery[];
   }
   delivering(key: string,payload: string,hash: string): void { this.db.prepare("UPDATE outbox SET state='sending',attempt_payload=?,attempt_hash=?,first_attempt_at=CASE WHEN first_attempt_at=0 THEN ? ELSE first_attempt_at END WHERE key=?").run(payload,hash,Date.now(),key); }
-  delivered(key: string, id: string, hash: string): void { this.db.prepare("UPDATE outbox SET message_id=?,sent_hash=?,attempts=0,retry_at=0,state=CASE WHEN hash=? THEN 'sent' ELSE 'pending' END WHERE key=?").run(id, hash, hash, key); }
+  delivered(key: string, id: string, hash: string): void {
+    this.db.prepare("UPDATE outbox SET message_id=?,sent_hash=?,attempts=0,retry_at=0,state=CASE WHEN hash=? THEN 'sent' ELSE 'pending' END,attempt_payload=CASE WHEN hash=? THEN NULL ELSE attempt_payload END,attempt_hash=CASE WHEN hash=? THEN NULL ELSE attempt_hash END WHERE key=?")
+      .run(id, hash, hash, hash, hash, key);
+  }
   uncertain(key: string): void { this.db.prepare("UPDATE outbox SET state='unknown',attempts=attempts+1,retry_at=?+MIN(300000,3000*(1 << MIN(attempts,7))) WHERE key=?").run(Date.now(),key); }
   rateLimited(row:Delivery):void{
     this.db.prepare(`UPDATE outbox SET state='pending',attempt_payload=?,attempt_hash=?,
@@ -153,9 +177,9 @@ export class Store {
   deliveredId(key: string): string | undefined { return (this.db.prepare('SELECT message_id FROM outbox WHERE key=?').get(key) as {message_id?: string} | undefined)?.message_id; }
   hasOutbox(key: string): boolean { return Boolean(this.db.prepare('SELECT 1 FROM outbox WHERE key=?').get(key)); }
   hasPendingWork(now = Date.now()): boolean {
-    if (this.db.prepare("SELECT 1 FROM inbox WHERE state IN ('pending','unknown') LIMIT 1").get()) return true;
-    if (this.db.prepare("SELECT 1 FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? LIMIT 1").get(now)) return true;
-    if (this.db.prepare("SELECT 1 FROM cot_streams WHERE state='ready' LIMIT 1").get()) return true;
+    if (this.db.prepare("SELECT 1 FROM inbox WHERE state IN ('pending','unknown') AND retry_at<=? LIMIT 1").get(now)) return true;
+    if (this.db.prepare("SELECT 1 FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? AND NOT EXISTS(SELECT 1 FROM cot_streams c WHERE c.key=outbox.cot_key AND c.state IN ('ready','active','dispatching') AND c.message_id IS NULL AND c.confirmed IS NULL) AND (after_key IS NULL OR EXISTS(SELECT 1 FROM outbox parent WHERE parent.key=outbox.after_key AND parent.state='sent')) LIMIT 1").get(now)) return true;
+    if (this.db.prepare("SELECT 1 FROM cot_streams WHERE state='ready' AND retry_at<=? LIMIT 1").get(now)) return true;
     return false;
   }
   pruneExpired(now = Date.now()): void {

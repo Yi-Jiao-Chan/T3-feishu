@@ -81,6 +81,8 @@ export class T3Client implements T3Port {
   #listeners = new Set<(threadId?: string) => void>();
   #shellSequence?: number;
   readonly #cache = new ProjectionCache();
+  #lagRetryAt = new Map<string, number>();
+  #lagRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   #projects = new Map<string, Json>();
   #sideChatParents = new Map<string, string>();
   #itemBodies = new Map<string, { revision: string; item: Json }>();
@@ -229,6 +231,7 @@ export class T3Client implements T3Port {
     if (this.#heartbeat) clearInterval(this.#heartbeat);
     this.#heartbeat = undefined;
     this.#subscriptions.clear();
+    this.#clearLagRetries();
     this.#cache.clearOnDisconnect();
     this.#rejectPending();
     try { socket.terminate(); } catch { /* ignore */ }
@@ -267,6 +270,34 @@ export class T3Client implements T3Port {
   #hasThreadSubscription(threadId: string): boolean {
     return this.#socket?.readyState === WebSocket.OPEN &&
       [...this.#subscriptions.values()].some(subscription => subscription.threadId === threadId);
+  }
+
+  #clearLagRetry(threadId: string) {
+    this.#lagRetryAt.delete(threadId);
+    const timer = this.#lagRetryTimers.get(threadId);
+    if (timer) {
+      clearTimeout(timer);
+      this.#lagRetryTimers.delete(threadId);
+    }
+  }
+
+  #clearLagRetries() {
+    this.#lagRetryAt.clear();
+    for (const timer of this.#lagRetryTimers.values()) clearTimeout(timer);
+    this.#lagRetryTimers.clear();
+  }
+
+  #unsubscribe(threadId: string) {
+    this.#clearLagRetry(threadId);
+    const socket = this.#socket;
+    for (const [id, subscription] of this.#subscriptions) {
+      if (subscription.threadId === threadId) {
+        this.#subscriptions.delete(id);
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          this.#sendFrame(socket, { _tag: 'Interrupt', requestId: id, interruptors: [] });
+        }
+      }
+    }
   }
 
   #subscribe(threadId?: string) {
@@ -392,6 +423,7 @@ export class T3Client implements T3Port {
     this.#listeners.clear();
     if (this.#retryTimer) clearTimeout(this.#retryTimer);
     if (this.#heartbeat) clearInterval(this.#heartbeat);
+    this.#clearLagRetries();
     this.#rejectPending();
     this.#socket?.terminate();
   }
@@ -565,16 +597,32 @@ export class T3Client implements T3Port {
     if (!cached) {
       const watched = this.#cache.watchedSequence(threadId);
       if (watched === undefined || sequence >= watched) {
+        this.#clearLagRetry(threadId);
         this.#cache.setProjection(threadId, {
           sequence, projection,
           historyCursor: optional(data.historyCursor),
           hasMoreHistory: data.hasMoreHistory === true,
         });
       } else {
-        this.#notify(threadId);
+        const now = Date.now();
+        const elapsed = now - (this.#lagRetryAt.get(threadId) ?? 0);
+        if (elapsed >= 2_000) {
+          this.#clearLagRetry(threadId);
+          this.#lagRetryAt.set(threadId, now);
+          this.#notify(threadId);
+        } else if (!this.#lagRetryTimers.has(threadId)) {
+          const timer = setTimeout(() => {
+            this.#lagRetryTimers.delete(threadId);
+            this.#lagRetryAt.set(threadId, Date.now());
+            this.#notify(threadId);
+          }, 2_000 - elapsed);
+          timer.unref();
+          this.#lagRetryTimers.set(threadId, timer);
+        }
       }
     }
-    this.#cache.watch(threadId, sequence);
+    const evicted = this.#cache.watch(threadId, sequence);
+    if (evicted !== undefined) this.#unsubscribe(evicted);
     this.#subscribe(threadId);
 
     const projectId = string(rawThread.projectId);

@@ -4,6 +4,7 @@ import { once } from 'node:events';
 import test, { type TestContext } from 'node:test';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { T3Client } from '../src/t3.js';
+import { ProjectionCache } from '../src/t3-projection-cache.js';
 import { UncertainWriteError, type Json } from '../src/types.js';
 
 const token = 'mock-and-never-real-bearer';
@@ -1051,4 +1052,100 @@ test('counts leading tool calls toward TTFT and measures final reply streaming t
   assert.equal(metrics?.ttftMs, 10_000, '首字应取首个模型工具调用时间 10s，而非拖到 2 分钟后的正文');
   assert(metrics?.tokensPerSec && metrics.tokensPerSec >= 100 && metrics.tokensPerSec <= 250,
     `应按最终正文流式时长估算合理速度，实际为 ${metrics?.tokensPerSec}`);
+});
+
+test('ProjectionCache evicts oldest watched thread and setWatched ignores evicted entries', () => {
+  const cache = new ProjectionCache();
+  for (let i = 0; i < 64; i++) {
+    assert.equal(cache.watch(`t-${i}`, i), undefined);
+  }
+  assert.equal(cache.watch('t-64', 64), 't-0');
+  assert.equal(cache.watchedSequence('t-0'), undefined);
+  // Stale WS frames for an evicted thread must not resurrect it past the 64 cap.
+  cache.setWatched('t-0', 999);
+  assert.equal(cache.watchedSequence('t-0'), undefined);
+  assert.equal([...cache.watchedThreadIds()].length, 64);
+  cache.setWatched('t-1', 100);
+  assert.equal(cache.watchedSequence('t-1'), 100);
+});
+
+test('T3Client interrupts evicted WS subscriptions and throttles lagging bounded retries', async t => {
+  const frames: Json[] = [];
+  let wsSocket: WebSocket | undefined;
+  let boundedSeq = 13;
+  const wss = new WebSocketServer({ noServer: true });
+  const server = createServer((req, res) => {
+    const path = req.url ?? '';
+    const send = (value: unknown) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(value));
+    };
+    if (path === '/.well-known/t3/environment') {
+      send({ serverVersion: '0.1.15', orchestrationProtocolVersion: 2, environmentId: 'server' });
+    } else if (path === '/api/auth/websocket-ticket/rpc') {
+      send({ ticket, expiresAt: time });
+    } else if (path === '/api/orchestration/shell') {
+      send({ schemaVersion: 3, snapshotSequence: 4, projects: [project], threads: [], archivedThreads: [] });
+    } else if (path.endsWith('/bounded')) {
+      const id = decodeURIComponent(path.slice('/api/orchestration/threads/'.length, -'/bounded'.length));
+      send({
+        snapshotSequence: boundedSeq,
+        projection: {
+          thread: { ...mainThread, id },
+          runs: [], messages: [], runtimeRequests: [], turnItems: [],
+        },
+      });
+    } else {
+      res.writeHead(404).end();
+    }
+  });
+  server.on('upgrade', (req, socket, head) => {
+    wss.handleUpgrade(req, socket, head, ws => {
+      wsSocket = ws;
+      ws.on('message', raw => {
+        const frame = JSON.parse(raw.toString()) as Json;
+        frames.push(frame);
+        if (frame._tag === 'Request' && frame.tag === 'server.getConfig') {
+          ws.send(JSON.stringify({ _tag: 'Exit', requestId: frame.id, exit: { _tag: 'Success', value: { providers: [] } } }));
+        }
+      });
+    });
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address() as { port: number };
+  const client = new T3Client({ origin: `http://127.0.0.1:${port}`, token, timeoutMs: 3000 });
+  t.after(async () => {
+    await client.close();
+    wss.close();
+    server.close();
+  });
+
+  await client.connect();
+  await waitFor(() => Boolean(wsSocket));
+
+  // Subscribe to 65 threads; the 65th must evict t-0 and send an Interrupt frame for its subscription.
+  for (let i = 0; i < 65; i++) {
+    await client.snapshot(`t-${i}`);
+  }
+  const t0Sub = frames.find(f => f._tag === 'Request' && f.tag === 'orchestration.subscribeThread' && (f.payload as Json)?.threadId === 't-0');
+  assert(t0Sub, 't-0 should have been subscribed');
+  await waitFor(() => frames.some(f => f._tag === 'Interrupt' && f.requestId === t0Sub.id));
+
+  // Simulate WS advancing ahead of HTTP /bounded for t-64, then verify lag notifications are throttled.
+  const t64Sub = frames.find(f => f._tag === 'Request' && f.tag === 'orchestration.subscribeThread' && (f.payload as Json)?.threadId === 't-64');
+  assert(t64Sub);
+  wsSocket!.send(JSON.stringify({
+    _tag: 'Chunk', requestId: t64Sub.id,
+    values: [{ kind: 'event', sequence: 50, event: { type: 'checkpoint.rollback-requested', payload: {} } }],
+  }));
+  const notifications: (string | undefined)[] = [];
+  client.onChange(id => notifications.push(id));
+  await waitFor(() => notifications.includes('t-64'));
+  notifications.length = 0;
+
+  boundedSeq = 10; // Behind watched=50
+  await client.snapshot('t-64');
+  await client.snapshot('t-64');
+  await client.snapshot('t-64');
+  assert.equal(notifications.filter(id => id === 't-64').length, 1, 'lagging /bounded retries must be throttled within 2s');
 });
