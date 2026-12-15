@@ -1,6 +1,6 @@
-import { readFileSync, statSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { isAbsolute, join, relative, sep } from 'node:path';
 import type { Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
 import { card, errorFields, type CardImage } from './cards.js';
@@ -58,6 +58,20 @@ export async function uploadIncomingResources(
   return attachments;
 }
 
+function resolveAllowedVisualPath(filePath: string): string | undefined {
+  if (!isAbsolute(filePath) || !/\.(?:png|jpe?g|webp)$/i.test(filePath)) return undefined;
+  let resolved: string;
+  try { resolved = realpathSync(filePath); } catch { return undefined; }
+  const roots = [join(homedir(), '.t3'), tmpdir()];
+  for (const root of roots) {
+    let realRoot: string;
+    try { realRoot = realpathSync(root); } catch { continue; }
+    const rel = relative(realRoot, resolved);
+    if (rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) return resolved;
+  }
+  return undefined;
+}
+
 export async function syncMessageMedia(
   ctx: MediaSyncContext,
   binding: Binding,
@@ -79,11 +93,12 @@ export async function syncMessageMedia(
       const maxImgBytes = Math.min(ctx.config.maxAttachmentBytes, 10 * 1024 * 1024);
       let uploaded: PlatformMessage | undefined;
       let lastErr: unknown;
-      if (visual.pngPath && isAbsolute(visual.pngPath) && /\.(?:png|jpe?g|webp)$/i.test(visual.pngPath)) {
+      const safePngPath = visual.pngPath ? resolveAllowedVisualPath(visual.pngPath) : undefined;
+      if (safePngPath) {
         try {
-          const st = statSync(visual.pngPath);
+          const st = statSync(safePngPath);
           if (st.isFile() && st.size > 0 && st.size <= maxImgBytes) {
-            const bytes = new Uint8Array(readFileSync(visual.pngPath));
+            const bytes = new Uint8Array(readFileSync(safePngPath));
             const resourceKey = await ctx.feishu.upload('image', bytes, `${visual.title.slice(0, 80)}.png`);
             uploaded = { type: 'image', content: JSON.stringify({ image_key: resourceKey }) };
           }

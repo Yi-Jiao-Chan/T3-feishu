@@ -674,8 +674,8 @@ export class Bridge {
           this.store.delivered(row.key, id, wireHash);
           progressed = true;
           if (row.key.startsWith('message:') && row.key.endsWith(':0')) {
-            const secondColon = row.key.indexOf(':', 8);
-            if (secondColon > 8) deliveredThreads.add(row.key.slice(8, secondColon));
+            const threadId = this.store.target(row.chat_id, row.root_id || undefined)?.thread_id;
+            if (threadId) deliveredThreads.add(threadId);
           }
           if (managedTopicKey(row.key)) activateTopic(this.store, row.key, row.chat_id, id, this.onTopicActivated);
         } catch (e) {
