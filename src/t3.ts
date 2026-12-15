@@ -127,7 +127,7 @@ interface RunStreamMetrics {
   lastPhaseStreamMs: number;
   sawTool?: boolean;
 }
-const STREAM_GAP_MS = 2000;
+const STREAM_GAP_MS = 3500;
 
 function parseTokenUsage(raw: Json): TokenUsage | undefined {
   const inputTokens = number(raw.inputTokens);
@@ -231,11 +231,19 @@ function runReplyMetadata(
 ):Map<string,Pick<ChatMessage,'model'|'effort'|'contextWindow'|'turnMetrics'>> {
   const turns=new Map(rows(projection.providerTurns).map(turn=>[string(turn.id),turn]));
   const providerThreads=new Map(rows(projection.providerThreads).map(thread=>[string(thread.id),thread]));
+  const attemptsById=new Map(rows(projection.attempts).map(attempt=>[string(attempt.id),attempt]));
   const turnsByRun=new Map<string,Json>();
-  for(const attempt of rows(projection.attempts)){
-    const turn=turns.get(string(attempt.providerTurnId));
-    const prior=turnsByRun.get(string(attempt.runId));
-    if(turn&&(!prior||number(turn.ordinal)>=number(prior.ordinal)))turnsByRun.set(string(attempt.runId),turn);
+  const attachTurn=(runId:string,turn:Json|undefined)=>{
+    if(!runId||!turn)return;
+    const prior=turnsByRun.get(runId);
+    if(!prior||number(turn.ordinal)>=number(prior.ordinal))turnsByRun.set(runId,turn);
+  };
+  for(const attempt of attemptsById.values()){
+    attachTurn(string(attempt.runId),turns.get(string(attempt.providerTurnId)));
+  }
+  for(const turn of turns.values()){
+    const attempt=attemptsById.get(string(turn.runAttemptId));
+    if(attempt)attachTurn(string(attempt.runId),turn);
   }
   const latestRunByProviderThread=new Map<string,Json>();
   for(const run of runs){

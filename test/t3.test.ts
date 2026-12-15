@@ -917,19 +917,19 @@ test('projects turnTokenUsage, TTFT, and single/multi-step streaming tok/s acros
     ],
     providerTurns: [
       {
-        id: 'turn-single', providerThreadId: 'pt-single', ordinal: 1, status: 'completed',
+        id: 'turn-single', providerThreadId: 'pt-single', runAttemptId: 'att-single', ordinal: 1, status: 'completed',
         startedAt: '2026-12-15T07:00:00.000Z', completedAt: '2026-12-15T07:00:10.000Z',
         turnTokenUsage: { inputTokens: 200_000, cachedInputTokens: 196_000, cacheCreationTokens: 0, outputTokens: 800 },
       },
       {
-        id: 'turn-multi', providerThreadId: 'pt-multi', ordinal: 2, status: 'completed',
+        id: 'turn-multi', providerThreadId: 'pt-multi', runAttemptId: 'att-multi', ordinal: 2, status: 'completed',
         startedAt: '2026-12-15T07:01:00.000Z', completedAt: '2026-12-15T07:02:00.000Z',
         tokenUsage: { usedTokens: 70_000, maxTokens: 1_048_576, inputTokens: 69_400, cachedInputTokens: 65_000, outputTokens: 600 },
         turnTokenUsage: { inputTokens: 500_000, cachedInputTokens: 400_000, cacheCreationTokens: 0, outputTokens: 4_000 },
       },
     ],
     attempts: [
-      { id: 'att-single', runId: 'run-single', providerTurnId: 'turn-single' },
+      { id: 'att-single', runId: 'run-single', providerTurnId: null },
       { id: 'att-multi', runId: 'run-multi', providerTurnId: 'turn-multi' },
     ],
     runs: [
