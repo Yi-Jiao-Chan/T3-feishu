@@ -52,7 +52,7 @@ export function helpCard(
 export type CardImage = { key: string; name: string };
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
-  model?: string; effort?: string; context?: string; mention?: string;
+  model?: string; effort?: string; context?: string; metrics?: string; mention?: string;
   bodyElements?: Json[];
   topImages?: CardImage[];
   images?: CardImage[];
@@ -371,7 +371,12 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
         options.context&&footerText(options.context)].filter(Boolean).join(' · ');
       const mention=/^ou_[\w-]+$/.test(options.mention??'')?` · </font><at id="${options.mention}"></at>`:'</font>';
       elements.push({tag:'hr',margin:'0px'});
-      elements.push({tag:'markdown',content:`<font color='grey'>${details}${mention}`,text_size:'notation',margin:'0px'});
+      if(options.metrics){
+        elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>`,text_size:'notation',margin:'0px'});
+        elements.push({tag:'markdown',content:`<font color='grey'>${footerText(options.metrics)}${mention}`,text_size:'notation',margin:'0px'});
+      }else{
+        elements.push({tag:'markdown',content:`<font color='grey'>${details}${mention}`,text_size:'notation',margin:'0px'});
+      }
     }
   }
   const button = (b: CardButton): Json => ({

@@ -908,3 +908,61 @@ test('serves snapshots from the WebSocket projection cache and patches increment
   assert.equal(bounded(), 3, 'rollback requests invalidate the cache and refetch');
   assert.equal(snap.sequence, 13);
 });
+
+test('projects turnTokenUsage, TTFT, and single/multi-step streaming tok/s across providers', async t => {
+  const { client } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [
+      { id: 'pt-single', driver: 'antigravity' },
+      { id: 'pt-multi', driver: 'opencode' },
+    ],
+    providerTurns: [
+      {
+        id: 'turn-single', providerThreadId: 'pt-single', ordinal: 1, status: 'completed',
+        startedAt: '2026-12-15T07:00:00.000Z', completedAt: '2026-12-15T07:00:10.000Z',
+        turnTokenUsage: { inputTokens: 200_000, cachedInputTokens: 196_000, cacheCreationTokens: 0, outputTokens: 800 },
+      },
+      {
+        id: 'turn-multi', providerThreadId: 'pt-multi', ordinal: 2, status: 'completed',
+        startedAt: '2026-12-15T07:01:00.000Z', completedAt: '2026-12-15T07:02:00.000Z',
+        tokenUsage: { usedTokens: 70_000, maxTokens: 1_048_576, inputTokens: 69_400, cachedInputTokens: 65_000, outputTokens: 600 },
+        turnTokenUsage: { inputTokens: 500_000, cachedInputTokens: 400_000, cacheCreationTokens: 0, outputTokens: 4_000 },
+      },
+    ],
+    attempts: [
+      { id: 'att-single', runId: 'run-single', providerTurnId: 'turn-single' },
+      { id: 'att-multi', runId: 'run-multi', providerTurnId: 'turn-multi' },
+    ],
+    runs: [
+      { id: 'run-single', ordinal: 1, status: 'completed', providerInstanceId: 'antigravity', providerThreadId: 'pt-single', userMessageId: 'u1', startedAt: '2026-12-15T07:00:00.000Z', completedAt: '2026-12-15T07:00:10.000Z', modelSelection: { instanceId: 'antigravity', model: 'gemini-4-neon' } },
+      { id: 'run-multi', ordinal: 2, status: 'completed', providerInstanceId: 'opencode', providerThreadId: 'pt-multi', userMessageId: 'u2', startedAt: '2026-12-15T07:01:00.000Z', completedAt: '2026-12-15T07:02:00.000Z', modelSelection: { instanceId: 'opencode', model: 'gemini-4-neon' } },
+    ],
+    messages: [
+      { id: 'a-single', role: 'assistant', text: '单步回复', runId: 'run-single', streaming: false, createdAt: '2026-12-15T07:00:06.000Z', updatedAt: '2026-12-15T07:00:10.000Z' },
+      { id: 'a-multi', role: 'assistant', text: '多步回复', runId: 'run-multi', streaming: false, createdAt: '2026-12-15T07:01:56.000Z', updatedAt: '2026-12-15T07:02:00.000Z' },
+    ],
+    visibleTurnItems: [
+      { sourceThreadId: 'thread', visibility: 'local', item: { id: 'r1', threadId: 'thread', runId: 'run-single', providerTurnId: 'turn-single', type: 'reasoning', ordinal: 1, startedAt: '2026-12-15T07:00:05.000Z', completedAt: '2026-12-15T07:00:06.000Z', text: 'thinking', streaming: false } },
+      { sourceThreadId: 'thread', visibility: 'local', item: { id: 'm1', threadId: 'thread', runId: 'run-single', providerTurnId: 'turn-single', type: 'assistant_message', messageId: 'a-single', ordinal: 2, startedAt: '2026-12-15T07:00:06.000Z', completedAt: '2026-12-15T07:00:10.000Z', text: '单步回复', streaming: false } },
+      { sourceThreadId: 'thread', visibility: 'local', item: { id: 'r2a', threadId: 'thread', runId: 'run-multi', providerTurnId: 'turn-multi', type: 'reasoning', ordinal: 3, startedAt: '2026-12-15T07:01:04.000Z', completedAt: '2026-12-15T07:01:06.000Z', text: 'plan', streaming: false } },
+      { sourceThreadId: 'thread', visibility: 'local', item: { id: 'cmd1', threadId: 'thread', runId: 'run-multi', providerTurnId: 'turn-multi', type: 'command_execution', ordinal: 4, startedAt: '2026-12-15T07:01:06.000Z', completedAt: '2026-12-15T07:01:55.000Z', status: 'completed', command: 'npm test' } },
+      { sourceThreadId: 'thread', visibility: 'local', item: { id: 'm2', threadId: 'thread', runId: 'run-multi', providerTurnId: 'turn-multi', type: 'assistant_message', messageId: 'a-multi', ordinal: 5, startedAt: '2026-12-15T07:01:56.000Z', completedAt: '2026-12-15T07:02:00.000Z', text: '多步回复', streaming: false } },
+    ],
+  });
+  const snap = await client.snapshot('thread');
+  assert.equal(snap.completedTurnUsages?.length, 2);
+
+  const single = snap.messages.find(m => m.id === 'a-single')?.turnMetrics;
+  assert.equal(single?.turnUsage?.inputTokens, 200_000);
+  assert.equal(single?.turnUsage?.cachedInputTokens, 196_000);
+  assert.equal(single?.turnUsage?.outputTokens, 800);
+  assert.equal(single?.ttftMs, 5_000);
+  assert.equal(single?.durationMs, 10_000);
+  assert.equal(single?.tokensPerSec, 160);
+
+  const multi = snap.messages.find(m => m.id === 'a-multi')?.turnMetrics;
+  assert.equal(multi?.turnUsage?.inputTokens, 500_000);
+  assert.equal(multi?.ttftMs, 4_000);
+  assert.equal(multi?.durationMs, 60_000);
+  // 多步工具回合剔除了 49s 的 npm test 耗时，仅按最后一步 600 tokens / 4s = 150 tok/s 计算
+  assert.equal(multi?.tokensPerSec, 150);
+});

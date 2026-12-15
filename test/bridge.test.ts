@@ -2226,3 +2226,54 @@ test('embeds html_render preview PNG above the mirrored reply text in the Feishu
   assert.equal(doc.body.elements[0]?.alt?.content, '方案评审版');
   assert.match(String(doc.body.elements[1]?.content), /4 个决策点/);
 });
+
+test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s and duration in reply footer', async t => {
+  const f = fixture(t);
+  const snap = f.t3.active.get('main')!;
+  snap.completedTurnUsages = [
+    { turnId: 'turn-1', usage: { inputTokens: 200_000, cachedInputTokens: 196_000, outputTokens: 800 } },
+  ];
+  snap.messages.push(message('reply-turn-1', 'assistant', '第一轮回答', {
+    runId: 'run-1',
+    providerLabel: 'Agy',
+    model: 'Gemini 4 Neon',
+    effort: 'medium',
+    contextWindow: { usedTokens: 200_000, maxTokens: 1_048_576 },
+    turnMetrics: {
+      turnId: 'turn-1',
+      turnUsage: { inputTokens: 200_000, cachedInputTokens: 196_000, outputTokens: 800 },
+      ttftMs: 5_200,
+      tokensPerSec: 160,
+      durationMs: 10_000,
+    },
+  }));
+  await f.bridge.tick();
+
+  const firstReply = findSent(f.feishu, '第一轮回答');
+  assert(firstReply);
+  const firstDoc = JSON.parse(firstReply.message.content);
+  assert.match(String(firstDoc.body.elements.at(-1)?.content), /本轮 ↑200K ↓800 · 累计 ↑200K ↓800 · 缓存命中 98% · 首字 5\.2s · 160 tok\/s · 耗时 10s/);
+
+  // 第二轮完成后，累计值应正确累加第一轮 + 第二轮，且第一轮冻结指标不变
+  snap.completedTurnUsages = [
+    { turnId: 'turn-2', usage: { inputTokens: 300_000, cachedInputTokens: 285_000, outputTokens: 1_200 } },
+  ];
+  snap.messages.push(message('reply-turn-2', 'assistant', '第二轮回答', {
+    runId: 'run-2',
+    providerLabel: 'Agy',
+    model: 'Gemini 4 Neon',
+    turnMetrics: {
+      turnId: 'turn-2',
+      turnUsage: { inputTokens: 300_000, cachedInputTokens: 285_000, outputTokens: 1_200 },
+      ttftMs: 4_100,
+      tokensPerSec: 150,
+      durationMs: 75_000,
+    },
+  }));
+  await f.bridge.tick();
+
+  const secondReply = findSent(f.feishu, '第二轮回答');
+  assert(secondReply);
+  const secondDoc = JSON.parse(secondReply.message.content);
+  assert.match(String(secondDoc.body.elements.at(-1)?.content), /本轮 ↑300K ↓1\.2K · 累计 ↑500K ↓2K · 缓存命中 95% · 首字 4\.1s · 150 tok\/s · 耗时 1m 15s/);
+});

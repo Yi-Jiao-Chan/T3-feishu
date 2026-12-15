@@ -345,3 +345,19 @@ test('embeds images and file attachment annotations inside user and reply cards'
   assert.equal(five.body.elements[3].combination_mode, 'double');
   assert.match(five.body.elements[4].content, /附件：a\.txt/);
 });
+
+test('renders reply turn metrics on a second footer line and attaches mention at the end', () => {
+  const twoLine = render('T3 回复', '完成。', [], undefined, {
+    source: 'Agy',
+    model: 'Gemini 4 Neon',
+    effort: 'Medium',
+    context: '上下文 270.8K/1.05M (26%)',
+    metrics: '本轮 ↑238.4K ↓694 · 累计 ↑4.99M ↓9.16K · 缓存命中 99% · 首字 5.8s · 162 tok/s · 耗时 10s',
+    mention: 'ou_owner',
+  });
+  const elements = twoLine.body.elements;
+  assert.equal(elements.at(-3).tag, 'hr');
+  assert.match(elements.at(-2).content, /Agy · \*\*Gemini 4 Neon\*\* \(Medium\) · 上下文 270\.8K\/1\.05M \(26%\)/);
+  assert(!elements.at(-2).content.includes('<at id='));
+  assert.match(elements.at(-1).content, /本轮 ↑238\.4K ↓694 · 累计 ↑4\.99M ↓9\.16K · 缓存命中 99% · 首字 5\.8s · 162 tok\/s · 耗时 10s · <\/font><at id="ou_owner"><\/at>/);
+});

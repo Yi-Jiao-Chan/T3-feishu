@@ -22,6 +22,8 @@ import {
   type T3Port,
   type ThreadInfo,
   type ThreadSnapshot,
+  type TokenUsage,
+  type TurnMetrics,
 } from './types.js';
 
 const protocol = '2';
@@ -115,6 +117,58 @@ function effortDescriptor(model: Json): { id: string; choices: { id: string; isD
 }
 type ThreadHistory = {messages: Json[]; items: Json[]; subagents: Json[]};
 type CachedProjection = { sequence: number; projection: Json; historyCursor?: string; hasMoreHistory: boolean };
+// 实时 WebSocket 流式指标：记录每个 run 的首个模型输出时间与活跃吐字窗口（自动剔除工具与 Prefill 等待）
+interface RunStreamMetrics {
+  firstOutputAt?: number;
+  itemTextLengths: Map<string, number>;
+  lastDeltaAt?: number;
+  activeStreamMs: number;
+  lastPhaseLastDeltaAt?: number;
+  lastPhaseStreamMs: number;
+  sawTool?: boolean;
+}
+const STREAM_GAP_MS = 2000;
+
+function parseTokenUsage(raw: Json): TokenUsage | undefined {
+  const inputTokens = number(raw.inputTokens);
+  const outputTokens = number(raw.outputTokens);
+  if (inputTokens <= 0 && outputTokens <= 0) return undefined;
+  const cachedInputTokens = typeof raw.cachedInputTokens === 'number' && Number.isFinite(raw.cachedInputTokens) && raw.cachedInputTokens >= 0
+    ? Math.trunc(raw.cachedInputTokens) : undefined;
+  const cacheCreationTokens = typeof raw.cacheCreationTokens === 'number' && Number.isFinite(raw.cacheCreationTokens) && raw.cacheCreationTokens >= 0
+    ? Math.trunc(raw.cacheCreationTokens) : undefined;
+  return {
+    inputTokens,
+    outputTokens,
+    ...(cachedInputTokens !== undefined ? { cachedInputTokens } : {}),
+    ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
+  };
+}
+
+function mergeIntervalsMs(intervals: [number, number][]): number {
+  const valid = intervals.filter(([start, end]) => Number.isFinite(start) && Number.isFinite(end) && end > start)
+    .sort((left, right) => left[0] - right[0]);
+  if (!valid.length) return 0;
+  let total = 0;
+  let [curStart, curEnd] = valid[0]!;
+  for (let i = 1; i < valid.length; i++) {
+    const [start, end] = valid[i]!;
+    if (start <= curEnd) curEnd = Math.max(curEnd, end);
+    else { total += curEnd - curStart; curStart = start; curEnd = end; }
+  }
+  return total + (curEnd - curStart);
+}
+
+function completedTurnUsages(projection: Json): { turnId: string; usage: TokenUsage }[] {
+  const result: { turnId: string; usage: TokenUsage }[] = [];
+  for (const turn of rows(projection.providerTurns)) {
+    const turnId = string(turn.id);
+    if (!turnId || turn.status !== 'completed') continue;
+    const usage = parseTokenUsage(record(turn.turnTokenUsage)) ?? parseTokenUsage(record(turn.tokenUsage));
+    if (usage) result.push({ turnId, usage });
+  }
+  return result;
+}
 
 // Housekeeping events never touch the conversation projection; acknowledging
 // them in place must not wake the whole synchronization pipeline for nothing.
@@ -170,7 +224,11 @@ function toQueueRuns(runs: Json[]): QueueRun[] {
   })).filter(run => run.id && run.userMessageId);
 }
 
-function runReplyMetadata(projection:Json,runs:Json[]):Map<string,Pick<ChatMessage,'model'|'effort'|'contextWindow'>> {
+function runReplyMetadata(
+  projection:Json,
+  runs:Json[],
+  streamMetricsByRun?: ReadonlyMap<string, RunStreamMetrics>,
+):Map<string,Pick<ChatMessage,'model'|'effort'|'contextWindow'|'turnMetrics'>> {
   const turns=new Map(rows(projection.providerTurns).map(turn=>[string(turn.id),turn]));
   const providerThreads=new Map(rows(projection.providerThreads).map(thread=>[string(thread.id),thread]));
   const turnsByRun=new Map<string,Json>();
@@ -186,11 +244,31 @@ function runReplyMetadata(projection:Json,runs:Json[]):Map<string,Pick<ChatMessa
     const prior=latestRunByProviderThread.get(providerThreadId);
     if(!prior||number(run.ordinal)>number(prior.ordinal))latestRunByProviderThread.set(providerThreadId,run);
   }
+  const itemsByRun=new Map<string,Json[]>();
+  const itemsByTurn=new Map<string,Json[]>();
+  for(const entry of [...rows(projection.visibleTurnItems).map(row=>record(row.item)),...rows(projection.turnItems)]){
+    const id=string(entry.id);
+    if(!id||entry.type==='user_message')continue;
+    const runId=string(entry.runId);
+    if(runId){
+      const list=itemsByRun.get(runId);
+      if(list){ if(!list.some(item=>item.id===id))list.push(entry); }
+      else itemsByRun.set(runId,[entry]);
+    }
+    const turnId=string(entry.providerTurnId);
+    if(turnId){
+      const list=itemsByTurn.get(turnId);
+      if(list){ if(!list.some(item=>item.id===id))list.push(entry); }
+      else itemsByTurn.set(turnId,[entry]);
+    }
+  }
   return new Map(runs.map(run=>{
-    const turn=turnsByRun.get(string(run.id));
+    const runId=string(run.id);
+    const turn=turnsByRun.get(runId);
     const selection=record(run.modelSelection);
     const providerThreadId=string(run.providerThreadId);
-    let usage=record(turn?.tokenUsage);
+    const stepUsage=record(turn?.tokenUsage);
+    let usage=stepUsage;
     // Some providers publish only a live context window for the session. It
     // can describe the latest completed run, not earlier turns.
     if(!Object.keys(usage).length&&run.status==='completed'&&latestRunByProviderThread.get(providerThreadId)===run){
@@ -199,10 +277,69 @@ function runReplyMetadata(projection:Json,runs:Json[]):Map<string,Pick<ChatMessa
     const usedTokens=typeof usage.usedTokens==='number'&&Number.isFinite(usage.usedTokens)&&usage.usedTokens>=0?usage.usedTokens:undefined;
     const maxTokens=number(usage.maxTokens)>0?number(usage.maxTokens):undefined;
     const effort=rows(selection.options).find(option=>['effort','thought_level','reasoningEffort','reasoning_effort','thinking_level'].includes(string(option.id)));
-    return [string(run.id),{
+
+    const turnId=optional(turn?.id);
+    const turnUsage=parseTokenUsage(record(turn?.turnTokenUsage))??parseTokenUsage(stepUsage);
+    const startMs=Date.parse(string(turn?.startedAt)||string(run.startedAt));
+    const endMs=Date.parse(string(turn?.completedAt)||string(run.completedAt));
+    const durationMs=Number.isFinite(startMs)&&Number.isFinite(endMs)&&endMs>startMs?endMs-startMs:undefined;
+    const stream=streamMetricsByRun?.get(runId);
+    const runItems=(turnId?itemsByTurn.get(turnId):undefined)??itemsByRun.get(runId)??[];
+    const genItems=runItems.filter(item=>item.type==='reasoning'||item.type==='assistant_message')
+      .sort((left,right)=>Date.parse(string(left.startedAt))-Date.parse(string(right.startedAt)));
+    const firstStaticStart=genItems.length?Date.parse(string(genItems[0]!.startedAt)):NaN;
+    const firstOutputAt=stream?.firstOutputAt??(Number.isFinite(firstStaticStart)?firstStaticStart:undefined);
+    let ttftMs=firstOutputAt!==undefined&&Number.isFinite(startMs)&&firstOutputAt>=startMs?firstOutputAt-startMs:undefined;
+    if(ttftMs!==undefined&&((durationMs!==undefined&&ttftMs>durationMs)||(!stream?.firstOutputAt&&ttftMs>120_000))){
+      // 防御历史 bounded 窗口截断导致的假首字耗时
+      ttftMs=undefined;
+    }
+
+    const hasTools=stream?.sawTool===true||runItems.some(item=>toolLabels.has(string(item.type)));
+    let tokensPerSec:number|undefined;
+    const clampRate=(tokens:number,ms:number):number|undefined=>{
+      if(tokens<=0||ms<250)return undefined;
+      const rate=tokens/(ms/1000);
+      if(!Number.isFinite(rate)||rate<1||rate>2000)return undefined;
+      return rate<10?Math.round(rate*10)/10:Math.round(rate);
+    };
+    if(!hasTools&&turnUsage&&turnUsage.outputTokens>0){
+      // 单步直出：优先实时流式窗口，其次首字到结束的静态耗时
+      const ms=stream&&stream.activeStreamMs>=250?stream.activeStreamMs
+        :(firstOutputAt!==undefined&&Number.isFinite(endMs)&&endMs>firstOutputAt?endMs-firstOutputAt:0);
+      tokensPerSec=clampRate(turnUsage.outputTokens,ms);
+    }else if(hasTools){
+      const stepOut=number(stepUsage.outputTokens);
+      if(stepOut>0){
+        // 多步工具 + harness 提供最后一步独立 tokenUsage（Claude Code / OpenCode）
+        let ms=stream&&stream.lastPhaseStreamMs>=250?stream.lastPhaseStreamMs:0;
+        if(ms<250){
+          const lastToolEnd=runItems.filter(item=>toolLabels.has(string(item.type)))
+            .reduce((max,item)=>Math.max(max,Date.parse(string(item.completedAt)||string(item.updatedAt)||string(item.startedAt))||0),0);
+          const tailGen=genItems.filter(item=>(Date.parse(string(item.startedAt))||0)>=lastToolEnd-100);
+          ms=mergeIntervalsMs(tailGen.map(item=>[Date.parse(string(item.startedAt)),Date.parse(string(item.completedAt)||string(item.updatedAt))]));
+        }
+        tokensPerSec=clampRate(stepOut,ms);
+      }else if(turnUsage&&turnUsage.outputTokens>0&&stream&&stream.activeStreamMs>=500){
+        // 多步工具 + 仅整轮汇总（Antigravity）：使用 WebSocket 活跃吐字窗口剔除工具与 Prefill 等待
+        tokensPerSec=clampRate(turnUsage.outputTokens,stream.activeStreamMs);
+      }
+    }
+
+    const turnMetrics:TurnMetrics|undefined=turnUsage||ttftMs!==undefined||tokensPerSec!==undefined||durationMs!==undefined
+      ?{
+        ...(turnId?{turnId}:{}),
+        ...(turnUsage?{turnUsage}:{}),
+        ...(ttftMs!==undefined?{ttftMs}:{}),
+        ...(tokensPerSec!==undefined?{tokensPerSec}:{}),
+        ...(durationMs!==undefined?{durationMs}:{}),
+      }:undefined;
+
+    return [runId,{
       model:optional(selection.model)??optional(turn?.model),
       effort:optional(effort?.value),
       contextWindow:usedTokens!==undefined||maxTokens!==undefined?{usedTokens,maxTokens}:undefined,
+      ...(turnMetrics?{turnMetrics}:{}),
     }];
   }));
 }
@@ -405,6 +542,7 @@ export class T3Client implements T3Port {
   #itemBodies = new Map<string, { revision: string; item: Json }>();
   #providerLabels = new Map<string, string>();
   #modelLabels = new Map<string, string>();
+  #runStreamMetrics = new Map<string, RunStreamMetrics>();
   #catalogReadAt = 0;
 
   constructor(options: Options) {
@@ -575,6 +713,54 @@ export class T3Client implements T3Port {
       [...this.#subscriptions.values()].some(subscription => subscription.threadId === threadId);
   }
 
+  #recordStreamEvent(type: string, payload: Json): void {
+    const isTurnItem = type === 'turn-item.created' || type === 'turn-item.updated';
+    const isMessage = type === 'message.created' || type === 'message.updated';
+    if (!isTurnItem && !isMessage) return;
+    const runId = string(payload.runId);
+    if (!runId) return;
+    let metrics = this.#runStreamMetrics.get(runId);
+    if (!metrics) {
+      metrics = { itemTextLengths: new Map(), activeStreamMs: 0, lastPhaseStreamMs: 0 };
+      this.#runStreamMetrics.set(runId, metrics);
+      if (this.#runStreamMetrics.size > 512) {
+        const oldest = this.#runStreamMetrics.keys().next().value;
+        if (oldest) this.#runStreamMetrics.delete(oldest);
+      }
+    }
+    if (isTurnItem && toolLabels.has(string(payload.type))) {
+      metrics.sawTool = true;
+      metrics.lastPhaseStreamMs = 0;
+      metrics.lastPhaseLastDeltaAt = undefined;
+      return;
+    }
+    const isGenItem = isTurnItem && (payload.type === 'reasoning' || payload.type === 'assistant_message');
+    const isAssistantMsg = isMessage && payload.role === 'assistant';
+    if (!isGenItem && !isAssistantMsg) return;
+    const now = Date.now();
+    const startedMs = Date.parse(string(payload.startedAt) || string(payload.createdAt));
+    const candidateStart = Number.isFinite(startedMs) ? startedMs : now;
+    if (metrics.firstOutputAt === undefined || candidateStart < metrics.firstOutputAt) {
+      metrics.firstOutputAt = candidateStart;
+    }
+    const key = `${isMessage ? 'msg' : 'item'}:${string(payload.id)}`;
+    const textLen = string(payload.text).length;
+    const prevLen = metrics.itemTextLengths.get(key) ?? 0;
+    if (textLen > prevLen) {
+      metrics.itemTextLengths.set(key, textLen);
+      if (metrics.lastDeltaAt !== undefined) {
+        const dt = now - metrics.lastDeltaAt;
+        if (dt > 0 && dt <= STREAM_GAP_MS) metrics.activeStreamMs += dt;
+      }
+      metrics.lastDeltaAt = now;
+      if (metrics.lastPhaseLastDeltaAt !== undefined) {
+        const dt = now - metrics.lastPhaseLastDeltaAt;
+        if (dt > 0 && dt <= STREAM_GAP_MS) metrics.lastPhaseStreamMs += dt;
+      }
+      metrics.lastPhaseLastDeltaAt = now;
+    }
+  }
+
   #upsertProjectionRow(entry: CachedProjection, collection: string, payload: Json): void {
     const list = rows(entry.projection[collection]);
     const id = string(payload.id);
@@ -598,6 +784,7 @@ export class T3Client implements T3Port {
     if (!entry) return 'invalidate';
     if (sequence !== undefined && sequence < entry.sequence) return 'invalidate';
     const payload = record(event.payload);
+    this.#recordStreamEvent(type, payload);
     if (type === 'thread.updated') {
       entry.projection.thread = {...record(entry.projection.thread), ...payload};
     } else {
@@ -948,7 +1135,7 @@ export class T3Client implements T3Port {
     const projectedRuns = rows(projection.runs);
     const runProviders=new Map(projectedRuns.map(run=>[string(run.id),string(record(run.modelSelection).instanceId)||string(run.providerInstanceId)]));
     const runProviderThreads=new Map(projectedRuns.map(run=>[string(run.id),run.providerThreadId]));
-    const replyMetadata=runReplyMetadata(projection,projectedRuns);
+    const replyMetadata=runReplyMetadata(projection,projectedRuns,this.#runStreamMetrics);
     const messages = new Map<string, ChatMessage>();
     for (const row of [
       ...history.messages,
@@ -1163,6 +1350,7 @@ export class T3Client implements T3Port {
       messages: [...messages.values()].sort((left, right) => left.createdAt.localeCompare(right.createdAt)),
       progress: progressFor(turnItems, activeRunId),
       subagents,
+      completedTurnUsages: completedTurnUsages(projection),
     };
   }
 

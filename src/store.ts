@@ -3,7 +3,7 @@ import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { NotificationPolicy, NotificationRevision } from './notifications.js';
-import type { Incoming, CardClick, PlatformMessage, Target, Submission } from './types.js';
+import type { Incoming, CardClick, PlatformMessage, Target, Submission, TokenUsage } from './types.js';
 
 export const stableId = (...parts: string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
 export interface Binding { thread_id: string; chat_id: string; root_id: string; title: string; cutoff: string; subagent_parent_id: string | null }
@@ -32,6 +32,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS cot_streams(key TEXT PRIMARY KEY,thread_id TEXT NOT NULL,run_id TEXT NOT NULL,chat_id TEXT NOT NULL,root_id TEXT NOT NULL,origin_id TEXT NOT NULL DEFAULT '',document TEXT NOT NULL,confirmed TEXT,state TEXT NOT NULL DEFAULT 'ready',phase TEXT,pending TEXT,message_id TEXT,cot_id TEXT,created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS cot_items(stream_key TEXT NOT NULL,item_id TEXT NOT NULL,position INTEGER NOT NULL,payload TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(stream_key,item_id));
       CREATE INDEX IF NOT EXISTS cot_items_stream_pos ON cot_items(stream_key, position);
+      CREATE TABLE IF NOT EXISTS thread_turn_usage(thread_id TEXT NOT NULL,turn_id TEXT NOT NULL,input_tokens INTEGER NOT NULL DEFAULT 0,output_tokens INTEGER NOT NULL DEFAULT 0,cached_input_tokens INTEGER NOT NULL DEFAULT 0,cache_creation_tokens INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(thread_id,turn_id));
     `);
     if(!this.db.prepare('PRAGMA table_info(bindings)').all().some(row=>row.name==='subagent_parent_id')){
       this.db.exec('ALTER TABLE bindings ADD COLUMN subagent_parent_id TEXT');
@@ -156,6 +157,39 @@ export class Store {
     return this.db.prepare('SELECT * FROM groups WHERE thread_id=?').get(threadId) as unknown as {nonce:string;state:string;chat_id:string|null;created_at:string};
   }
   groupState(threadId: string, state: string, chatId?: string): void { this.db.prepare('UPDATE groups SET state=?,chat_id=COALESCE(?,chat_id) WHERE thread_id=?').run(state, chatId ?? null, threadId); }
+  recordTurnUsage(threadId: string, turnId: string, usage: TokenUsage): void {
+    const input = Math.max(0, Math.trunc(usage.inputTokens));
+    const output = Math.max(0, Math.trunc(usage.outputTokens));
+    const cached = Math.max(0, Math.trunc(usage.cachedInputTokens ?? 0));
+    const created = Math.max(0, Math.trunc(usage.cacheCreationTokens ?? 0));
+    if (input === 0 && output === 0) return;
+    this.db.prepare(`INSERT INTO thread_turn_usage(thread_id,turn_id,input_tokens,output_tokens,cached_input_tokens,cache_creation_tokens)
+      VALUES(?,?,?,?,?,?)
+      ON CONFLICT(thread_id,turn_id) DO UPDATE SET
+        input_tokens=MAX(thread_turn_usage.input_tokens,excluded.input_tokens),
+        output_tokens=MAX(thread_turn_usage.output_tokens,excluded.output_tokens),
+        cached_input_tokens=MAX(thread_turn_usage.cached_input_tokens,excluded.cached_input_tokens),
+        cache_creation_tokens=MAX(thread_turn_usage.cache_creation_tokens,excluded.cache_creation_tokens)`)
+      .run(threadId, turnId, input, output, cached, created);
+  }
+  threadTokenTotals(threadId: string): TokenUsage | undefined {
+    const row = this.db.prepare(`SELECT SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+      SUM(cached_input_tokens) AS cached_input_tokens, SUM(cache_creation_tokens) AS cache_creation_tokens
+      FROM thread_turn_usage WHERE thread_id=?`).get(threadId) as {
+        input_tokens: number | null; output_tokens: number | null;
+        cached_input_tokens: number | null; cache_creation_tokens: number | null;
+      } | undefined;
+    if (!row || (row.input_tokens === null && row.output_tokens === null)) return undefined;
+    const inputTokens = Number(row.input_tokens ?? 0);
+    const outputTokens = Number(row.output_tokens ?? 0);
+    if (inputTokens <= 0 && outputTokens <= 0) return undefined;
+    return {
+      inputTokens,
+      outputTokens,
+      cachedInputTokens: Number(row.cached_input_tokens ?? 0),
+      cacheCreationTokens: Number(row.cache_creation_tokens ?? 0),
+    };
+  }
   status(): Record<string, unknown> {
     const count = (table:string) => this.db.prepare(`SELECT state,COUNT(*) AS count FROM ${table} GROUP BY state`).all();
     return {bindings:this.bindings().length, inbox:count('inbox'), outbox:count('outbox'), groups:count('groups'), cot:count('cot_streams')};

@@ -65,6 +65,19 @@ export interface RenderedVisual {
   pngPath?: string;
   htmlAttachmentId?: string;
 }
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens?: number;
+  cacheCreationTokens?: number;
+}
+export interface TurnMetrics {
+  turnId?: string;
+  turnUsage?: TokenUsage;
+  ttftMs?: number;
+  tokensPerSec?: number;
+  durationMs?: number;
+}
 export interface ChatMessage {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
   runId?: string; complete: boolean; attachments: Attachment[];
@@ -75,6 +88,7 @@ export interface ChatMessage {
   model?: string;
   effort?: string;
   contextWindow?: { usedTokens?: number; maxTokens?: number };
+  turnMetrics?: TurnMetrics;
 }
 export interface Reasoning { id: string; runId?: string; text: string; createdAt: string; complete: boolean; detailOmitted?: true }
 export interface Question {
@@ -116,6 +130,7 @@ export interface ThreadSnapshot {
   answeredRequests?: AnsweredRequest[];
   resolvedApprovals?: ResolvedApproval[];
   subagents?: Subagent[];
+  completedTurnUsages?: { turnId: string; usage: TokenUsage }[];
 }
 export interface Submission {
   commandId: string; messageId: string; text: string; attachments: Attachment[];

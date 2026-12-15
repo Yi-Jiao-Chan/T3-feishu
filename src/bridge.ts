@@ -9,7 +9,7 @@ import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type Submission, type Subagent, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage, type SlashCommand } from './types.js';
+import { FeishuRateLimitError, UncertainWriteError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type PendingRequest, type Question, type QueueAction, type QueueRun, type Submission, type Subagent, type Attachment, type Target, type ChatMessage, type Json, type PlatformMessage, type SlashCommand, type TokenUsage, type TurnMetrics } from './types.js';
 
 const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'stop', 'answer', 'btw', 'side']);
 
@@ -140,19 +140,60 @@ function managedGroupName(thread:ThreadInfo):string {
   return `${thread.settled?'':'📌 '}🤖 ${title}`;
 }
 
+function formatCompactTokens(value:number):string {
+  return value.toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2});
+}
+
+function formatDurationMs(ms:number):string {
+  const sec=Math.max(1,Math.round(ms/1000));
+  if(sec<60)return `${sec}s`;
+  const min=Math.floor(sec/60), remSec=sec%60;
+  if(min<60)return remSec?`${min}m ${remSec}s`:`${min}m`;
+  const hr=Math.floor(min/60), remMin=min%60;
+  return remMin?`${hr}h ${remMin}m`:`${hr}h`;
+}
+
+function formatTtftMs(ms:number):string {
+  if(ms<1000)return `${Math.max(0,Math.round(ms))}ms`;
+  if(ms<60_000)return `${(ms/1000).toFixed(1)}s`;
+  return formatDurationMs(ms);
+}
+
+function formatTurnMetrics(turnMetrics?:TurnMetrics,totals?:TokenUsage):string|undefined {
+  if(!turnMetrics&&!totals)return;
+  const parts:string[]=[];
+  const turn=turnMetrics?.turnUsage;
+  if(turn&&(turn.inputTokens>0||turn.outputTokens>0)){
+    parts.push(`本轮 ↑${formatCompactTokens(turn.inputTokens)} ↓${formatCompactTokens(turn.outputTokens)}`);
+  }
+  if(totals&&(totals.inputTokens>0||totals.outputTokens>0)){
+    parts.push(`累计 ↑${formatCompactTokens(totals.inputTokens)} ↓${formatCompactTokens(totals.outputTokens)}`);
+  }
+  const cacheSource=turn&&turn.inputTokens>0&&((turn.cachedInputTokens??0)>0||(turn.cacheCreationTokens??0)>0)
+    ?turn
+    :(totals&&totals.inputTokens>0&&((totals.cachedInputTokens??0)>0||(totals.cacheCreationTokens??0)>0)?totals:undefined);
+  if(cacheSource){
+    const pct=Math.min(100,Math.floor((cacheSource.cachedInputTokens??0)*100/cacheSource.inputTokens));
+    parts.push(`缓存命中 ${pct}%`);
+  }
+  if(turnMetrics?.ttftMs!==undefined)parts.push(`首字 ${formatTtftMs(turnMetrics.ttftMs)}`);
+  if(turnMetrics?.tokensPerSec!==undefined)parts.push(`${turnMetrics.tokensPerSec} tok/s`);
+  if(turnMetrics?.durationMs!==undefined)parts.push(`耗时 ${formatDurationMs(turnMetrics.durationMs)}`);
+  return parts.length?parts.join(' · '):undefined;
+}
+
 function contextWindowText(window:ChatMessage['contextWindow']):string|undefined {
   if(!window)return;
   const {usedTokens,maxTokens}=window;
-  const format=(value:number)=>value.toLocaleString('en-US',{notation:'compact',maximumFractionDigits:2});
   if(usedTokens!==undefined&&maxTokens!==undefined){
-    return `上下文 ${format(usedTokens)}/${format(maxTokens)} (${Math.round(100*usedTokens/maxTokens)}%)`;
+    return `上下文 ${formatCompactTokens(usedTokens)}/${formatCompactTokens(maxTokens)} (${Math.round(100*usedTokens/maxTokens)}%)`;
   }
-  if(maxTokens!==undefined)return `窗口 ${format(maxTokens)}`;
-  if(usedTokens!==undefined)return `上下文 ${format(usedTokens)}`;
+  if(maxTokens!==undefined)return `窗口 ${formatCompactTokens(maxTokens)}`;
+  if(usedTokens!==undefined)return `上下文 ${formatCompactTokens(usedTokens)}`;
 }
 
 type ReplyMetadata = {
-  providerLabel?:string; model?:string; effort?:string; context?:string;
+  providerLabel?:string; model?:string; effort?:string; context?:string; metrics?:string;
   mention?:string; mentionMessageId?:string;
   steerMentions?:{inputId:string;messageId:string;recipient?:string}[];
 };
@@ -965,6 +1006,9 @@ export class Bridge {
   private async sync(binding:Binding):Promise<ThreadSnapshot>{
     const snapshot=await this.t3.snapshot(binding.thread_id);
     if(!this.allowedBinding(binding,snapshot.thread)){this.activeBindings.delete(binding.thread_id);return snapshot;}
+    for(const entry of snapshot.completedTurnUsages??[]){
+      this.store.recordTurnUsage(binding.thread_id,entry.turnId,entry.usage);
+    }
     const target={chatId:binding.chat_id,rootId:binding.root_id||undefined};
     this.queue.sync(binding,snapshot);
     const missingQueueRuns=this.queue.missingRunIds(binding,snapshot);
@@ -1308,7 +1352,7 @@ export class Bridge {
   }
   private async stageBody(
     key:string,target:Target,text:string,complete:boolean,label:string,
-    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'mention'>&{source?:string},cotKey?:string,
+    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'metrics'|'mention'>&{source?:string},cotKey?:string,
     attachments?:{topImages:CardImage[];images:CardImage[];files:string[];filesInThread:boolean},
   ):Promise<void>{
     const build=(elements:Json[],first:boolean,last:boolean)=>card(label,'',[],undefined,{
@@ -1363,12 +1407,25 @@ export class Bridge {
     const window=message.contextWindow??(legacyContext?{
       usedTokens:Number(legacyContext[1]!.replaceAll(',','')),maxTokens:Number(legacyContext[2]!.replaceAll(',','')),
     }:undefined);
+    if(message.turnMetrics?.turnId&&message.turnMetrics.turnUsage){
+      this.store.recordTurnUsage(binding.thread_id,message.turnMetrics.turnId,message.turnMetrics.turnUsage);
+    }
+    const totals=message.complete&&(message.turnMetrics?.turnUsage||saved.metrics)
+      ?this.store.threadTokenTotals(binding.thread_id):undefined;
+    const freshMetrics=message.complete?formatTurnMetrics(message.turnMetrics,totals):undefined;
+    // 冻结本轮完成时的指标快照；若 turnTokenUsage 稍晚于正文完成才到达，允许补齐一次完整指标。
+    const shouldUpgradeMetrics=Boolean(freshMetrics)&&(
+      !saved.metrics||
+      (freshMetrics!.includes('本轮')&&!saved.metrics.includes('本轮'))||
+      (freshMetrics!.includes('tok/s')&&!saved.metrics.includes('tok/s'))
+    );
     const metadata:ReplyMetadata={
       ...saved,
       providerLabel:message.providerLabel??saved.providerLabel,
       model:message.model??saved.model,
       effort:message.effort??saved.effort,
       context:contextWindowText(window)??saved.context,
+      metrics:shouldUpgradeMetrics?freshMetrics:saved.metrics,
     };
     if(steer){
       if(steer.reply?.id===message.id&&metadata.mentionMessageId!==message.id&&
@@ -1390,7 +1447,7 @@ export class Bridge {
     const effort=metadata.effort==='xhigh'?'Extra High':metadata.effort?.replace(/^\w/,first=>first.toUpperCase());
     const mention=metadata.mentionMessageId===message.id?metadata.mention:
       metadata.steerMentions?.find(saved=>saved.messageId===message.id)?.recipient;
-    return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,mention};
+    return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,metrics:metadata.metrics,mention};
   }
   private pendingReplyMention(key:string,recipient:string,completedAt?:string):string|undefined{
     const stored=this.store.meta(notificationKey(key));
