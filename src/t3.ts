@@ -228,6 +228,7 @@ function runReplyMetadata(
   projection:Json,
   runs:Json[],
   streamMetricsByRun?: ReadonlyMap<string, RunStreamMetrics>,
+  bootedAt = 0,
 ):Map<string,Pick<ChatMessage,'model'|'effort'|'contextWindow'|'turnMetrics'>> {
   const turns=new Map(rows(projection.providerTurns).map(turn=>[string(turn.id),turn]));
   const providerThreads=new Map(rows(projection.providerThreads).map(thread=>[string(thread.id),thread]));
@@ -291,15 +292,17 @@ function runReplyMetadata(
     const startMs=Date.parse(string(turn?.startedAt)||string(run.startedAt));
     const endMs=Date.parse(string(turn?.completedAt)||string(run.completedAt));
     const durationMs=Number.isFinite(startMs)&&Number.isFinite(endMs)&&endMs>startMs?endMs-startMs:undefined;
+    // 若该 run 在当前进程启动前就已开始，内存中的流式窗口与首字时间是半路残缺数据，不可用于整轮计算。
+    const observedFromStart=Number.isFinite(startMs)&&startMs>=bootedAt-5_000;
     const stream=streamMetricsByRun?.get(runId);
     const runItems=(turnId?itemsByTurn.get(turnId):undefined)??itemsByRun.get(runId)??[];
     const genItems=runItems.filter(item=>item.type==='reasoning'||item.type==='assistant_message')
       .sort((left,right)=>Date.parse(string(left.startedAt))-Date.parse(string(right.startedAt)));
     const firstStaticStart=genItems.length?Date.parse(string(genItems[0]!.startedAt)):NaN;
-    const firstOutputAt=stream?.firstOutputAt??(Number.isFinite(firstStaticStart)?firstStaticStart:undefined);
+    const firstOutputAt=(observedFromStart?stream?.firstOutputAt:undefined)??(Number.isFinite(firstStaticStart)?firstStaticStart:undefined);
     let ttftMs=firstOutputAt!==undefined&&Number.isFinite(startMs)&&firstOutputAt>=startMs?firstOutputAt-startMs:undefined;
-    if(ttftMs!==undefined&&((durationMs!==undefined&&ttftMs>durationMs)||(!stream?.firstOutputAt&&ttftMs>120_000))){
-      // 防御历史 bounded 窗口截断导致的假首字耗时
+    if(ttftMs!==undefined&&((durationMs!==undefined&&ttftMs>durationMs)||ttftMs>120_000)){
+      // 防御历史 bounded 窗口截断或服务重启导致的假首字耗时
       ttftMs=undefined;
     }
 
@@ -308,12 +311,12 @@ function runReplyMetadata(
     const clampRate=(tokens:number,ms:number):number|undefined=>{
       if(tokens<=0||ms<250)return undefined;
       const rate=tokens/(ms/1000);
-      if(!Number.isFinite(rate)||rate<1||rate>2000)return undefined;
+      if(!Number.isFinite(rate)||rate<1||rate>600)return undefined;
       return rate<10?Math.round(rate*10)/10:Math.round(rate);
     };
     if(!hasTools&&turnUsage&&turnUsage.outputTokens>0){
-      // 单步直出：优先实时流式窗口，其次首字到结束的静态耗时
-      const ms=stream&&stream.activeStreamMs>=250?stream.activeStreamMs
+      // 单步直出：仅当从头观测到该 run 才使用内存活跃窗口，否则使用首字到结束的静态耗时
+      const ms=observedFromStart&&stream&&stream.activeStreamMs>=250?stream.activeStreamMs
         :(firstOutputAt!==undefined&&Number.isFinite(endMs)&&endMs>firstOutputAt?endMs-firstOutputAt:0);
       tokensPerSec=clampRate(turnUsage.outputTokens,ms);
     }else if(hasTools){
@@ -328,8 +331,8 @@ function runReplyMetadata(
           ms=mergeIntervalsMs(tailGen.map(item=>[Date.parse(string(item.startedAt)),Date.parse(string(item.completedAt)||string(item.updatedAt))]));
         }
         tokensPerSec=clampRate(stepOut,ms);
-      }else if(turnUsage&&turnUsage.outputTokens>0&&stream&&stream.activeStreamMs>=500){
-        // 多步工具 + 仅整轮汇总（Antigravity）：使用 WebSocket 活跃吐字窗口剔除工具与 Prefill 等待
+      }else if(observedFromStart&&turnUsage&&turnUsage.outputTokens>0&&stream&&stream.activeStreamMs>=500){
+        // 多步工具 + 仅整轮汇总（Antigravity）：必须从头完整观测才使用活跃吐字窗口
         tokensPerSec=clampRate(turnUsage.outputTokens,stream.activeStreamMs);
       }
     }
@@ -551,6 +554,7 @@ export class T3Client implements T3Port {
   #providerLabels = new Map<string, string>();
   #modelLabels = new Map<string, string>();
   #runStreamMetrics = new Map<string, RunStreamMetrics>();
+  readonly #bootedAt = Date.now();
   #catalogReadAt = 0;
 
   constructor(options: Options) {
@@ -1143,7 +1147,7 @@ export class T3Client implements T3Port {
     const projectedRuns = rows(projection.runs);
     const runProviders=new Map(projectedRuns.map(run=>[string(run.id),string(record(run.modelSelection).instanceId)||string(run.providerInstanceId)]));
     const runProviderThreads=new Map(projectedRuns.map(run=>[string(run.id),run.providerThreadId]));
-    const replyMetadata=runReplyMetadata(projection,projectedRuns,this.#runStreamMetrics);
+    const replyMetadata=runReplyMetadata(projection,projectedRuns,this.#runStreamMetrics,this.#bootedAt);
     const messages = new Map<string, ChatMessage>();
     for (const row of [
       ...history.messages,
