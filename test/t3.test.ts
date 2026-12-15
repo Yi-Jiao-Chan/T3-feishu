@@ -966,3 +966,33 @@ test('projects turnTokenUsage, TTFT, and single/multi-step streaming tok/s acros
   // 多步工具回合剔除了 49s 的 npm test 耗时，仅按最后一步 600 tokens / 4s = 150 tok/s 计算
   assert.equal(multi?.tokensPerSec, 150);
 });
+
+test('counts leading tool calls toward TTFT and measures final reply streaming tok/s for Agy multi-tool turns', async t => {
+  const { client } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [{ id: 'pt-agy', driver: 'antigravity' }],
+    providerTurns: [{
+      id: 'turn-agy', providerThreadId: 'pt-agy', runAttemptId: 'att-agy', ordinal: 1, status: 'completed',
+      startedAt: '2026-12-15T10:41:30.000Z', completedAt: '2026-12-15T10:43:36.000Z',
+      turnTokenUsage: { inputTokens: 4_000_000, cachedInputTokens: 3_960_000, cacheCreationTokens: 0, outputTokens: 6_500 },
+    }],
+    attempts: [{ id: 'att-agy', runId: 'run-agy', providerTurnId: null }],
+    runs: [{
+      id: 'run-agy', ordinal: 1, status: 'completed', providerInstanceId: 'antigravity', providerThreadId: 'pt-agy',
+      userMessageId: 'u1', startedAt: '2026-12-15T10:41:30.000Z', completedAt: '2026-12-15T10:43:36.000Z',
+      modelSelection: { instanceId: 'antigravity', model: 'gemini-4-neon' },
+    }],
+    messages: [{
+      id: 'a-agy', role: 'assistant', text: '这是一段用于测试流式速度的中文回复正文。'.repeat(50),
+      runId: 'run-agy', streaming: false, createdAt: '2026-12-15T10:43:32.000Z', updatedAt: '2026-12-15T10:43:36.000Z',
+    }],
+    visibleTurnItems: [
+      { sourceThreadId: 'thread', visibility: 'local', item: { id: 'cmd-first', threadId: 'thread', runId: 'run-agy', providerTurnId: 'turn-agy', type: 'command_execution', ordinal: 1, startedAt: '2026-12-15T10:41:40.000Z', completedAt: '2026-12-15T10:43:31.000Z', status: 'completed', command: 'python3 big.py' } },
+      { sourceThreadId: 'thread', visibility: 'local', item: { id: 'msg-final', threadId: 'thread', runId: 'run-agy', providerTurnId: 'turn-agy', type: 'assistant_message', messageId: 'a-agy', ordinal: 2, startedAt: '2026-12-15T10:43:32.000Z', completedAt: '2026-12-15T10:43:36.000Z', text: '这是一段用于测试流式速度的中文回复正文。'.repeat(50), streaming: false } },
+    ],
+  });
+  const snap = await client.snapshot('thread');
+  const metrics = snap.messages.find(m => m.id === 'a-agy')?.turnMetrics;
+  assert.equal(metrics?.ttftMs, 10_000, '首字应取首个模型工具调用时间 10s，而非拖到 2 分钟后的正文');
+  assert(metrics?.tokensPerSec && metrics.tokensPerSec >= 100 && metrics.tokensPerSec <= 250,
+    `应按最终正文流式时长估算合理速度，实际为 ${metrics?.tokensPerSec}`);
+});

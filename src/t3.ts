@@ -129,6 +129,25 @@ interface RunStreamMetrics {
 }
 const STREAM_GAP_MS = 3500;
 
+function isModelOutputItem(type: string): boolean {
+  return type === 'reasoning' || type === 'assistant_message' || type === 'proposed_plan' || type === 'todo_list' || toolLabels.has(type);
+}
+
+// 中英混排流式正文 token 估算（用于 Antigravity 多步工具回合，避免把非流式 tool_call 参数的 tokens 混入纯文本流式时长）
+function estimateTextTokens(text: string): number {
+  let cjk = 0;
+  let other = 0;
+  for (const ch of text) {
+    const code = ch.codePointAt(0) ?? 0;
+    if ((code >= 0x4E00 && code <= 0x9FFF) || (code >= 0x3400 && code <= 0x4DBF) || (code >= 0x3000 && code <= 0x303F) || (code >= 0xFF00 && code <= 0xFFEF)) {
+      cjk++;
+    } else {
+      other++;
+    }
+  }
+  return Math.round(cjk * 0.65 + other * 0.25);
+}
+
 function parseTokenUsage(raw: Json): TokenUsage | undefined {
   const inputTokens = number(raw.inputTokens);
   const outputTokens = number(raw.outputTokens);
@@ -296,9 +315,11 @@ function runReplyMetadata(
     const observedFromStart=Number.isFinite(startMs)&&startMs>=bootedAt-5_000;
     const stream=streamMetricsByRun?.get(runId);
     const runItems=(turnId?itemsByTurn.get(turnId):undefined)??itemsByRun.get(runId)??[];
+    const modelItems=runItems.filter(item=>isModelOutputItem(string(item.type)))
+      .sort((left,right)=>Date.parse(string(left.startedAt))-Date.parse(string(right.startedAt)));
     const genItems=runItems.filter(item=>item.type==='reasoning'||item.type==='assistant_message')
       .sort((left,right)=>Date.parse(string(left.startedAt))-Date.parse(string(right.startedAt)));
-    const firstStaticStart=genItems.length?Date.parse(string(genItems[0]!.startedAt)):NaN;
+    const firstStaticStart=modelItems.length?Date.parse(string(modelItems[0]!.startedAt)):NaN;
     const firstOutputAt=(observedFromStart?stream?.firstOutputAt:undefined)??(Number.isFinite(firstStaticStart)?firstStaticStart:undefined);
     let ttftMs=firstOutputAt!==undefined&&Number.isFinite(startMs)&&firstOutputAt>=startMs?firstOutputAt-startMs:undefined;
     if(ttftMs!==undefined&&((durationMs!==undefined&&ttftMs>durationMs)||(!observedFromStart&&ttftMs>120_000))){
@@ -331,9 +352,18 @@ function runReplyMetadata(
           ms=mergeIntervalsMs(tailGen.map(item=>[Date.parse(string(item.startedAt)),Date.parse(string(item.completedAt)||string(item.updatedAt))]));
         }
         tokensPerSec=calcRate(stepOut,ms);
-      }else if(observedFromStart&&turnUsage&&turnUsage.outputTokens>0&&stream&&stream.activeStreamMs>=500){
-        // 多步工具 + 仅整轮汇总（Antigravity）：必须从头完整观测才使用活跃吐字窗口
-        tokensPerSec=calcRate(turnUsage.outputTokens,stream.activeStreamMs);
+      }else{
+        // 多步工具 + 仅整轮汇总（Antigravity）：整轮 outputTokens 含非流式 tool_call 参数，
+        // 改用最终 assistant_message 正文的精确流式时长与估算 tokens，避免虚高且不怕中途重启。
+        const assistantMsgs=genItems.filter(item=>item.type==='assistant_message'&&string(item.text).length>0);
+        const lastMsg=assistantMsgs.at(-1);
+        if(lastMsg){
+          const msgStart=Date.parse(string(lastMsg.startedAt));
+          const msgEnd=Date.parse(string(lastMsg.completedAt)||string(lastMsg.updatedAt));
+          const msgMs=Number.isFinite(msgStart)&&Number.isFinite(msgEnd)&&msgEnd>msgStart?msgEnd-msgStart:0;
+          const estTokens=estimateTextTokens(string(lastMsg.text));
+          tokensPerSec=calcRate(estTokens,msgMs);
+        }
       }
     }
 
@@ -741,6 +771,11 @@ export class T3Client implements T3Port {
       }
     }
     if (isTurnItem && toolLabels.has(string(payload.type))) {
+      const startedMs = Date.parse(string(payload.startedAt));
+      const candidateStart = Number.isFinite(startedMs) ? startedMs : Date.now();
+      if (metrics.firstOutputAt === undefined || candidateStart < metrics.firstOutputAt) {
+        metrics.firstOutputAt = candidateStart;
+      }
       metrics.sawTool = true;
       metrics.lastPhaseStreamMs = 0;
       metrics.lastPhaseLastDeltaAt = undefined;
