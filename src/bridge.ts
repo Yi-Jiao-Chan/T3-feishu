@@ -4,7 +4,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterMetricItem, type FooterTag, type HelpTableSection } from './cards.js';
+import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterMetricItem, type FooterTag, type FooterTagColor, type HelpTableSection } from './cards.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
@@ -172,10 +172,17 @@ function contextWindowText(window:ChatMessage['contextWindow']):string|undefined
   if(!window)return;
   const {usedTokens,maxTokens}=window;
   if(usedTokens!==undefined&&maxTokens!==undefined){
-    return `${formatCompactTokens(usedTokens)}/${formatWindowLimit(maxTokens)} (${Math.round(100*usedTokens/maxTokens)}%)`;
+    return `${formatCompactTokens(usedTokens)}/${formatWindowLimit(maxTokens)}`;
   }
   if(usedTokens!==undefined)return formatCompactTokens(usedTokens);
   if(maxTokens!==undefined)return `窗口 ${formatWindowLimit(maxTokens)}`;
+}
+
+function cacheHitTagColor(pct:number):FooterTagColor {
+  if(pct>=80)return 'green';
+  if(pct>=50)return 'turquoise';
+  if(pct>=20)return 'orange';
+  return 'red';
 }
 
 function buildFooterPresentation(
@@ -184,17 +191,17 @@ function buildFooterPresentation(
   totals?:TokenUsage,
 ):{tags:FooterTag[];footerMetrics:FooterMetricItem[]} {
   const tags:FooterTag[]=[];
-  if(context)tags.push({text:context,color:'neutral'});
+  if(context)tags.push({text:context,color:'wathet'});
   const turn=turnMetrics?.turnUsage;
   const cacheSource=turn&&turn.inputTokens>0&&((turn.cachedInputTokens??0)>0||(turn.cacheCreationTokens??0)>0)
     ?turn
     :(totals&&totals.inputTokens>0&&((totals.cachedInputTokens??0)>0||(totals.cacheCreationTokens??0)>0)?totals:undefined);
   if(cacheSource){
     const pct=Math.min(100,Math.floor((cacheSource.cachedInputTokens??0)*100/cacheSource.inputTokens));
-    tags.push({text:`缓存 ${pct}%`,color:'turquoise'});
+    tags.push({text:`缓存 ${pct}%`,color:cacheHitTagColor(pct)});
   }
   if(turnMetrics?.tokensPerSec!==undefined)tags.push({text:`${turnMetrics.tokensPerSec} tok/s`,color:'blue'});
-  if(turnMetrics?.durationMs!==undefined)tags.push({text:formatDurationMs(turnMetrics.durationMs),color:'neutral'});
+  if(turnMetrics?.durationMs!==undefined)tags.push({text:formatDurationMs(turnMetrics.durationMs),color:'indigo'});
 
   const footerMetrics:FooterMetricItem[]=[];
   if(turn&&(turn.inputTokens>0||turn.outputTokens>0)){
@@ -1422,7 +1429,7 @@ export class Bridge {
     const window=message.contextWindow??(legacyContext?{
       usedTokens:Number(legacyContext[1]!.replaceAll(',','')),maxTokens:Number(legacyContext[2]!.replaceAll(',','')),
     }:undefined);
-    const resolvedContext=contextWindowText(window)??saved.context?.replace(/^上下文 /,'');
+    const resolvedContext=contextWindowText(window)??saved.context?.replace(/^上下文 /,'').replace(/ \(\d+%\)$/,'');
     if(message.turnMetrics?.turnId&&message.turnMetrics.turnUsage){
       this.store.recordTurnUsage(binding.thread_id,message.turnMetrics.turnId,message.turnMetrics.turnUsage);
     }
@@ -1430,7 +1437,7 @@ export class Bridge {
       ?this.store.threadTokenTotals(binding.thread_id):undefined;
     const fresh=message.complete
       ?buildFooterPresentation(resolvedContext,message.turnMetrics,totals)
-      :(resolvedContext?{tags:[{text:resolvedContext,color:'neutral' as const}],footerMetrics:[]}:{tags:[],footerMetrics:[]});
+      :(resolvedContext?{tags:[{text:resolvedContext,color:'wathet' as const}],footerMetrics:[]}:{tags:[],footerMetrics:[]});
     // 冻结本轮完成时的指标快照；若 turnTokenUsage 稍晚于正文完成才到达，或从旧格式升级，允许补齐一次完整指标。
     const shouldUpgradeMetrics=fresh.footerMetrics.length>0&&(
       !saved.footerMetrics?.length||
@@ -1438,7 +1445,7 @@ export class Bridge {
     );
     const shouldUpgradeTags=fresh.tags.length>0&&(
       !saved.footerTags?.length||
-      saved.footerTags.some(t=>t.text.startsWith('上下文 '))||
+      saved.footerTags.some(t=>t.color==='neutral'||t.text.startsWith('上下文 '))||
       (fresh.tags.some(t=>t.text.startsWith('缓存 '))&&!saved.footerTags.some(t=>t.text.startsWith('缓存 ')))||
       (fresh.tags.some(t=>t.text.endsWith(' tok/s'))&&!saved.footerTags.some(t=>t.text.endsWith(' tok/s')))
     );

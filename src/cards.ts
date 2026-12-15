@@ -50,7 +50,8 @@ export function helpCard(
 }
 
 export type CardImage = { key: string; name: string };
-export type FooterTag = { text: string; color: 'neutral' | 'turquoise' | 'blue' };
+export type FooterTagColor = 'neutral' | 'wathet' | 'turquoise' | 'blue' | 'indigo' | 'green' | 'orange' | 'red';
+export type FooterTag = { text: string; color: FooterTagColor };
 export type FooterMetricItem = { label: string; value: string };
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
@@ -379,12 +380,9 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       const mention=hasMention?` · </font><at id="${options.mention}"></at>`:'</font>';
       elements.push({tag:'hr',margin:'0px'});
       if(options.footerMetrics?.length){
-        const line2=options.footerMetrics.map((item,idx)=>{
-          const isLast=idx===options.footerMetrics!.length-1;
-          return `<text_tag color='neutral'>${footerText(item.label)}</text_tag> <font color='grey'>${footerText(item.value)}${isLast?mention:'</font>'}`;
-        }).join('  ');
+        const line2=options.footerMetrics.map(item=>`**${footerText(item.label)}** ${footerText(item.value)}`).join(' · ');
         elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
-        elements.push({tag:'markdown',content:line2,text_size:'notation',margin:'0px'});
+        elements.push({tag:'markdown',content:`<font color='grey'>${line2}${mention}`,text_size:'notation',margin:'0px'});
       }else if(options.metrics){
         elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
         elements.push({tag:'markdown',content:`<font color='grey'>${footerText(options.metrics)}${mention}`,text_size:'notation',margin:'0px'});

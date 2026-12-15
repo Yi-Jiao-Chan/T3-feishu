@@ -346,21 +346,21 @@ test('embeds images and file attachment annotations inside user and reply cards'
   assert.match(five.body.elements[4].content, /附件：a\.txt/);
 });
 
-test('renders reply footer tags on line 1 and anchored metric tags with mention on line 2', () => {
+test('renders reply footer tags on line 1 and bolded metric labels with mention on line 2', () => {
   const twoLine = render('T3 回复', '完成。', [], undefined, {
     source: 'Agy',
     model: 'Gemini 4 Neon',
     effort: 'Medium',
     footerTags: [
-      { text: '359K/1.05M (34%)', color: 'neutral' },
-      { text: '缓存 64%', color: 'turquoise' },
-      { text: '398 tok/s', color: 'blue' },
-      { text: '55s', color: 'neutral' },
+      { text: '279K/1.05M', color: 'wathet' },
+      { text: '缓存 98%', color: 'green' },
+      { text: '162 tok/s', color: 'blue' },
+      { text: '1m 31s', color: 'indigo' },
     ],
     footerMetrics: [
-      { label: '本轮', value: '↑1.1M ↓4.4K' },
-      { label: '累计', value: '↑25.3M ↓122K' },
-      { label: '首字', value: '7.6s' },
+      { label: '本轮', value: '↑1.4M ↓8.5K' },
+      { label: '累计', value: '↑36.8M ↓150K' },
+      { label: '首字', value: '17.7s' },
     ],
     mention: 'ou_owner',
   });
@@ -368,11 +368,11 @@ test('renders reply footer tags on line 1 and anchored metric tags with mention 
   assert.equal(elements.at(-3).tag, 'hr');
   assert.equal(
     elements.at(-2).content,
-    "<font color='grey'>Agy · **Gemini 4 Neon** (Medium)</font> <text_tag color='neutral'>359K/1.05M (34%)</text_tag> <text_tag color='turquoise'>缓存 64%</text_tag> <text_tag color='blue'>398 tok/s</text_tag> <text_tag color='neutral'>55s</text_tag>",
+    "<font color='grey'>Agy · **Gemini 4 Neon** (Medium)</font> <text_tag color='wathet'>279K/1.05M</text_tag> <text_tag color='green'>缓存 98%</text_tag> <text_tag color='blue'>162 tok/s</text_tag> <text_tag color='indigo'>1m 31s</text_tag>",
   );
   assert(!elements.at(-2).content.includes('<at id='));
   assert.equal(
     elements.at(-1).content,
-    "<text_tag color='neutral'>本轮</text_tag> <font color='grey'>↑1.1M ↓4.4K</font>  <text_tag color='neutral'>累计</text_tag> <font color='grey'>↑25.3M ↓122K</font>  <text_tag color='neutral'>首字</text_tag> <font color='grey'>7.6s · </font><at id=\"ou_owner\"></at>",
+    "<font color='grey'>**本轮** ↑1.4M ↓8.5K · **累计** ↑36.8M ↓150K · **首字** 17.7s · </font><at id=\"ou_owner\"></at>",
   );
 });
