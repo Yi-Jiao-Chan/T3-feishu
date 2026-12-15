@@ -346,26 +346,33 @@ test('embeds images and file attachment annotations inside user and reply cards'
   assert.match(five.body.elements[4].content, /附件：a\.txt/);
 });
 
-test('renders reply footer tags on line 1 and turn metrics with mention on line 2', () => {
+test('renders reply footer tags on line 1 and anchored metric tags with mention on line 2', () => {
   const twoLine = render('T3 回复', '完成。', [], undefined, {
     source: 'Agy',
     model: 'Gemini 4 Neon',
     effort: 'Medium',
     footerTags: [
-      { text: '上下文 359K (34%)', color: 'neutral' },
+      { text: '359K/1.05M (34%)', color: 'neutral' },
       { text: '缓存 64%', color: 'turquoise' },
       { text: '398 tok/s', color: 'blue' },
       { text: '55s', color: 'neutral' },
     ],
-    metrics: '本轮 ↑1.1M ↓4.4K · 累计 ↑25.3M ↓122K · 首字 7.6s',
+    footerMetrics: [
+      { label: '本轮', value: '↑1.1M ↓4.4K' },
+      { label: '累计', value: '↑25.3M ↓122K' },
+      { label: '首字', value: '7.6s' },
+    ],
     mention: 'ou_owner',
   });
   const elements = twoLine.body.elements;
   assert.equal(elements.at(-3).tag, 'hr');
   assert.equal(
     elements.at(-2).content,
-    "<font color='grey'>Agy · **Gemini 4 Neon** (Medium)</font> <text_tag color='neutral'>上下文 359K (34%)</text_tag> <text_tag color='turquoise'>缓存 64%</text_tag> <text_tag color='blue'>398 tok/s</text_tag> <text_tag color='neutral'>55s</text_tag>",
+    "<font color='grey'>Agy · **Gemini 4 Neon** (Medium)</font> <text_tag color='neutral'>359K/1.05M (34%)</text_tag> <text_tag color='turquoise'>缓存 64%</text_tag> <text_tag color='blue'>398 tok/s</text_tag> <text_tag color='neutral'>55s</text_tag>",
   );
   assert(!elements.at(-2).content.includes('<at id='));
-  assert.match(elements.at(-1).content, /本轮 ↑1\.1M ↓4\.4K · 累计 ↑25\.3M ↓122K · 首字 7\.6s · <\/font><at id="ou_owner"><\/at>/);
+  assert.equal(
+    elements.at(-1).content,
+    "<text_tag color='neutral'>本轮</text_tag> <font color='grey'>↑1.1M ↓4.4K</font>  <text_tag color='neutral'>累计</text_tag> <font color='grey'>↑25.3M ↓122K</font>  <text_tag color='neutral'>首字</text_tag> <font color='grey'>7.6s · </font><at id=\"ou_owner\"></at>",
+  );
 });

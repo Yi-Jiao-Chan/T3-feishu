@@ -1489,7 +1489,7 @@ test('mentions the original Feishu sender once and keeps earlier reply context w
   snap.messages.push(message('second-reply','assistant','Another item',{runId:'completed',createdAt:cutoff}));
   await f.bridge.tick();
   const sent=findSent(f.feishu,'New reply')!;
-  assert.match(sent.message.content,/\*\*test-model\*\* \(Low\)<\/font> <text_tag color='neutral'>上下文 250 \(25%\)<\/text_tag>/);
+  assert.match(sent.message.content,/\*\*test-model\*\* \(Low\)<\/font> <text_tag color='neutral'>250\/1K \(25%\)<\/text_tag>/);
   assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
   assert(!findSent(f.feishu,'Historic reply')?.message.content.includes('<at'));
   assert(!findSent(f.feishu,'Another item')?.message.content.includes('<at'));
@@ -1501,7 +1501,7 @@ test('mentions the original Feishu sender once and keeps earlier reply context w
   delete historical.effort;
   await f.restart();
   await f.bridge.tick();
-  assert.match(sent.message.content,/\*\*test-model\*\* \(Low\)<\/font> <text_tag color='neutral'>上下文 250 \(25%\)<\/text_tag>/);
+  assert.match(sent.message.content,/\*\*test-model\*\* \(Low\)<\/font> <text_tag color='neutral'>250\/1K \(25%\)<\/text_tag>/);
   assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
   assert.equal(f.feishu.updates.length,0);
 });
@@ -2254,9 +2254,12 @@ test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s 
   const firstDoc = JSON.parse(firstReply.message.content);
   assert.match(
     String(firstDoc.body.elements.at(-2)?.content),
-    /<text_tag color='neutral'>上下文 200K \(19%\)<\/text_tag> <text_tag color='turquoise'>缓存 98%<\/text_tag> <text_tag color='blue'>160 tok\/s<\/text_tag> <text_tag color='neutral'>10s<\/text_tag>/,
+    /<text_tag color='neutral'>200K\/1\.05M \(19%\)<\/text_tag> <text_tag color='turquoise'>缓存 98%<\/text_tag> <text_tag color='blue'>160 tok\/s<\/text_tag> <text_tag color='neutral'>10s<\/text_tag>/,
   );
-  assert.match(String(firstDoc.body.elements.at(-1)?.content), /本轮 ↑200K ↓800 · 累计 ↑200K ↓800 · 首字 5\.2s/);
+  assert.match(
+    String(firstDoc.body.elements.at(-1)?.content),
+    /<text_tag color='neutral'>本轮<\/text_tag> <font color='grey'>↑200K ↓800<\/font>  <text_tag color='neutral'>累计<\/text_tag> <font color='grey'>↑200K ↓800<\/font>  <text_tag color='neutral'>首字<\/text_tag> <font color='grey'>5\.2s<\/font>/,
+  );
 
   // 第二轮完成后，累计值应正确累加第一轮 + 第二轮，且第一轮冻结指标不变
   snap.completedTurnUsages = [
@@ -2283,5 +2286,8 @@ test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s 
     String(secondDoc.body.elements.at(-2)?.content),
     /<text_tag color='turquoise'>缓存 95%<\/text_tag> <text_tag color='blue'>150 tok\/s<\/text_tag> <text_tag color='neutral'>1m 15s<\/text_tag>/,
   );
-  assert.match(String(secondDoc.body.elements.at(-1)?.content), /本轮 ↑300K ↓1\.2K · 累计 ↑500K ↓2K · 首字 4\.1s/);
+  assert.match(
+    String(secondDoc.body.elements.at(-1)?.content),
+    /<text_tag color='neutral'>本轮<\/text_tag> <font color='grey'>↑300K ↓1\.2K<\/font>  <text_tag color='neutral'>累计<\/text_tag> <font color='grey'>↑500K ↓2K<\/font>  <text_tag color='neutral'>首字<\/text_tag> <font color='grey'>4\.1s<\/font>/,
+  );
 });
