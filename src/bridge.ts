@@ -1,6 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
-import { relative, isAbsolute, sep } from 'node:path';
-import { realpathSync } from 'node:fs';
+import { relative, isAbsolute, sep, join } from 'node:path';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
 import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type HelpTableSection } from './cards.js';
@@ -1061,9 +1062,61 @@ export class Bridge {
       const willStageBody=message.id!==rootInputId&&!commentary.has(message.id)&&!(message.replyPlacement==='pending'&&!old);
       const legacyLayout=typeof old==='string'&&old<bodyLayoutSince;
       const embedInCard=willStageBody&&!legacyLayout;
+      const topImages:CardImage[]=[];
       const cardImages:CardImage[]=[];
       const cardFiles:string[]=[];
       const deferredOutbox:{key:string;record:PlatformMessage;replyInCardThread:boolean}[]=[];
+      for(const visual of message.renderedVisuals??[]){
+        const attKey=stableId('out-visual',binding.thread_id,message.id,visual.id);
+        const outboxKey=`attachment:${attKey}`;
+        let cached=this.store.attachment(attKey);
+        if(!cached&&Number(this.store.meta(`attachmentRetry:${attKey}`)??0)<=Date.now()){
+          try{
+            const maxImgBytes=Math.min(this.config.maxAttachmentBytes,10*1024*1024);
+            let uploaded:PlatformMessage|undefined;
+            if(visual.pngPath&&isAbsolute(visual.pngPath)&&/\.(?:png|jpe?g|webp)$/i.test(visual.pngPath)){
+              const st=statSync(visual.pngPath);
+              if(st.isFile()&&st.size>0&&st.size<=maxImgBytes){
+                const bytes=new Uint8Array(readFileSync(visual.pngPath));
+                const resourceKey=await this.feishu.upload('image',bytes,`${visual.title.slice(0,80)}.png`);
+                uploaded={type:'image',content:JSON.stringify({image_key:resourceKey})};
+              }
+            }
+            if(!uploaded&&visual.htmlAttachmentId&&/^[a-zA-Z0-9_-]+$/.test(visual.htmlAttachmentId)){
+              const htmlPath=join(homedir(),'.t3','userdata','attachments',`${visual.htmlAttachmentId}.html`);
+              const st=statSync(htmlPath);
+              if(st.isFile()&&st.size>0&&st.size<=this.config.maxAttachmentBytes){
+                const bytes=new Uint8Array(readFileSync(htmlPath));
+                const resourceKey=await this.feishu.upload('file',bytes,`${visual.title.slice(0,80)}.html`);
+                uploaded={type:'file',content:JSON.stringify({file_key:resourceKey})};
+              }
+            }
+            if(uploaded){
+              this.store.cacheAttachment(attKey,uploaded);
+              cached=JSON.stringify(uploaded);
+            }
+          }catch(e){
+            this.store.setMeta(`attachmentRetry:${attKey}`,String(Date.now()+300000));
+            this.log('attachment.deferred',errorFields(e));
+            continue;
+          }
+        }
+        if(!cached)continue;
+        const record=JSON.parse(cached) as PlatformMessage;
+        if(record.type==='image'&&embedInCard){
+          const imageKey=(JSON.parse(record.content) as {image_key?:string}).image_key;
+          if(imageKey){
+            topImages.push({key:imageKey,name:visual.title});
+            continue;
+          }
+        }
+        if(record.type==='file'&&embedInCard){
+          cardFiles.push(`${visual.title}.html`);
+          deferredOutbox.push({key:outboxKey,record,replyInCardThread:!target.rootId});
+          continue;
+        }
+        deferredOutbox.push({key:outboxKey,record,replyInCardThread:false});
+      }
       for(const attachment of message.attachments){
         const attKey=stableId('out-file',binding.thread_id,message.id,attachment.id);
         const outboxKey=`attachment:${attKey}`;
@@ -1119,8 +1172,8 @@ export class Bridge {
         }else{
           // 已完成且已投递过的正文，内容、附件和 footer 未变时跳过重复的分页、
           // Markdown AST 解析与字节测量；有变化则重算并刷新签名缓存。
-          const bodyAttachments=cardImages.length||cardFiles.length
-            ?{images:cardImages,files:cardFiles,filesInThread:!target.rootId}:undefined;
+          const bodyAttachments=topImages.length||cardImages.length||cardFiles.length
+            ?{topImages,images:cardImages,files:cardFiles,filesInThread:!target.rootId}:undefined;
           const stable=Boolean(input||message.complete)&&Boolean(existingMirror.get(`${key}:0`));
           const sig=stable?JSON.stringify([message.text,label,footer,cotKey??'',bodyAttachments??null]):undefined;
           if(sig===undefined||this.bodyStageCache.get(key)!==sig){
@@ -1256,10 +1309,11 @@ export class Bridge {
   private async stageBody(
     key:string,target:Target,text:string,complete:boolean,label:string,
     footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'mention'>&{source?:string},cotKey?:string,
-    attachments?:{images:CardImage[];files:string[];filesInThread:boolean},
+    attachments?:{topImages:CardImage[];images:CardImage[];files:string[];filesInThread:boolean},
   ):Promise<void>{
     const build=(elements:Json[],first:boolean,last:boolean)=>card(label,'',[],undefined,{
       ...footer,mention:first?footer.mention:undefined,bodyElements:elements,
+      ...(first&&attachments?.topImages.length?{topImages:attachments.topImages}:{}),
       ...(last&&attachments?.images.length?{images:attachments.images}:{}),
       ...(last&&attachments?.files.length?{files:attachments.files,filesInThread:attachments.filesInThread}:{}),
     });

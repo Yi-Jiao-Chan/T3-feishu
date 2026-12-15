@@ -15,6 +15,7 @@ import {
   type QueueAction,
   type QueueRun,
   type Reasoning,
+  type RenderedVisual,
   type SessionChoices,
   type Subagent,
   type Submission,
@@ -31,6 +32,40 @@ const toolLabels = new Map([
   ['command_execution', '命令执行'], ['file_change', '文件修改'], ['file_search', '文件搜索'],
   ['web_search', '网页搜索'], ['dynamic_tool', '工具调用'], ['subagent', '子任务'],
 ]);
+const htmlPreviewTool = /(?:^|[._:/-])html_preview$/i;
+const htmlRenderTool = /(?:^|[._:/-])html_render$/i;
+const offloadedImagePattern = /\[Resource offloaded to file:\/\/([^\]]+\.(?:png|jpe?g|webp))\]/i;
+
+function extractOffloadedImagePath(output: unknown): string | undefined {
+  const raw = typeof output === 'string' ? output : '';
+  const match = offloadedImagePattern.exec(raw);
+  if (!match?.[1]) return undefined;
+  try {
+    return decodeURIComponent(match[1]);
+  } catch {
+    return match[1];
+  }
+}
+
+function extractHtmlRender(output: unknown): { attachmentId?: string; title: string } | undefined {
+  const raw = typeof output === 'string' ? output.trim() : '';
+  if (!raw) return undefined;
+  let parsed: Json | undefined;
+  try {
+    parsed = record(JSON.parse(raw));
+  } catch {
+    const start = raw.indexOf('{');
+    const end = raw.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try { parsed = record(JSON.parse(raw.slice(start, end + 1))); } catch { return undefined; }
+    }
+  }
+  const render = record(parsed?.htmlRender);
+  const attachmentId = optional(render.attachmentId);
+  const title = optional(render.title) || '可视化预览';
+  return attachmentId || optional(render.title) ? { attachmentId, title } : undefined;
+}
+
 // Pure housekeeping tools carry no user-visible progress; keep them out of CoT.
 const housekeepingTool = /(?:^|[._:/\s-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize|toolsearch|todowrite|tasklist|taskget|taskoutput)$/i;
 const MiB = 1024 * 1024;
@@ -997,8 +1032,24 @@ export class T3Client implements T3Port {
     };
     const reasoning: Reasoning[] = [];
     const itemsByRun = new Map<string, CotItem[]>();
+    const latestPreviewByRun = new Map<string, string>();
+    const pendingVisualsByRun = new Map<string, RenderedVisual[]>();
+    const lastAnswerByRun = new Map<string, ChatMessage>();
     const credentials = [this.#token()];
     for (const projected of orderedItems) {
+      if (projected.type === 'assistant_message') {
+        const msgId = optional(projected.messageId);
+        const msgRunId = optional(projected.runId);
+        const msg = msgId ? messages.get(msgId) : undefined;
+        if (msgRunId && msg?.role === 'assistant' && msg.replyPlacement !== 'progress') {
+          lastAnswerByRun.set(msgRunId, msg);
+          const pending = pendingVisualsByRun.get(msgRunId);
+          if (pending?.length) {
+            msg.renderedVisuals = [...(msg.renderedVisuals ?? []), ...pending];
+            pendingVisualsByRun.delete(msgRunId);
+          }
+        }
+      }
       if(!isCotItem(projected)&&!(projected.type==='assistant_message'&&
           (placements.get(string(projected.messageId))==='progress'||pendingAsProgress(projected))))continue;
       const runId = optional(projected.runId);
@@ -1029,6 +1080,27 @@ export class T3Client implements T3Port {
         cot = {id,kind:'reasoning',text,complete,timestamp,...detail};
       } else if (label) {
         if (item.type === 'dynamic_tool' && housekeepingTool.test(string(item.toolName))) continue;
+        if (item.type === 'dynamic_tool' && runId && item.status === 'completed') {
+          const toolName = string(item.toolName);
+          if (htmlPreviewTool.test(toolName)) {
+            const pngPath = extractOffloadedImagePath(item.output);
+            if (pngPath) latestPreviewByRun.set(runId, pngPath);
+          } else if (htmlRenderTool.test(toolName)) {
+            const info = extractHtmlRender(item.output);
+            if (info) {
+              const pngPath = latestPreviewByRun.get(runId);
+              if (pngPath) latestPreviewByRun.delete(runId);
+              const list = pendingVisualsByRun.get(runId) ?? [];
+              list.push({
+                id,
+                title: info.title,
+                ...(pngPath ? { pngPath } : {}),
+                ...(info.attachmentId ? { htmlAttachmentId: info.attachmentId } : {}),
+              });
+              pendingVisualsByRun.set(runId, list);
+            }
+          }
+        }
         const title = toolSummaryTitle(item, label, credentials).slice(0, 256);
         const status: CotItem['status'] = item.status === 'completed' ? 'completed' : item.status === 'failed' ? 'failed'
           : item.status === 'declined' ? 'declined' : item.status === 'running' || item.status === 'pending' ? 'inProgress' : 'unknown';
@@ -1047,6 +1119,12 @@ export class T3Client implements T3Port {
       const items = itemsByRun.get(runId);
       if (items) items.push(cot);
       else itemsByRun.set(runId,[cot]);
+    }
+    for (const [runId, pending] of pendingVisualsByRun) {
+      if (!pending.length) continue;
+      const targetMsg = lastAnswerByRun.get(runId)
+        ?? [...messages.values()].reverse().find(m => m.runId === runId && m.role === 'assistant' && m.replyPlacement !== 'progress');
+      if (targetMsg) targetMsg.renderedVisuals = [...(targetMsg.renderedVisuals ?? []), ...pending];
     }
     const cotRuns:CotDocument[]=projectedRuns.filter(run=>string(run.id)&&run.status!=='queued'&&run.status!=='rolled_back').map(run=>{
       const runId=string(run.id),createdAt=string(run.requestedAt)||string(run.startedAt)||thread.createdAt;

@@ -54,6 +54,7 @@ type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
   model?: string; effort?: string; context?: string; mention?: string;
   bodyElements?: Json[];
+  topImages?: CardImage[];
   images?: CardImage[];
   files?: string[];
   filesInThread?: boolean;
@@ -345,7 +346,8 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       const color = label.startsWith('侧聊回传') ? 'purple' : 'wathet';
       elements.push({ tag: 'markdown', content: `<text_tag color='${color}'>${safe(label)}</text_tag>`, margin: '0px' });
     }
-    const hasAttachments = Boolean(options.images?.length || options.files?.length);
+    const hasAttachments = Boolean(options.topImages?.length || options.images?.length || options.files?.length);
+    if (options.topImages?.length) elements.push(...imageElements(options.topImages));
     const bodyNodes = reply || input
       ? (options.bodyElements?.length ? options.bodyElements : (text || !hasAttachments ? markdownBody(body) : []))
       : [markdown(body)];

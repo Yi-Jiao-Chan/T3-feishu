@@ -511,6 +511,32 @@ test('compacts verbose English OpenCode reasoning while keeping bold section hea
   assert.deepEqual(items.map(item=>[item.id,item.text]),[['oc-think','**Synthesizing core translated concepts**']]);
 });
 
+test('attaches html_render visuals with their preceding html_preview PNG to the following reply',async t=>{
+  const base={threadId:'thread',runId:'vis-run',startedAt:time,updatedAt:time,status:'completed'};
+  const {client}=await mock(t,3000,'0.1.15',{
+    providerThreads:[{id:'agy-thread',driver:'antigravity'}],
+    runs:[{id:'vis-run',status:'completed',providerThreadId:'agy-thread'}],
+    messages:[{...base,id:'vis-reply',role:'assistant',text:'你看下上面图里的 4 个决策点。',createdAt:time}],
+    turnItems:[
+      {...base,id:'prev-1',type:'dynamic_tool',toolName:'t3-code.html_preview',ordinal:1,
+        output:'{"width":728}\n[Resource offloaded to file:///tmp/old.png]'},
+      {...base,id:'prev-2',type:'dynamic_tool',toolName:'t3-code.html_preview',ordinal:2,
+        output:'{"width":728}\n[Resource offloaded to file:///tmp/final.png]'},
+      {...base,id:'rend-1',type:'dynamic_tool',toolName:'t3-code.html_render',ordinal:3,
+        output:JSON.stringify({htmlRender:{attachmentId:'att-html-1',title:'方案评审版'}})},
+      {...base,id:'reply-item',type:'assistant_message',phase:'final_answer',messageId:'vis-reply',ordinal:4},
+    ],
+  });
+  const snapshot=await client.snapshot('thread');
+  const reply=snapshot.messages.find(m=>m.id==='vis-reply');
+  assert.deepEqual(reply?.renderedVisuals,[{
+    id:'rend-1',
+    title:'方案评审版',
+    pngPath:'/tmp/final.png',
+    htmlAttachmentId:'att-html-1',
+  }]);
+});
+
 test('keeps ordinal order in cotRuns and drops pure housekeeping tools',async t=>{
   const base={threadId:'thread',runId:'r',status:'completed',updatedAt:time};
   const {client}=await mock(t,3000,'0.1.15',{

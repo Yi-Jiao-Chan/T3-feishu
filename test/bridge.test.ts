@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -2204,4 +2204,25 @@ test('/help prints T3 slash commands separately for bound and unbound chats', as
   const unboundHelp = findSent(f.feishu, '**T3 常用斜杠指令**');
   assert(unboundHelp, '未绑定会话应展示 T3 常用斜杠指令表格');
   assert(unboundHelp.message.content.includes('压缩上下文'));
+});
+
+test('embeds html_render preview PNG above the mirrored reply text in the Feishu card', async t => {
+  const f = fixture(t);
+  const dir = mkdtempSync(join(tmpdir(), 't3-feishu-vis-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const pngPath = join(dir, 'preview.png');
+  writeFileSync(pngPath, Uint8Array.of(0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4));
+  f.t3.active.get('main')!.messages.push(message('msg-visual', 'assistant', '你看下上面图里的 4 个决策点。', {
+    renderedVisuals: [{ id: 'rend-1', title: '方案评审版', pngPath, htmlAttachmentId: 'att-html-1' }],
+  }));
+
+  await f.bridge.tick();
+
+  const replyMsg = findSent(f.feishu, '你看下上面图里的 4 个决策点。');
+  assert(replyMsg, '回复卡片应已发出');
+  const doc = JSON.parse(replyMsg.message.content);
+  assert.equal(doc.body.elements[0]?.tag, 'img', '可视化截图应嵌在回复正文上方');
+  assert.equal(doc.body.elements[0]?.preview, true);
+  assert.equal(doc.body.elements[0]?.alt?.content, '方案评审版');
+  assert.match(String(doc.body.elements[1]?.content), /4 个决策点/);
 });

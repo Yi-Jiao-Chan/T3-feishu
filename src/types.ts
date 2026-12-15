@@ -59,9 +59,16 @@ export interface ThreadInfo {
   subagentParentId?: string;
   settled?: boolean;
 }
+export interface RenderedVisual {
+  id: string;
+  title: string;
+  pngPath?: string;
+  htmlAttachmentId?: string;
+}
 export interface ChatMessage {
   id: string; role: 'user' | 'assistant'; text: string; createdAt: string;
   runId?: string; complete: boolean; attachments: Attachment[];
+  renderedVisuals?: RenderedVisual[];
   sideChatHandoff?:true;
   replyPlacement?:'answer'|'boundary-answer'|'progress'|'pending';
   providerLabel?: string;
