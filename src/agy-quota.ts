@@ -126,8 +126,8 @@ export function formatQuotaReset(iso: string | undefined, kind: '5h' | 'weekly',
       hour12: false,
     }).formatToParts(date);
     const get = (type: string) => parts.find(p => p.type === type)?.value ?? '';
-    if (kind === '5h') return `${get('hour')}:${get('minute')} 重置`;
-    return `${get('month')}-${get('day')} 重置`;
+    if (kind === '5h') return `${get('hour')}:${get('minute')}`;
+    return `${get('month')}-${get('day')}`;
   } catch {
     return undefined;
   }

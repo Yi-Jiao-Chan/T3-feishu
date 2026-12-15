@@ -54,9 +54,21 @@ export type FooterTagColor = 'neutral' | 'wathet' | 'turquoise' | 'blue' | 'indi
 export type FooterTag = { text: string; color: FooterTagColor };
 export type FooterMetricItem = { label: string; value: string };
 export type FooterQuotaItem = { tag: string; color: FooterTagColor; reset?: string };
+export interface FooterProgressBar {
+  percent: number;
+  color: 'blue' | 'green' | 'orange' | 'red';
+}
+export interface ReplyFooterLayout {
+  identity: string;
+  effort?: string;
+  perf: string[];
+  context?: { text: string; bar?: FooterProgressBar };
+  cache?: { percent: number; color?: 'orange' | 'red' };
+  quotas?: { label: string; percent: number; bar: FooterProgressBar; reset?: string }[];
+}
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
-  model?: string; effort?: string; context?: string; footerTags?: FooterTag[]; footerMetrics?: FooterMetricItem[]; footerQuotas?: FooterQuotaItem[]; metrics?: string; mention?: string;
+  model?: string; effort?: string; context?: string; footerTags?: FooterTag[]; footerMetrics?: FooterMetricItem[]; footerQuotas?: FooterQuotaItem[]; footerLayout?: ReplyFooterLayout; metrics?: string; mention?: string;
   bodyElements?: Json[];
   topImages?: CardImage[];
   images?: CardImage[];
@@ -66,6 +78,20 @@ type CardOptions = {
 type CardButton = { label: string; token: string };
 
 const footerText = (text:string):string => safe(text).replace(/[\\`*_\[\]~]/g,'\\$&');
+function renderMiniBar(bar: FooterProgressBar): string {
+  const clamped = Math.max(0, Math.min(100, bar.percent));
+  let filled = Math.round(clamped / 20);
+  if (clamped > 0 && filled === 0) filled = 1;
+  const empty = 5 - filled;
+  const filledPart = filled ? `<font color='${bar.color}'>${'▰'.repeat(filled)}</font>` : '';
+  const emptyPart = empty ? `<font color='grey'>${'▱'.repeat(empty)}</font>` : '';
+  return `${filledPart}${emptyPart}`;
+}
+function appendMentionToFooter(line: string, mentionId: string): string {
+  return line.endsWith('</font>')
+    ? `${line.slice(0, -7)} · </font><at id="${mentionId}"></at>`
+    : `${line} <at id="${mentionId}"></at>`;
+}
 const subagentStatus: Record<Subagent['status'], string> = {
   idle:'空闲', pending:'排队中', running:'运行中', waiting:'等待中',
   completed:'已完成', failed:'失败', cancelled:'已停止', interrupted:'已停止',
@@ -368,45 +394,82 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       elements.push({ tag: 'markdown', content: `<font color='grey'>在「回复话题」中继续侧聊</font>`, text_size: 'notation', margin: '0px' });
     }
     if (reply) {
-      const runtime=options.model?`**${footerText(options.model)}**`:undefined;
-      const effort=options.effort?`(${footerText(options.effort)})`:undefined;
-      const source=options.source||(runtime?undefined:'T3');
-      const hasTags=Boolean(options.footerTags?.length);
-      const details=[source&&footerText(source),[runtime,effort].filter(Boolean).join(' '),
-        !hasTags&&options.context&&footerText(options.context)].filter(Boolean).join(' · ');
-      const tags=hasTags
-        ?` ${options.footerTags!.map(tag=>`<text_tag color='${tag.color}'>${footerText(tag.text)}</text_tag>`).join(' ')}`
-        :'';
       const hasMention=/^ou_[\w-]+$/.test(options.mention??'');
-      const mention=hasMention?` · </font><at id="${options.mention}"></at>`:'</font>';
       elements.push({tag:'hr',margin:'0px'});
-      if(options.footerMetrics?.length||options.footerQuotas?.length){
-        const chunks:string[]=[];
-        if(options.footerMetrics?.length){
-          const metricStr=options.footerMetrics.map(item=>`**${footerText(item.label)}** ${footerText(item.value)}`).join(' · ');
-          chunks.push(`<font color='grey'>${metricStr}</font>`);
+      if(options.footerLayout){
+        const layout=options.footerLayout;
+        const line1Parts:string[]=[`<text_tag color='indigo'>${footerText(layout.identity)}</text_tag>`];
+        const perfText=layout.perf.map(footerText).join(' · ');
+        if(layout.effort&&perfText){
+          line1Parts.push(`<font color='grey'>${footerText(layout.effort)} │ ${perfText}</font>`);
+        }else if(layout.effort){
+          line1Parts.push(`<font color='grey'>${footerText(layout.effort)}</font>`);
+        }else if(perfText){
+          line1Parts.push(`<font color='grey'>${perfText}</font>`);
         }
-        if(options.footerQuotas?.length){
-          const quotaStr=options.footerQuotas.map(q=>
-            `<text_tag color='${q.color}'>${footerText(q.tag)}</text_tag>${q.reset?` <font color='grey'>${footerText(q.reset)}</font>`:''}`,
-          ).join('  ');
-          chunks.push(quotaStr);
+        let line1=line1Parts.join(' ');
+
+        const leftSegments:string[]=[];
+        if(layout.context){
+          const ctxText=`<font color='grey'>${footerText(layout.context.text)}</font>`;
+          leftSegments.push(layout.context.bar?`${renderMiniBar(layout.context.bar)} ${ctxText}`:ctxText);
         }
-        let line2=chunks.join('  ');
-        if(hasMention){
-          line2=line2.endsWith('</font>')
-            ?`${line2.slice(0,-7)} · </font><at id="${options.mention}"></at>`
-            :`${line2} <at id="${options.mention}"></at>`;
+        if(layout.cache){
+          const color=layout.cache.color??'grey';
+          leftSegments.push(`<font color='${color}'>缓存 ${layout.cache.percent}%</font>`);
         }
-        elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
-        elements.push({tag:'markdown',content:line2,text_size:'notation',margin:'0px'});
-      }else if(options.metrics){
-        elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
-        elements.push({tag:'markdown',content:`<font color='grey'>${footerText(options.metrics)}${mention}`,text_size:'notation',margin:'0px'});
-      }else if(hasTags){
-        elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}${hasMention?` <at id="${options.mention}"></at>`:''}`,text_size:'notation',margin:'0px'});
+        const rightSegments:string[]=[];
+        for(const q of layout.quotas??[]){
+          const suffix=`${q.percent}%${q.reset?` (${footerText(q.reset)})`:''}`;
+          rightSegments.push(`<font color='grey'>${footerText(q.label)} </font>${renderMiniBar(q.bar)}<font color='grey'> ${suffix}</font>`);
+        }
+        const leftJoined=leftSegments.join(`<font color='grey'> · </font>`);
+        const rightJoined=rightSegments.join(`<font color='grey'> · </font>`);
+        let line2=[leftJoined,rightJoined].filter(Boolean).join(`<font color='grey'> │ </font>`);
+
+        if(line2){
+          if(hasMention)line2=appendMentionToFooter(line2,options.mention!);
+          elements.push({tag:'markdown',content:line1,text_size:'notation',margin:'0px'});
+          elements.push({tag:'markdown',content:line2,text_size:'notation',margin:'0px'});
+        }else{
+          if(hasMention)line1=appendMentionToFooter(line1,options.mention!);
+          elements.push({tag:'markdown',content:line1,text_size:'notation',margin:'0px'});
+        }
       }else{
-        elements.push({tag:'markdown',content:`<font color='grey'>${details}${mention}`,text_size:'notation',margin:'0px'});
+        const runtime=options.model?`**${footerText(options.model)}**`:undefined;
+        const effort=options.effort?`(${footerText(options.effort)})`:undefined;
+        const source=options.source||(runtime?undefined:'T3');
+        const hasTags=Boolean(options.footerTags?.length);
+        const details=[source&&footerText(source),[runtime,effort].filter(Boolean).join(' '),
+          !hasTags&&options.context&&footerText(options.context)].filter(Boolean).join(' · ');
+        const tags=hasTags
+          ?` ${options.footerTags!.map(tag=>`<text_tag color='${tag.color}'>${footerText(tag.text)}</text_tag>`).join(' ')}`
+          :'';
+        const mention=hasMention?` · </font><at id="${options.mention}"></at>`:'</font>';
+        if(options.footerMetrics?.length||options.footerQuotas?.length){
+          const chunks:string[]=[];
+          if(options.footerMetrics?.length){
+            const metricStr=options.footerMetrics.map(item=>`**${footerText(item.label)}** ${footerText(item.value)}`).join(' · ');
+            chunks.push(`<font color='grey'>${metricStr}</font>`);
+          }
+          if(options.footerQuotas?.length){
+            const quotaStr=options.footerQuotas.map(q=>
+              `<text_tag color='${q.color}'>${footerText(q.tag)}</text_tag>${q.reset?` <font color='grey'>${footerText(q.reset)}</font>`:''}`,
+            ).join('  ');
+            chunks.push(quotaStr);
+          }
+          let line2=chunks.join('  ');
+          if(hasMention)line2=appendMentionToFooter(line2,options.mention!);
+          elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
+          elements.push({tag:'markdown',content:line2,text_size:'notation',margin:'0px'});
+        }else if(options.metrics){
+          elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
+          elements.push({tag:'markdown',content:`<font color='grey'>${footerText(options.metrics)}${mention}`,text_size:'notation',margin:'0px'});
+        }else if(hasTags){
+          elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}${hasMention?` <at id="${options.mention}"></at>`:''}`,text_size:'notation',margin:'0px'});
+        }else{
+          elements.push({tag:'markdown',content:`<font color='grey'>${details}${mention}`,text_size:'notation',margin:'0px'});
+        }
       }
     }
   }

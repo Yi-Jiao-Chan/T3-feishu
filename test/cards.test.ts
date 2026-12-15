@@ -346,35 +346,30 @@ test('embeds images and file attachment annotations inside user and reply cards'
   assert.match(five.body.elements[4].content, /附件：a\.txt/);
 });
 
-test('renders reply footer tags on line 1 and duration plus quota badges with mention on line 2', () => {
+test('renders Fusion C footer with identity badge, performance line, and progress bars for context and quotas', () => {
   const twoLine = render('T3 回复', '完成。', [], undefined, {
-    source: 'Agy',
-    model: 'Gemini 4 Neon',
-    effort: 'Medium',
-    footerTags: [
-      { text: '279K/1.05M', color: 'wathet' },
-      { text: '缓存 98%', color: 'green' },
-      { text: '首字 17.7s', color: 'indigo' },
-      { text: '162 tok/s', color: 'blue' },
-    ],
-    footerMetrics: [
-      { label: '耗时', value: '1m 31s' },
-    ],
-    footerQuotas: [
-      { tag: '5h 剩余 85%', color: 'green', reset: '20:40 重置' },
-      { tag: '7d 剩余 92%', color: 'turquoise', reset: '12-21 重置' },
-    ],
+    footerLayout: {
+      identity: 'Agy · Gemini 4 Neon',
+      effort: 'Medium',
+      perf: ['首字 8.1s', '72 tok/s', '耗时 1m 11s'],
+      context: { text: '455K/1.05M', bar: { percent: 43, color: 'blue' } },
+      cache: { percent: 99 },
+      quotas: [
+        { label: '5h', percent: 86, bar: { percent: 86, color: 'green' }, reset: '20:40' },
+        { label: '7d', percent: 92, bar: { percent: 92, color: 'green' } },
+      ],
+    },
     mention: 'ou_owner',
   });
   const elements = twoLine.body.elements;
   assert.equal(elements.at(-3).tag, 'hr');
   assert.equal(
     elements.at(-2).content,
-    "<font color='grey'>Agy · **Gemini 4 Neon** (Medium)</font> <text_tag color='wathet'>279K/1.05M</text_tag> <text_tag color='green'>缓存 98%</text_tag> <text_tag color='indigo'>首字 17.7s</text_tag> <text_tag color='blue'>162 tok/s</text_tag>",
+    "<text_tag color='indigo'>Agy · Gemini 4 Neon</text_tag> <font color='grey'>Medium │ 首字 8.1s · 72 tok/s · 耗时 1m 11s</font>",
   );
   assert(!elements.at(-2).content.includes('<at id='));
   assert.equal(
     elements.at(-1).content,
-    "<font color='grey'>**耗时** 1m 31s</font>  <text_tag color='green'>5h 剩余 85%</text_tag> <font color='grey'>20:40 重置</font>  <text_tag color='turquoise'>7d 剩余 92%</text_tag> <font color='grey'>12-21 重置 · </font><at id=\"ou_owner\"></at>",
+    "<font color='blue'>▰▰</font><font color='grey'>▱▱▱</font> <font color='grey'>455K/1.05M</font><font color='grey'> · </font><font color='grey'>缓存 99%</font><font color='grey'> │ </font><font color='grey'>5h </font><font color='green'>▰▰▰▰</font><font color='grey'>▱</font><font color='grey'> 86% (20:40)</font><font color='grey'> · </font><font color='grey'>7d </font><font color='green'>▰▰▰▰▰</font><font color='grey'> 92% · </font><at id=\"ou_owner\"></at>",
   );
 });

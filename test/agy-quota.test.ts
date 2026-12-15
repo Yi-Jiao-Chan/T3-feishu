@@ -37,10 +37,10 @@ test('parses agy usage --json groups, selects matching model group, and formats 
 
   const gemini = selectAgyQuotaGroup(snapshot, 'Gemini 4 Neon');
   assert.equal(gemini?.fiveHour?.remainingPercent, 85);
-  assert.equal(formatQuotaReset(gemini?.fiveHour?.resetTime, '5h', 'Asia/Shanghai'), '20:40 重置');
-  assert.equal(formatQuotaReset(gemini?.weekly?.resetTime, 'weekly', 'Asia/Shanghai'), '12-21 重置');
+  assert.equal(formatQuotaReset(gemini?.fiveHour?.resetTime, '5h', 'Asia/Shanghai'), '20:40');
+  assert.equal(formatQuotaReset(gemini?.weekly?.resetTime, 'weekly', 'Asia/Shanghai'), '12-21');
 
   const thirdParty = selectAgyQuotaGroup(snapshot, 'Claude Opus 5.5');
   assert.equal(thirdParty?.fiveHour?.remainingPercent, 12);
-  assert.equal(formatQuotaReset(thirdParty?.fiveHour?.resetTime, '5h', 'Asia/Shanghai'), '22:05 重置');
+  assert.equal(formatQuotaReset(thirdParty?.fiveHour?.resetTime, '5h', 'Asia/Shanghai'), '22:05');
 });

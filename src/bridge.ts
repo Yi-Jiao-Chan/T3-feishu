@@ -4,7 +4,7 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterMetricItem, type FooterQuotaItem, type FooterTag, type FooterTagColor, type HelpTableSection } from './cards.js';
+import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterMetricItem, type FooterQuotaItem, type FooterTag, type FooterTagColor, type HelpTableSection, type ReplyFooterLayout } from './cards.js';
 import { AgyQuotaPoller, formatQuotaReset, type AgyQuotaProvider, type QuotaGroupSnapshot } from './agy-quota.js';
 import { renderHtmlToPng } from './html-screenshot.js';
 import { markdown, paginateBody } from './message-body.js';
@@ -180,62 +180,71 @@ function contextWindowText(window:ChatMessage['contextWindow']):string|undefined
   if(maxTokens!==undefined)return `窗口 ${formatWindowLimit(maxTokens)}`;
 }
 
-function cacheHitTagColor(pct:number):FooterTagColor {
-  if(pct>=95)return 'green';
-  if(pct>=80)return 'turquoise';
-  if(pct>=50)return 'orange';
-  return 'red';
-}
-
-function quotaTagColor(pct:number,kind:'5h'|'weekly'):FooterTagColor {
-  if(pct>=50)return kind==='5h'?'green':'turquoise';
-  if(pct>=20)return 'orange';
-  return 'red';
-}
-
-function buildFooterPresentation(
-  context:string|undefined,
+function buildFusionCFooter(
+  providerLabel:string|undefined,
+  modelName:string|undefined,
+  effort:string|undefined,
+  window:ChatMessage['contextWindow'],
+  contextText:string|undefined,
   turnMetrics?:TurnMetrics,
   totals?:TokenUsage,
   agyQuota?:QuotaGroupSnapshot,
-):{tags:FooterTag[];footerMetrics:FooterMetricItem[];footerQuotas:FooterQuotaItem[]} {
-  const tags:FooterTag[]=[];
-  if(context)tags.push({text:context,color:'wathet'});
+):ReplyFooterLayout {
+  const identity=[providerLabel,modelName].filter(Boolean).join(' · ')||'T3';
+  const perf:string[]=[];
+  if(turnMetrics?.ttftMs!==undefined)perf.push(`首字 ${formatTtftMs(turnMetrics.ttftMs)}`);
+  if(turnMetrics?.tokensPerSec!==undefined)perf.push(`${turnMetrics.tokensPerSec} tok/s`);
+  if(turnMetrics?.durationMs!==undefined)perf.push(`耗时 ${formatDurationMs(turnMetrics.durationMs)}`);
+
+  let context:ReplyFooterLayout['context'];
+  if(contextText){
+    const pct=window?.usedTokens!==undefined&&window?.maxTokens
+      ?Math.max(0,Math.min(100,Math.round(100*window.usedTokens/window.maxTokens))):undefined;
+    const barColor=pct===undefined?undefined:(pct>=80?'red':pct>=60?'orange':'blue');
+    context={text:contextText,...(pct!==undefined&&barColor?{bar:{percent:pct,color:barColor}}:{})};
+  }
+
+  let cache:ReplyFooterLayout['cache'];
   const turn=turnMetrics?.turnUsage;
   const cacheSource=turn&&turn.inputTokens>0&&((turn.cachedInputTokens??0)>0||(turn.cacheCreationTokens??0)>0)
     ?turn
     :(totals&&totals.inputTokens>0&&((totals.cachedInputTokens??0)>0||(totals.cacheCreationTokens??0)>0)?totals:undefined);
   if(cacheSource){
     const pct=Math.min(100,Math.floor((cacheSource.cachedInputTokens??0)*100/cacheSource.inputTokens));
-    tags.push({text:`缓存 ${pct}%`,color:cacheHitTagColor(pct)});
+    cache={percent:pct,...(pct<50?{color:'red' as const}:pct<80?{color:'orange' as const}:{})};
   }
-  if(turnMetrics?.ttftMs!==undefined)tags.push({text:`首字 ${formatTtftMs(turnMetrics.ttftMs)}`,color:'indigo'});
-  if(turnMetrics?.tokensPerSec!==undefined)tags.push({text:`${turnMetrics.tokensPerSec} tok/s`,color:'blue'});
 
-  const footerMetrics:FooterMetricItem[]=[];
-  if(turnMetrics?.durationMs!==undefined)footerMetrics.push({label:'耗时',value:formatDurationMs(turnMetrics.durationMs)});
-
-  const footerQuotas:FooterQuotaItem[]=[];
+  const quotas:NonNullable<ReplyFooterLayout['quotas']>=[];
+  const quotaBarColor=(pct:number):'green'|'orange'|'red'=>pct>=50?'green':pct>=20?'orange':'red';
   if(agyQuota?.fiveHour){
-    footerQuotas.push({
-      tag:`5h 剩余 ${agyQuota.fiveHour.remainingPercent}%`,
-      color:quotaTagColor(agyQuota.fiveHour.remainingPercent,'5h'),
+    quotas.push({
+      label:'5h',
+      percent:agyQuota.fiveHour.remainingPercent,
+      bar:{percent:agyQuota.fiveHour.remainingPercent,color:quotaBarColor(agyQuota.fiveHour.remainingPercent)},
       reset:formatQuotaReset(agyQuota.fiveHour.resetTime,'5h'),
     });
   }
   if(agyQuota?.weekly){
-    footerQuotas.push({
-      tag:`7d 剩余 ${agyQuota.weekly.remainingPercent}%`,
-      color:quotaTagColor(agyQuota.weekly.remainingPercent,'weekly'),
-      reset:formatQuotaReset(agyQuota.weekly.resetTime,'weekly'),
+    quotas.push({
+      label:'7d',
+      percent:agyQuota.weekly.remainingPercent,
+      bar:{percent:agyQuota.weekly.remainingPercent,color:quotaBarColor(agyQuota.weekly.remainingPercent)},
     });
   }
-  return {tags,footerMetrics,footerQuotas};
+
+  return {
+    identity,
+    ...(effort?{effort}:{}),
+    perf,
+    ...(context?{context}:{}),
+    ...(cache?{cache}:{}),
+    ...(quotas.length?{quotas}:{}),
+  };
 }
 
 type ReplyMetadata = {
   providerLabel?:string; model?:string; effort?:string; context?:string;
-  footerTags?:FooterTag[]; footerMetrics?:FooterMetricItem[]; footerQuotas?:FooterQuotaItem[]; metrics?:string;
+  footerTags?:FooterTag[]; footerMetrics?:FooterMetricItem[]; footerQuotas?:FooterQuotaItem[]; footerLayout?:ReplyFooterLayout; metrics?:string;
   mention?:string; mentionMessageId?:string;
   steerMentions?:{inputId:string;messageId:string;recipient?:string}[];
 };
@@ -1413,7 +1422,7 @@ export class Bridge {
   }
   private async stageBody(
     key:string,target:Target,text:string,complete:boolean,label:string,
-    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'footerTags'|'footerMetrics'|'footerQuotas'|'metrics'|'mention'>&{source?:string},cotKey?:string,
+    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'footerTags'|'footerMetrics'|'footerQuotas'|'footerLayout'|'metrics'|'mention'>&{source?:string},cotKey?:string,
     attachments?:{topImages:CardImage[];images:CardImage[];files:string[];filesInThread:boolean},
   ):Promise<void>{
     const build=(elements:Json[],first:boolean,last:boolean)=>card(label,'',[],undefined,{
@@ -1474,32 +1483,38 @@ export class Bridge {
     }
     const providerLabel=message.providerLabel??saved.providerLabel;
     const modelName=message.model??saved.model;
+    const rawEffort=message.effort??saved.effort;
+    const effort=rawEffort==='xhigh'?'Extra High':rawEffort?.replace(/^\w/,first=>first.toUpperCase());
     const totals=message.complete?this.store.threadTokenTotals(binding.thread_id):undefined;
     const quota=message.complete&&providerLabel==='Agy'?this.agyQuota.get(modelName):undefined;
-    const fresh=message.complete
-      ?buildFooterPresentation(resolvedContext,message.turnMetrics,totals,quota)
-      :(resolvedContext?{tags:[{text:resolvedContext,color:'wathet' as const}],footerMetrics:[],footerQuotas:[]}:{tags:[],footerMetrics:[],footerQuotas:[]});
-    // 冻结本轮完成时的指标快照；仅在首次缺失时补齐，避免样式调整后批量重刷历史旧卡片。
-    const hasFrozenFooter=Boolean(saved.footerTags?.length||saved.footerMetrics?.length||saved.footerQuotas?.length||saved.metrics);
-    const shouldUpgradeMetrics=fresh.footerMetrics.length>0&&!saved.footerMetrics?.length&&!saved.metrics;
-    const shouldUpgradeQuotas=fresh.footerQuotas.length>0&&!saved.footerQuotas?.length&&!hasFrozenFooter;
-    const shouldUpgradeTags=fresh.tags.length>0&&(
-      !saved.footerTags?.length&&!saved.metrics||
-      (Boolean(saved.footerTags?.length)&&(
-        (fresh.tags.some(t=>t.text.startsWith('首字 '))&&!saved.footerTags!.some(t=>t.text.startsWith('首字 ')))||
-        (fresh.tags.some(t=>t.text.startsWith('缓存 '))&&!saved.footerTags!.some(t=>t.text.startsWith('缓存 ')))||
-        (fresh.tags.some(t=>t.text.endsWith(' tok/s'))&&!saved.footerTags!.some(t=>t.text.endsWith(' tok/s')))
-      ))
-    );
+    const hasLegacyFrozen=Boolean(!saved.footerLayout&&(saved.footerTags?.length||saved.footerMetrics?.length||saved.footerQuotas?.length||saved.metrics));
+    let footerLayout=saved.footerLayout;
+    if(!hasLegacyFrozen){
+      const freshLayout=buildFusionCFooter(
+        providerLabel,modelName,effort,window,resolvedContext,
+        message.complete?message.turnMetrics:undefined,totals,quota,
+      );
+      if(!footerLayout){
+        footerLayout=freshLayout;
+      }else if(message.complete){
+        // 若指标/额度比正文晚到一拍，补齐缺失字段；已有字段保持冻结。
+        const perf=freshLayout.perf.length>footerLayout.perf.length?freshLayout.perf:footerLayout.perf;
+        footerLayout={
+          ...footerLayout,
+          perf,
+          context:footerLayout.context??freshLayout.context,
+          cache:footerLayout.cache??freshLayout.cache,
+          quotas:footerLayout.quotas?.length?footerLayout.quotas:freshLayout.quotas,
+        };
+      }
+    }
     const metadata:ReplyMetadata={
       ...saved,
       providerLabel,
       model:modelName,
-      effort:message.effort??saved.effort,
+      effort:rawEffort,
       context:resolvedContext,
-      footerTags:shouldUpgradeTags?fresh.tags:saved.footerTags,
-      footerMetrics:shouldUpgradeMetrics?fresh.footerMetrics:saved.footerMetrics,
-      footerQuotas:shouldUpgradeQuotas?fresh.footerQuotas:saved.footerQuotas,
+      footerLayout,
     };
     if(steer){
       if(steer.reply?.id===message.id&&metadata.mentionMessageId!==message.id&&
@@ -1518,13 +1533,16 @@ export class Bridge {
     // Keep the original footer when T3 pages this run out of its live window.
     const encoded=JSON.stringify(metadata);
     if(key&&message.complete&&encoded!==stored)this.store.setMeta(key,encoded);
-    const effort=metadata.effort==='xhigh'?'Extra High':metadata.effort?.replace(/^\w/,first=>first.toUpperCase());
     const mention=metadata.mentionMessageId===message.id?metadata.mention:
       metadata.steerMentions?.find(saved=>saved.messageId===message.id)?.recipient;
     return {
       source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,
-      footerTags:metadata.footerTags,footerMetrics:metadata.footerMetrics,footerQuotas:metadata.footerQuotas,
-      metrics:metadata.footerMetrics?.length||metadata.footerQuotas?.length?undefined:metadata.metrics,mention,
+      footerLayout:metadata.footerLayout,
+      footerTags:metadata.footerLayout?undefined:metadata.footerTags,
+      footerMetrics:metadata.footerLayout?undefined:metadata.footerMetrics,
+      footerQuotas:metadata.footerLayout?undefined:metadata.footerQuotas,
+      metrics:metadata.footerLayout||metadata.footerMetrics?.length||metadata.footerQuotas?.length?undefined:metadata.metrics,
+      mention,
     };
   }
   private pendingReplyMention(key:string,recipient:string,completedAt?:string):string|undefined{

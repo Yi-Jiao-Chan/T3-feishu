@@ -1225,7 +1225,7 @@ test('syncs visible reasoning and provider labels, retaining the same card after
   s.messages.push(message('answer','assistant','finished answer',{providerLabel:'Claude Code'}));
   await f.bridge.tick();
   assert.equal(findSent(f.feishu,'visible thinking &lt;at&gt; finished')?.id,initial.id);
-  const answer=findSent(f.feishu,'finished answer');assert(answer?.message.content.includes('Claude Code</font>'));assert(!answer.message.content.includes('Agy'));
+  const answer=findSent(f.feishu,'finished answer');assert(answer?.message.content.includes("<text_tag color='indigo'>Claude Code</text_tag>"));assert(!answer.message.content.includes('Agy'));
   const count=f.feishu.sent.size;
   await f.restart();await f.bridge.tick();assert.equal(f.feishu.sent.size,count);
 });
@@ -1314,7 +1314,7 @@ test('a pending message folded into CoT still posts its final answer card when t
   await f.bridge.tick();
   const card=findSent(f.feishu,'已完成初步排查');
   assert(card,'the promoted answer must still reach the chat as a reply card');
-  assert(card!.message.content.includes("<font color='grey'>"),'it keeps the reply-card layout instead of a progress card');
+  assert(card!.message.content.includes("<text_tag color='indigo'>"),'it keeps the reply-card layout instead of a progress card');
 });
 
 test('a completed steer closes the current CoT segment and anchors the next one under its Feishu message',async t=>{
@@ -1492,7 +1492,8 @@ test('mentions the original Feishu sender once and keeps earlier reply context w
   snap.messages.push(message('second-reply','assistant','Another item',{runId:'completed',createdAt:cutoff}));
   await f.bridge.tick();
   const sent=findSent(f.feishu,'New reply')!;
-  assert.match(sent.message.content,/\*\*test-model\*\* \(Low\)<\/font> <text_tag color='wathet'>250\/1K<\/text_tag>/);
+  assert.match(sent.message.content,/<text_tag color='indigo'>[^<]*test-model<\/text_tag> <font color='grey'>Low<\/font>/);
+  assert.match(sent.message.content,/250\/1K/);
   assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
   assert(!findSent(f.feishu,'Historic reply')?.message.content.includes('<at'));
   assert(!findSent(f.feishu,'Another item')?.message.content.includes('<at'));
@@ -1504,7 +1505,8 @@ test('mentions the original Feishu sender once and keeps earlier reply context w
   delete historical.effort;
   await f.restart();
   await f.bridge.tick();
-  assert.match(sent.message.content,/\*\*test-model\*\* \(Low\)<\/font> <text_tag color='wathet'>250\/1K<\/text_tag>/);
+  assert.match(sent.message.content,/<text_tag color='indigo'>[^<]*test-model<\/text_tag> <font color='grey'>Low<\/font>/);
+  assert.match(sent.message.content,/250\/1K/);
   assert.match(sent.message.content,/<at id=\\"ou_owner\\"/);
   assert.equal(f.feishu.updates.length,0);
 });
@@ -2289,16 +2291,16 @@ test('displays cache hit rate, TTFT, tok/s, duration and Agy quota on 2-line rep
   const firstReply = findSent(f.feishu, '第一轮回答');
   assert(firstReply);
   const firstDoc = JSON.parse(firstReply.message.content);
-  assert.match(
+  assert.equal(
     String(firstDoc.body.elements.at(-2)?.content),
-    /<text_tag color='wathet'>200K\/1\.05M<\/text_tag> <text_tag color='green'>缓存 98%<\/text_tag> <text_tag color='indigo'>首字 5\.2s<\/text_tag> <text_tag color='blue'>160 tok\/s<\/text_tag>/,
+    "<text_tag color='indigo'>Agy · Gemini 4 Neon</text_tag> <font color='grey'>Medium │ 首字 5.2s · 160 tok/s · 耗时 10s</font>",
   );
   assert.equal(
     String(firstDoc.body.elements.at(-1)?.content),
-    "<font color='grey'>**耗时** 10s</font>  <text_tag color='green'>5h 剩余 85%</text_tag> <font color='grey'>20:40 重置</font>  <text_tag color='turquoise'>7d 剩余 92%</text_tag> <font color='grey'>12-21 重置</font>",
+    "<font color='blue'>▰</font><font color='grey'>▱▱▱▱</font> <font color='grey'>200K/1.05M</font><font color='grey'> · </font><font color='grey'>缓存 98%</font><font color='grey'> │ </font><font color='grey'>5h </font><font color='green'>▰▰▰▰</font><font color='grey'>▱</font><font color='grey'> 85% (20:40)</font><font color='grey'> · </font><font color='grey'>7d </font><font color='green'>▰▰▰▰▰</font><font color='grey'> 92%</font>",
   );
 
-  // 非 Agy（如 Claude Code）会话不展示 Agy 额度，只展示耗时，缓存 65% -> orange
+  // 非 Agy（如 Claude Code）会话不展示 Agy 额度，缓存 65% -> orange
   snap.messages.push(message('reply-turn-2', 'assistant', '第二轮回答', {
     runId: 'run-2',
     providerLabel: 'Claude Code',
@@ -2316,12 +2318,12 @@ test('displays cache hit rate, TTFT, tok/s, duration and Agy quota on 2-line rep
   const secondReply = findSent(f.feishu, '第二轮回答');
   assert(secondReply);
   const secondDoc = JSON.parse(secondReply.message.content);
-  assert.match(
+  assert.equal(
     String(secondDoc.body.elements.at(-2)?.content),
-    /<text_tag color='orange'>缓存 65%<\/text_tag> <text_tag color='indigo'>首字 4\.1s<\/text_tag> <text_tag color='blue'>150 tok\/s<\/text_tag>/,
+    "<text_tag color='indigo'>Claude Code · glm-5.3-flash</text_tag> <font color='grey'>首字 4.1s · 150 tok/s · 耗时 1m 15s</font>",
   );
   assert.equal(
     String(secondDoc.body.elements.at(-1)?.content),
-    "<font color='grey'>**耗时** 1m 15s</font>",
+    "<font color='orange'>缓存 65%</font>",
   );
 });
