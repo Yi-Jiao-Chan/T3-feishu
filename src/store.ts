@@ -132,7 +132,8 @@ export class Store {
     this.db.prepare("UPDATE outbox SET state='needs-review' WHERE state='unknown' AND message_id IS NULL AND first_attempt_at>0 AND first_attempt_at<?").run(Date.now()-50*60000);
     // Keep the first CoT message ahead of the reply, then let conversation
     // cards flow while the native stream is active or rolling over.
-    return this.db.prepare("SELECT * FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? AND NOT EXISTS(SELECT 1 FROM cot_streams c WHERE c.key=outbox.cot_key AND c.state IN ('ready','active','dispatching') AND c.message_id IS NULL AND c.confirmed IS NULL) AND (after_key IS NULL OR EXISTS(SELECT 1 FROM outbox parent WHERE parent.key=outbox.after_key AND parent.state='sent')) ORDER BY retry_at,created_at LIMIT 50").all(Date.now()) as unknown as Delivery[];
+    // 新消息（message_id IS NULL）永远优先于历史卡片的 PATCH 更新，避免样式刷新造成队头阻塞。
+    return this.db.prepare("SELECT * FROM outbox WHERE state IN ('pending','unknown') AND retry_at<=? AND NOT EXISTS(SELECT 1 FROM cot_streams c WHERE c.key=outbox.cot_key AND c.state IN ('ready','active','dispatching') AND c.message_id IS NULL AND c.confirmed IS NULL) AND (after_key IS NULL OR EXISTS(SELECT 1 FROM outbox parent WHERE parent.key=outbox.after_key AND parent.state='sent')) ORDER BY message_id IS NOT NULL,retry_at,created_at LIMIT 50").all(Date.now()) as unknown as Delivery[];
   }
   delivering(key: string,payload: string,hash: string): void { this.db.prepare("UPDATE outbox SET state='sending',attempt_payload=?,attempt_hash=?,first_attempt_at=CASE WHEN first_attempt_at=0 THEN ? ELSE first_attempt_at END WHERE key=?").run(payload,hash,Date.now(),key); }
   delivered(key: string, id: string, hash: string): void { this.db.prepare("UPDATE outbox SET message_id=?,sent_hash=?,attempts=0,retry_at=0,state=CASE WHEN hash=? THEN 'sent' ELSE 'pending' END WHERE key=?").run(id, hash, hash, key); }

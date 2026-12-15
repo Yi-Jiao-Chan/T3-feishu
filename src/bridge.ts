@@ -1157,7 +1157,7 @@ export class Bridge {
       const cardFiles:string[]=[];
       const deferredOutbox:{key:string;record:PlatformMessage;replyInCardThread:boolean}[]=[];
       for(const visual of message.renderedVisuals??[]){
-        const attKey=stableId('out-visual',binding.thread_id,message.id,visual.id);
+        const attKey=stableId('out-visual',binding.thread_id,visual.id);
         const outboxKey=`attachment:${attKey}`;
         let cached=this.store.attachment(attKey);
         if(!cached&&Number(this.store.meta(`attachmentRetry:${attKey}`)??0)<=Date.now()){
@@ -1169,6 +1169,14 @@ export class Bridge {
               if(st.isFile()&&st.size>0&&st.size<=maxImgBytes){
                 const bytes=new Uint8Array(readFileSync(visual.pngPath));
                 const resourceKey=await this.feishu.upload('image',bytes,`${visual.title.slice(0,80)}.png`);
+                uploaded={type:'image',content:JSON.stringify({image_key:resourceKey})};
+              }
+            }
+            if(!uploaded&&visual.imageBase64){
+              const bytes=new Uint8Array(Buffer.from(visual.imageBase64,'base64'));
+              if(bytes.byteLength>0&&bytes.byteLength<=maxImgBytes){
+                const ext=visual.imageMimeType==='image/jpeg'?'jpg':visual.imageMimeType==='image/webp'?'webp':'png';
+                const resourceKey=await this.feishu.upload('image',bytes,`${visual.title.slice(0,80)}.${ext}`);
                 uploaded={type:'image',content:JSON.stringify({image_key:resourceKey})};
               }
             }
@@ -1464,18 +1472,17 @@ export class Bridge {
     const fresh=message.complete
       ?buildFooterPresentation(resolvedContext,message.turnMetrics,totals,quota)
       :(resolvedContext?{tags:[{text:resolvedContext,color:'wathet' as const}],footerMetrics:[],footerQuotas:[]}:{tags:[],footerMetrics:[],footerQuotas:[]});
-    // 冻结本轮完成时的指标快照；若 turnTokenUsage / 额度稍晚于正文完成才到达，或从旧格式升级，允许补齐一次完整指标。
-    const shouldUpgradeMetrics=fresh.footerMetrics.length>0&&(
-      !saved.footerMetrics?.length||
-      saved.footerMetrics.some(m=>m.label==='首字'||m.label==='本轮'||m.label==='累计')
-    );
-    const shouldUpgradeQuotas=fresh.footerQuotas.length>0&&!saved.footerQuotas?.length;
+    // 冻结本轮完成时的指标快照；仅在首次缺失时补齐，避免样式调整后批量重刷历史旧卡片。
+    const hasFrozenFooter=Boolean(saved.footerTags?.length||saved.footerMetrics?.length||saved.footerQuotas?.length||saved.metrics);
+    const shouldUpgradeMetrics=fresh.footerMetrics.length>0&&!saved.footerMetrics?.length&&!saved.metrics;
+    const shouldUpgradeQuotas=fresh.footerQuotas.length>0&&!saved.footerQuotas?.length&&!hasFrozenFooter;
     const shouldUpgradeTags=fresh.tags.length>0&&(
-      !saved.footerTags?.length||
-      saved.footerTags.some(t=>t.color==='neutral'||t.text.startsWith('上下文 '))||
-      (fresh.tags.some(t=>t.text.startsWith('首字 '))&&!saved.footerTags.some(t=>t.text.startsWith('首字 ')))||
-      (fresh.tags.some(t=>t.text.startsWith('缓存 '))&&!saved.footerTags.some(t=>t.text.startsWith('缓存 ')))||
-      (fresh.tags.some(t=>t.text.endsWith(' tok/s'))&&!saved.footerTags.some(t=>t.text.endsWith(' tok/s')))
+      !saved.footerTags?.length&&!saved.metrics||
+      (Boolean(saved.footerTags?.length)&&(
+        (fresh.tags.some(t=>t.text.startsWith('首字 '))&&!saved.footerTags!.some(t=>t.text.startsWith('首字 ')))||
+        (fresh.tags.some(t=>t.text.startsWith('缓存 '))&&!saved.footerTags!.some(t=>t.text.startsWith('缓存 ')))||
+        (fresh.tags.some(t=>t.text.endsWith(' tok/s'))&&!saved.footerTags!.some(t=>t.text.endsWith(' tok/s')))
+      ))
     );
     const metadata:ReplyMetadata={
       ...saved,
@@ -1484,7 +1491,7 @@ export class Bridge {
       effort:message.effort??saved.effort,
       context:resolvedContext,
       footerTags:shouldUpgradeTags?fresh.tags:saved.footerTags,
-      footerMetrics:shouldUpgradeMetrics?fresh.footerMetrics:saved.footerMetrics?.filter(m=>m.label!=='本轮'&&m.label!=='累计'),
+      footerMetrics:shouldUpgradeMetrics?fresh.footerMetrics:saved.footerMetrics,
       footerQuotas:shouldUpgradeQuotas?fresh.footerQuotas:saved.footerQuotas,
     };
     if(steer){
