@@ -253,7 +253,8 @@ function isCotItem(item: Json): boolean {
 }
 
 function isPromotedSteer(item: Json): boolean {
-  return item.type === 'user_message' && item.inputIntent === 'promoted_queued_to_steer';
+  return item.type === 'user_message' &&
+    (item.inputIntent === 'promoted_queued_to_steer' || item.inputIntent === 'steer');
 }
 
 function bodyOmitted(item: Json): boolean {

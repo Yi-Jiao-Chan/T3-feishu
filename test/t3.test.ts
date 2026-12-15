@@ -718,12 +718,14 @@ test('uses the parent lifecycle record for local subagents and sends native thre
     {type:'thread.stop',threadId:'child-a',commandId:'stop-child-1'});
 });
 
-test('projects promoted user items after T3 removes their consumed queue runs',async t=>{
+test('projects promoted and direct steer user items for CoT splitting',async t=>{
   const steer={id:'steer-item',threadId:'thread',type:'user_message',messageId:'steer-message',runId:'r',
     inputIntent:'promoted_queued_to_steer'};
+  const directSteer={id:'direct-steer-item',threadId:'thread',type:'user_message',messageId:'direct-steer-message',runId:'r',
+    inputIntent:'steer',status:'completed'};
   const {client}=await mock(t,3000,'0.1.15',{
     runs:[{id:'r',status:'running',userMessageId:'original'}],
-    turnItems:[{...steer,status:'completed'},
+    turnItems:[{...steer,status:'completed'},directSteer,
       {...steer,id:'unrelated',messageId:'not-local',threadId:'other',status:'completed'}],
   },{},[
     {sourceThreadId:'thread',visibility:'local',item:{...steer,status:'pending'}},
@@ -734,6 +736,7 @@ test('projects promoted user items after T3 removes their consumed queue runs',a
   assert.deepEqual(snapshot.promotedSteers,[
     {userMessageId:'steer-message',runId:'r',status:'completed'},
     {userMessageId:'older-steer',runId:'older',status:'completed'},
+    {userMessageId:'direct-steer-message',runId:'r',status:'completed'},
   ]);
 });
 
