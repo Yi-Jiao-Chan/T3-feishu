@@ -179,9 +179,9 @@ function contextWindowText(window:ChatMessage['contextWindow']):string|undefined
 }
 
 function cacheHitTagColor(pct:number):FooterTagColor {
-  if(pct>=80)return 'green';
-  if(pct>=50)return 'turquoise';
-  if(pct>=20)return 'orange';
+  if(pct>=95)return 'green';
+  if(pct>=80)return 'turquoise';
+  if(pct>=50)return 'orange';
   return 'red';
 }
 

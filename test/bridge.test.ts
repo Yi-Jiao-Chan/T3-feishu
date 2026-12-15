@@ -2261,7 +2261,7 @@ test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s 
     /\*\*本轮\*\* ↑200K ↓800 · \*\*累计\*\* ↑200K ↓800 · \*\*首字\*\* 5\.2s/,
   );
 
-  // 第二轮完成后（中等命中率 65% -> turquoise），累计值应正确累加第一轮 + 第二轮
+  // 第二轮完成后（中等命中率 65% -> orange），累计值应正确累加第一轮 + 第二轮
   snap.completedTurnUsages = [
     { turnId: 'turn-2', usage: { inputTokens: 300_000, cachedInputTokens: 195_000, outputTokens: 1_200 } },
   ];
@@ -2284,7 +2284,7 @@ test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s 
   const secondDoc = JSON.parse(secondReply.message.content);
   assert.match(
     String(secondDoc.body.elements.at(-2)?.content),
-    /<text_tag color='turquoise'>缓存 65%<\/text_tag> <text_tag color='blue'>150 tok\/s<\/text_tag> <text_tag color='indigo'>1m 15s<\/text_tag>/,
+    /<text_tag color='orange'>缓存 65%<\/text_tag> <text_tag color='blue'>150 tok\/s<\/text_tag> <text_tag color='indigo'>1m 15s<\/text_tag>/,
   );
   assert.match(
     String(secondDoc.body.elements.at(-1)?.content),
