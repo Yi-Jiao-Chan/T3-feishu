@@ -4,7 +4,8 @@ import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { readSecret, type Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox, type Delivery } from './store.js';
-import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterMetricItem, type FooterTag, type FooterTagColor, type HelpTableSection } from './cards.js';
+import { answeredCard, card, errorCode, errorFields, feishuSendBody, finishedSubagentStatuses, helpCard, splitText, subagentBoardCard, subagentCard, type CardImage, type FooterMetricItem, type FooterQuotaItem, type FooterTag, type FooterTagColor, type HelpTableSection } from './cards.js';
+import { AgyQuotaPoller, formatQuotaReset, type AgyQuotaProvider, type QuotaGroupSnapshot } from './agy-quota.js';
 import { markdown, paginateBody } from './message-body.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP, suppressQueuedNotification } from './notifications.js';
 import { CotDelivery } from './cot-delivery.js';
@@ -185,11 +186,18 @@ function cacheHitTagColor(pct:number):FooterTagColor {
   return 'red';
 }
 
+function quotaTagColor(pct:number,kind:'5h'|'weekly'):FooterTagColor {
+  if(pct>=50)return kind==='5h'?'green':'turquoise';
+  if(pct>=20)return 'orange';
+  return 'red';
+}
+
 function buildFooterPresentation(
   context:string|undefined,
   turnMetrics?:TurnMetrics,
   totals?:TokenUsage,
-):{tags:FooterTag[];footerMetrics:FooterMetricItem[]} {
+  agyQuota?:QuotaGroupSnapshot,
+):{tags:FooterTag[];footerMetrics:FooterMetricItem[];footerQuotas:FooterQuotaItem[]} {
   const tags:FooterTag[]=[];
   if(context)tags.push({text:context,color:'wathet'});
   const turn=turnMetrics?.turnUsage;
@@ -204,18 +212,29 @@ function buildFooterPresentation(
   if(turnMetrics?.tokensPerSec!==undefined)tags.push({text:`${turnMetrics.tokensPerSec} tok/s`,color:'blue'});
 
   const footerMetrics:FooterMetricItem[]=[];
-  if(turn&&(turn.inputTokens>0||turn.outputTokens>0)){
-    footerMetrics.push({label:'本轮',value:`↑${formatCompactTokens(turn.inputTokens)} ↓${formatCompactTokens(turn.outputTokens)}`});
-  }
-  if(totals&&(totals.inputTokens>0||totals.outputTokens>0)){
-    footerMetrics.push({label:'累计',value:`↑${formatCompactTokens(totals.inputTokens)} ↓${formatCompactTokens(totals.outputTokens)}`});
-  }
   if(turnMetrics?.durationMs!==undefined)footerMetrics.push({label:'耗时',value:formatDurationMs(turnMetrics.durationMs)});
-  return {tags,footerMetrics};
+
+  const footerQuotas:FooterQuotaItem[]=[];
+  if(agyQuota?.fiveHour){
+    footerQuotas.push({
+      tag:`5h 剩余 ${agyQuota.fiveHour.remainingPercent}%`,
+      color:quotaTagColor(agyQuota.fiveHour.remainingPercent,'5h'),
+      reset:formatQuotaReset(agyQuota.fiveHour.resetTime,'5h'),
+    });
+  }
+  if(agyQuota?.weekly){
+    footerQuotas.push({
+      tag:`7d 剩余 ${agyQuota.weekly.remainingPercent}%`,
+      color:quotaTagColor(agyQuota.weekly.remainingPercent,'weekly'),
+      reset:formatQuotaReset(agyQuota.weekly.resetTime,'weekly'),
+    });
+  }
+  return {tags,footerMetrics,footerQuotas};
 }
 
 type ReplyMetadata = {
-  providerLabel?:string; model?:string; effort?:string; context?:string; footerTags?:FooterTag[]; footerMetrics?:FooterMetricItem[]; metrics?:string;
+  providerLabel?:string; model?:string; effort?:string; context?:string;
+  footerTags?:FooterTag[]; footerMetrics?:FooterMetricItem[]; footerQuotas?:FooterQuotaItem[]; metrics?:string;
   mention?:string; mentionMessageId?:string;
   steerMentions?:{inputId:string;messageId:string;recipient?:string}[];
 };
@@ -297,7 +316,11 @@ export class Bridge {
   private flushScheduled = false;
   private debounceTimer?: ReturnType<typeof setTimeout>;
   private activeLoop?: Promise<void>;
-  constructor(readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,private log:Log=()=>{}) {
+  constructor(
+    readonly config:Config,readonly store:Store,readonly t3:T3Port,readonly feishu:FeishuPort,
+    private log:Log=()=>{},
+    private readonly agyQuota:AgyQuotaProvider=new AgyQuotaPoller(),
+  ) {
     this.cot=new CotDelivery(store,feishu,(event,fields)=>this.log(event,fields));
     this.queue=new QueueFeedback(store,feishu,log);
     const app=this.store.meta('appId');if(app&&app!==config.feishu.appId)throw new Error('State belongs to another Feishu application');
@@ -336,6 +359,7 @@ export class Bridge {
     }
   }
   async start(): Promise<void> {
+    this.agyQuota.warm();
     let info: { version: string; environmentId: string };
     try {
       info = await this.t3.info();
@@ -1374,7 +1398,7 @@ export class Bridge {
   }
   private async stageBody(
     key:string,target:Target,text:string,complete:boolean,label:string,
-    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'footerTags'|'footerMetrics'|'metrics'|'mention'>&{source?:string},cotKey?:string,
+    footer:Pick<ReplyMetadata,'model'|'effort'|'context'|'footerTags'|'footerMetrics'|'footerQuotas'|'metrics'|'mention'>&{source?:string},cotKey?:string,
     attachments?:{topImages:CardImage[];images:CardImage[];files:string[];filesInThread:boolean},
   ):Promise<void>{
     const build=(elements:Json[],first:boolean,last:boolean)=>card(label,'',[],undefined,{
@@ -1433,17 +1457,19 @@ export class Bridge {
     if(message.turnMetrics?.turnId&&message.turnMetrics.turnUsage){
       this.store.recordTurnUsage(binding.thread_id,message.turnMetrics.turnId,message.turnMetrics.turnUsage);
     }
+    const providerLabel=message.providerLabel??saved.providerLabel;
+    const modelName=message.model??saved.model;
     const totals=message.complete?this.store.threadTokenTotals(binding.thread_id):undefined;
+    const quota=message.complete&&providerLabel==='Agy'?this.agyQuota.get(modelName):undefined;
     const fresh=message.complete
-      ?buildFooterPresentation(resolvedContext,message.turnMetrics,totals)
-      :(resolvedContext?{tags:[{text:resolvedContext,color:'wathet' as const}],footerMetrics:[]}:{tags:[],footerMetrics:[]});
-    // 冻结本轮完成时的指标快照；若 turnTokenUsage 稍晚于正文完成才到达，或从旧格式升级，允许补齐一次完整指标。
+      ?buildFooterPresentation(resolvedContext,message.turnMetrics,totals,quota)
+      :(resolvedContext?{tags:[{text:resolvedContext,color:'wathet' as const}],footerMetrics:[],footerQuotas:[]}:{tags:[],footerMetrics:[],footerQuotas:[]});
+    // 冻结本轮完成时的指标快照；若 turnTokenUsage / 额度稍晚于正文完成才到达，或从旧格式升级，允许补齐一次完整指标。
     const shouldUpgradeMetrics=fresh.footerMetrics.length>0&&(
       !saved.footerMetrics?.length||
-      saved.footerMetrics.some(m=>m.label==='首字')||
-      (fresh.footerMetrics.some(m=>m.label==='本轮')&&!saved.footerMetrics.some(m=>m.label==='本轮'))||
-      (fresh.footerMetrics.some(m=>m.label==='累计')&&!saved.footerMetrics.some(m=>m.label==='累计'))
+      saved.footerMetrics.some(m=>m.label==='首字'||m.label==='本轮'||m.label==='累计')
     );
+    const shouldUpgradeQuotas=fresh.footerQuotas.length>0&&!saved.footerQuotas?.length;
     const shouldUpgradeTags=fresh.tags.length>0&&(
       !saved.footerTags?.length||
       saved.footerTags.some(t=>t.color==='neutral'||t.text.startsWith('上下文 '))||
@@ -1453,12 +1479,13 @@ export class Bridge {
     );
     const metadata:ReplyMetadata={
       ...saved,
-      providerLabel:message.providerLabel??saved.providerLabel,
-      model:message.model??saved.model,
+      providerLabel,
+      model:modelName,
       effort:message.effort??saved.effort,
       context:resolvedContext,
       footerTags:shouldUpgradeTags?fresh.tags:saved.footerTags,
-      footerMetrics:shouldUpgradeMetrics?fresh.footerMetrics:saved.footerMetrics,
+      footerMetrics:shouldUpgradeMetrics?fresh.footerMetrics:saved.footerMetrics?.filter(m=>m.label!=='本轮'&&m.label!=='累计'),
+      footerQuotas:shouldUpgradeQuotas?fresh.footerQuotas:saved.footerQuotas,
     };
     if(steer){
       if(steer.reply?.id===message.id&&metadata.mentionMessageId!==message.id&&
@@ -1480,7 +1507,11 @@ export class Bridge {
     const effort=metadata.effort==='xhigh'?'Extra High':metadata.effort?.replace(/^\w/,first=>first.toUpperCase());
     const mention=metadata.mentionMessageId===message.id?metadata.mention:
       metadata.steerMentions?.find(saved=>saved.messageId===message.id)?.recipient;
-    return {source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,footerTags:metadata.footerTags,footerMetrics:metadata.footerMetrics,metrics:metadata.footerMetrics?.length?undefined:metadata.metrics,mention};
+    return {
+      source:metadata.providerLabel,model:metadata.model,effort,context:metadata.context,
+      footerTags:metadata.footerTags,footerMetrics:metadata.footerMetrics,footerQuotas:metadata.footerQuotas,
+      metrics:metadata.footerMetrics?.length||metadata.footerQuotas?.length?undefined:metadata.metrics,mention,
+    };
   }
   private pendingReplyMention(key:string,recipient:string,completedAt?:string):string|undefined{
     const stored=this.store.meta(notificationKey(key));

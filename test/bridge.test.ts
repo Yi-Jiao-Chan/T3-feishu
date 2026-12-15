@@ -501,7 +501,9 @@ function fixture(testContext: TestContext, overrides: Partial<Config> = {}) {
   const feishu = new FeishuStub();
   let store = new Store(directory);
   store.bind('main', { chatId: chat }, 'main', oldTimestamp);
-  let bridge = new Bridge(structuredClone(config), store, t3, feishu);
+  let quotaSnapshot: { fiveHour?: { remainingPercent: number; resetTime?: string }; weekly?: { remainingPercent: number; resetTime?: string } } | undefined;
+  const agyQuota = { warm() {}, get: () => quotaSnapshot };
+  let bridge = new Bridge(structuredClone(config), store, t3, feishu, () => {}, agyQuota);
   testContext.after(async () => {
     await bridge.stop();
     store.close();
@@ -509,13 +511,14 @@ function fixture(testContext: TestContext, overrides: Partial<Config> = {}) {
   });
   return {
     t3, feishu,
+    setQuota(next: typeof quotaSnapshot) { quotaSnapshot = next; },
     get store() { return store; },
     get bridge() { return bridge; },
     async restart(nextConfig = config) {
       await bridge.stop();
       store.close();
       store = new Store(directory);
-      bridge = new Bridge(structuredClone(nextConfig), store, t3, feishu);
+      bridge = new Bridge(structuredClone(nextConfig), store, t3, feishu, () => {}, agyQuota);
     },
   };
 }
@@ -2227,8 +2230,12 @@ test('embeds html_render preview PNG above the mirrored reply text in the Feishu
   assert.match(String(doc.body.elements[1]?.content), /4 个决策点/);
 });
 
-test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s and duration in reply footer', async t => {
+test('displays cache hit rate, TTFT, tok/s, duration and Agy quota on 2-line reply footer', async t => {
   const f = fixture(t);
+  f.setQuota({
+    fiveHour: { remainingPercent: 85, resetTime: '2026-12-15T12:40:45Z' },
+    weekly: { remainingPercent: 92, resetTime: '2026-12-21T13:26:58Z' },
+  });
   const snap = f.t3.active.get('main')!;
   snap.completedTurnUsages = [
     { turnId: 'turn-1', usage: { inputTokens: 200_000, cachedInputTokens: 196_000, outputTokens: 800 } },
@@ -2256,19 +2263,16 @@ test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s 
     String(firstDoc.body.elements.at(-2)?.content),
     /<text_tag color='wathet'>200K\/1\.05M<\/text_tag> <text_tag color='green'>缓存 98%<\/text_tag> <text_tag color='indigo'>首字 5\.2s<\/text_tag> <text_tag color='blue'>160 tok\/s<\/text_tag>/,
   );
-  assert.match(
+  assert.equal(
     String(firstDoc.body.elements.at(-1)?.content),
-    /\*\*本轮\*\* ↑200K ↓800 · \*\*累计\*\* ↑200K ↓800 · \*\*耗时\*\* 10s/,
+    "<font color='grey'>**耗时** 10s</font>  <text_tag color='green'>5h 剩余 85%</text_tag> <font color='grey'>20:40 重置</font>  <text_tag color='turquoise'>7d 剩余 92%</text_tag> <font color='grey'>12-21 重置</font>",
   );
 
-  // 第二轮完成后（中等命中率 65% -> orange），累计值应正确累加第一轮 + 第二轮
-  snap.completedTurnUsages = [
-    { turnId: 'turn-2', usage: { inputTokens: 300_000, cachedInputTokens: 195_000, outputTokens: 1_200 } },
-  ];
+  // 非 Agy（如 Claude Code）会话不展示 Agy 额度，只展示耗时，缓存 65% -> orange
   snap.messages.push(message('reply-turn-2', 'assistant', '第二轮回答', {
     runId: 'run-2',
-    providerLabel: 'Agy',
-    model: 'Gemini 4 Neon',
+    providerLabel: 'Claude Code',
+    model: 'glm-5.3-flash',
     turnMetrics: {
       turnId: 'turn-2',
       turnUsage: { inputTokens: 300_000, cachedInputTokens: 195_000, outputTokens: 1_200 },
@@ -2286,8 +2290,8 @@ test('displays per-turn and cumulative token usage, cache hit rate, TTFT, tok/s 
     String(secondDoc.body.elements.at(-2)?.content),
     /<text_tag color='orange'>缓存 65%<\/text_tag> <text_tag color='indigo'>首字 4\.1s<\/text_tag> <text_tag color='blue'>150 tok\/s<\/text_tag>/,
   );
-  assert.match(
+  assert.equal(
     String(secondDoc.body.elements.at(-1)?.content),
-    /\*\*本轮\*\* ↑300K ↓1\.2K · \*\*累计\*\* ↑500K ↓2K · \*\*耗时\*\* 1m 15s/,
+    "<font color='grey'>**耗时** 1m 15s</font>",
   );
 });

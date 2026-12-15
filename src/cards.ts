@@ -53,9 +53,10 @@ export type CardImage = { key: string; name: string };
 export type FooterTagColor = 'neutral' | 'wathet' | 'turquoise' | 'blue' | 'indigo' | 'green' | 'orange' | 'red';
 export type FooterTag = { text: string; color: FooterTagColor };
 export type FooterMetricItem = { label: string; value: string };
+export type FooterQuotaItem = { tag: string; color: FooterTagColor; reset?: string };
 type CardOptions = {
   details?: string; source?: string; complete?: boolean; statusOnly?: boolean;
-  model?: string; effort?: string; context?: string; footerTags?: FooterTag[]; footerMetrics?: FooterMetricItem[]; metrics?: string; mention?: string;
+  model?: string; effort?: string; context?: string; footerTags?: FooterTag[]; footerMetrics?: FooterMetricItem[]; footerQuotas?: FooterQuotaItem[]; metrics?: string; mention?: string;
   bodyElements?: Json[];
   topImages?: CardImage[];
   images?: CardImage[];
@@ -379,10 +380,26 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
       const hasMention=/^ou_[\w-]+$/.test(options.mention??'');
       const mention=hasMention?` · </font><at id="${options.mention}"></at>`:'</font>';
       elements.push({tag:'hr',margin:'0px'});
-      if(options.footerMetrics?.length){
-        const line2=options.footerMetrics.map(item=>`**${footerText(item.label)}** ${footerText(item.value)}`).join(' · ');
+      if(options.footerMetrics?.length||options.footerQuotas?.length){
+        const chunks:string[]=[];
+        if(options.footerMetrics?.length){
+          const metricStr=options.footerMetrics.map(item=>`**${footerText(item.label)}** ${footerText(item.value)}`).join(' · ');
+          chunks.push(`<font color='grey'>${metricStr}</font>`);
+        }
+        if(options.footerQuotas?.length){
+          const quotaStr=options.footerQuotas.map(q=>
+            `<text_tag color='${q.color}'>${footerText(q.tag)}</text_tag>${q.reset?` <font color='grey'>${footerText(q.reset)}</font>`:''}`,
+          ).join('  ');
+          chunks.push(quotaStr);
+        }
+        let line2=chunks.join('  ');
+        if(hasMention){
+          line2=line2.endsWith('</font>')
+            ?`${line2.slice(0,-7)} · </font><at id="${options.mention}"></at>`
+            :`${line2} <at id="${options.mention}"></at>`;
+        }
         elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
-        elements.push({tag:'markdown',content:`<font color='grey'>${line2}${mention}`,text_size:'notation',margin:'0px'});
+        elements.push({tag:'markdown',content:line2,text_size:'notation',margin:'0px'});
       }else if(options.metrics){
         elements.push({tag:'markdown',content:`<font color='grey'>${details}</font>${tags}`,text_size:'notation',margin:'0px'});
         elements.push({tag:'markdown',content:`<font color='grey'>${footerText(options.metrics)}${mention}`,text_size:'notation',margin:'0px'});

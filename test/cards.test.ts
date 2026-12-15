@@ -346,7 +346,7 @@ test('embeds images and file attachment annotations inside user and reply cards'
   assert.match(five.body.elements[4].content, /附件：a\.txt/);
 });
 
-test('renders reply footer tags on line 1 and bolded metric labels with mention on line 2', () => {
+test('renders reply footer tags on line 1 and duration plus quota badges with mention on line 2', () => {
   const twoLine = render('T3 回复', '完成。', [], undefined, {
     source: 'Agy',
     model: 'Gemini 4 Neon',
@@ -358,9 +358,11 @@ test('renders reply footer tags on line 1 and bolded metric labels with mention 
       { text: '162 tok/s', color: 'blue' },
     ],
     footerMetrics: [
-      { label: '本轮', value: '↑1.4M ↓8.5K' },
-      { label: '累计', value: '↑36.8M ↓150K' },
       { label: '耗时', value: '1m 31s' },
+    ],
+    footerQuotas: [
+      { tag: '5h 剩余 85%', color: 'green', reset: '20:40 重置' },
+      { tag: '7d 剩余 92%', color: 'turquoise', reset: '12-21 重置' },
     ],
     mention: 'ou_owner',
   });
@@ -373,6 +375,6 @@ test('renders reply footer tags on line 1 and bolded metric labels with mention 
   assert(!elements.at(-2).content.includes('<at id='));
   assert.equal(
     elements.at(-1).content,
-    "<font color='grey'>**本轮** ↑1.4M ↓8.5K · **累计** ↑36.8M ↓150K · **耗时** 1m 31s · </font><at id=\"ou_owner\"></at>",
+    "<font color='grey'>**耗时** 1m 31s</font>  <text_tag color='green'>5h 剩余 85%</text_tag> <font color='grey'>20:40 重置</font>  <text_tag color='turquoise'>7d 剩余 92%</text_tag> <font color='grey'>12-21 重置 · </font><at id=\"ou_owner\"></at>",
   );
 });
