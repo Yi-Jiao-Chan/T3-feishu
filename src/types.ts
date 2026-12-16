@@ -9,7 +9,7 @@ export interface Incoming {
 }
 export interface CardClick {
   id: string; appId: string; senderId: string; chatId: string; messageId: string;
-  token: string; form?: Json;
+  token: string; form?: Json; option?: string;
 }
 export interface PlatformMessage { type: 'interactive' | 'text' | 'image' | 'file'; content: string }
 export interface CotMessage { messageId: string; cotId: string }
@@ -104,7 +104,7 @@ export interface ChatMessage {
 export interface Reasoning { id: string; runId?: string; text: string; createdAt: string; complete: boolean; detailOmitted?: true }
 export interface Question {
   id: string; text: string; options: string[]; multiple: boolean;
-  placeholder?: string; initialIndex?: number; defaultValue?: string;
+  placeholder?: string; initialIndex?: number; defaultValue?: string; required?: boolean;
 }
 export interface PendingRequest {
   id: string; runId?: string; kind: 'approval' | 'question'; title: string;
@@ -158,8 +158,23 @@ export interface SlashCommand {
   description?: string;
   hint?: string;
 }
+export type RuntimeMode = 'full-access' | 'auto' | 'auto-accept-edits' | 'approval-required';
+export type WorkspaceMode = 'root' | 'worktree';
+export type WorkspaceStrategy =
+  | { type: 'root' }
+  | { type: 'worktree'; baseRef?: string; branch?: string; startFromOrigin?: boolean };
+export interface ProjectBranch {
+  name: string;
+  isRemote: boolean;
+  isDefault?: boolean;
+  isCurrent?: boolean;
+}
+export interface CreateThreadOptions {
+  runtimeMode?: RuntimeMode;
+  workspaceStrategy?: WorkspaceStrategy;
+}
 export interface SessionChoices {
-  projects: { id: string; name: string }[];
+  projects: { id: string; name: string; defaultThreadEnvMode?: 'local' | 'worktree'; workspaceRoot?: string }[];
   providers: {
     instanceId: string; displayName: string;
     models: { slug: string; name: string; isDefault: boolean; effort?: { id: string; choices: { id: string; isDefault: boolean }[] } }[];
@@ -184,7 +199,8 @@ export interface T3Port {
   removedQueueRuns(threadId: string, runIds: string[]): Promise<QueueRun[]>;
   respond(threadId: string, request: PendingRequest, response: {decision?: string; answers?: Record<string, string[]>}, commandId: string): Promise<void>;
   fork(threadId: string, newThreadId: string, commandId: string): Promise<void>;
-  create(projectId: string, threadId: string, title: string, provider: string, commandId: string, model?: string, effort?: string): Promise<void>;
+  create(projectId: string, threadId: string, title: string, provider: string, commandId: string, model?: string, effort?: string, options?: CreateThreadOptions): Promise<void>;
+  listBranches?(projectId: string): Promise<ProjectBranch[]>;
   sessionCreationChoices(): Promise<SessionChoices>;
   onChange(listener: (threadId?: string) => void): () => void;
 }

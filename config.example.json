@@ -20,7 +20,8 @@
     "providers": []
   },
   "defaults": {
-    "provider": "antigravity"
+    "provider": "antigravity",
+    "runtimeMode": "full-access"
   },
   "pollMs": 3000,
   "maxAttachmentBytes": 31457280

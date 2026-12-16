@@ -1,9 +1,13 @@
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { createServer, type IncomingMessage } from 'node:http';
 import { once } from 'node:events';
 import test, { type TestContext } from 'node:test';
 import { WebSocketServer, type WebSocket } from 'ws';
-import { T3Client } from '../src/t3.js';
+import { listLocalGitBranches, T3Client } from '../src/t3.js';
 import { ProjectionCache } from '../src/t3-projection-cache.js';
 import { UncertainWriteError, type Json } from '../src/types.js';
 
@@ -1320,4 +1324,48 @@ test('projects parked/native subagents with friendly models and fetches subagent
   const resumed = await client.subagentActivity('child-native', { settled: false });
   assert.equal(childHits, 3, 'resumed running subagent must bypass settled cache');
   assert.equal(resumed?.stepCount, 2);
+});
+
+test('create passes runtimeMode and workspaceStrategy to launchThread and listLocalGitBranches orders default/current branches', async t => {
+  const { client, requests } = await mock(t);
+  await client.create('project', 'thread-wt', 'Worktree Task', 'agy-personal', 'cmd-wt', 'default', undefined, {
+    runtimeMode: 'auto',
+    workspaceStrategy: { type: 'worktree', baseRef: 'origin/main', startFromOrigin: true, branch: 'feat/demo' },
+  });
+  const launch = requests.filter(request => request.tag === 'orchestration.launchThread').at(-1) as {
+    payload: { runtimeMode: unknown; workspaceStrategy: unknown };
+  };
+  assert.equal(launch.payload.runtimeMode, 'auto');
+  assert.deepEqual(launch.payload.workspaceStrategy, {
+    type: 'worktree', baseRef: 'origin/main', startFromOrigin: true, branch: 'feat/demo',
+  });
+
+  // Default runtimeMode when omitted is full-access.
+  await client.create('project', 'thread-default', 'Default Task', 'agy-personal', 'cmd-def');
+  const defLaunch = requests.filter(request => request.tag === 'orchestration.launchThread').at(-1) as {
+    payload: { runtimeMode: unknown; workspaceStrategy: unknown };
+  };
+  assert.equal(defLaunch.payload.runtimeMode, 'full-access');
+  assert.deepEqual(defLaunch.payload.workspaceStrategy, { type: 'root' });
+
+  // Non-git directory returns empty branch list safely.
+  const emptyDir = mkdtempSync(join(tmpdir(), 't3-feishu-nongit-'));
+  t.after(() => rmSync(emptyDir, { recursive: true, force: true }));
+  assert.deepEqual(await listLocalGitBranches(emptyDir), []);
+
+  // Real temporary git repo returns main/current branches cleanly.
+  const repoDir = mkdtempSync(join(tmpdir(), 't3-feishu-git-'));
+  t.after(() => rmSync(repoDir, { recursive: true, force: true }));
+  const git = (args: string[]) => execFileSync('git', args, {
+    cwd: repoDir,
+    env: { ...process.env, GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' },
+  });
+  git(['init', '-b', 'main']);
+  git(['commit', '--allow-empty', '-m', 'init']);
+  git(['checkout', '-b', 'feat/work']);
+  const branches = await listLocalGitBranches(repoDir);
+  assert.equal(branches[0]?.name, 'main');
+  assert.equal(branches[0]?.isDefault, true);
+  assert.equal(branches[1]?.name, 'feat/work');
+  assert.equal(branches[1]?.isCurrent, true);
 });

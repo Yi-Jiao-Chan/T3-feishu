@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { answeredCard, card, errorFields, feishuSendBody, maskEmails, normalizeCardContent, subagentBoardCard, subagentCard } from '../src/cards.js';
+import { answeredCard, card, errorFields, feishuSendBody, maskEmails, newSessionPickerCard, normalizeCardContent, subagentBoardCard, subagentCard } from '../src/cards.js';
 import { MAX_CARD_REQUEST_BYTES, paginateBody } from '../src/message-body.js';
 import type { Json } from '../src/types.js';
 
@@ -461,7 +461,8 @@ test('maskEmails preserves package version specifiers and multi_select_static om
   const multi = form.elements.find((e: { tag?: string }) => e.tag === 'multi_select_static');
   const single = form.elements.find((e: { tag?: string }) => e.tag === 'select_static');
   assert(!('initial_index' in multi));
-  assert.equal(single.initial_index, 1);
+  assert(!('initial_option' in multi));
+  assert.equal(single.initial_option, 'option_1');
 });
 
 test('renders streaming status badge, cache write label, page note and failed visual placeholder', () => {
@@ -536,4 +537,37 @@ test('subagentBoardCard stays within MAX_CARD_REQUEST_BYTES for 12 dense Chinese
   const footer = String(doc.body.elements.at(-1)?.content ?? '');
   assert(footer.includes('共 12 个子任务'), 'overview board with all items shown should display total count');
   assert(!footer.includes('/agents'), 'overview board should not tell user to run /agents again');
+});
+
+test('newSessionPickerCard renders plan B two-column layout and card() supports open_url jump buttons', () => {
+  const picker = JSON.parse(newSessionPickerCard({
+    intro: '说明',
+    projects: ['repo-a', 'repo-b'],
+    projectIndex: 0,
+    projectToken: 'tok_proj',
+    workspaceOptions: ['原地干活（项目根目录）', '新建分支（Worktree）'],
+    workspaceIndex: 1,
+    workspaceToken: 'tok_ws',
+    branches: ['origin/main（默认）', 'main（当前）'],
+    branchIndex: 0,
+    models: ['Agy · Gemini 4 Neon'],
+    modelIndex: 0,
+    runtimeModes: ['全部权限（无需审批）', '每次审批'],
+    runtimeModeIndex: 0,
+    efforts: ['默认', 'medium'],
+    effortIndex: 1,
+    firstInput: '测试任务',
+    submitToken: 'tok_submit',
+  }).content);
+  assert.equal(picker.config.width_mode, 'default');
+  assert.equal(picker.body.elements[2].tag, 'column_set', 'project and workspace selects sit side by side outside form');
+  const form = picker.body.elements.find((e: { tag?: string }) => e.tag === 'form');
+  assert(form, 'form container must exist');
+  assert.equal(form.elements[0].tag, 'column_set', 'worktree branch and custom branch input sit side by side');
+  assert.equal(form.elements[0].columns[1].elements[1].required, false, 'custom branch name input is optional');
+
+  const jump = render('会话已创建', '已完成', [{ label: '前往新群', url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_123' }]);
+  const btn = jump.body.elements.at(-1).columns[0].elements[0];
+  assert.equal(btn.type, 'primary');
+  assert.deepEqual(btn.behaviors, [{ type: 'open_url', default_url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_123' }]);
 });

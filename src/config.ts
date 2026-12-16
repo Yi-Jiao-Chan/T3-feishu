@@ -1,6 +1,9 @@
 import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { DEFAULT_NOTIFICATION_TIMEZONE, validateNotificationTimezone } from './notifications.js';
+import type { RuntimeMode } from './types.js';
+
+const RUNTIME_MODES: readonly RuntimeMode[] = ['full-access', 'auto', 'auto-accept-edits', 'approval-required'];
 
 export class ConfigError extends Error {
   constructor(message: string) {
@@ -15,7 +18,7 @@ export interface Config {
   notifications?: { timezone:string };
   stateDirectory: string;
   discovery: { enabled: boolean; projectIds: string[]; roots: string[]; providers: string[] };
-  defaults: { projectId?: string; provider: string };
+  defaults: { projectId?: string; provider: string; runtimeMode: RuntimeMode };
   contextWindowOverrides?: Record<string, number>;
   pollMs: number;
   maxAttachmentBytes: number;
@@ -111,6 +114,8 @@ export function loadConfig(filename: string): Config {
       contextWindowOverrides[normalized] = limit;
     }
   }
+  const runtimeMode = defaults.runtimeMode === undefined ? 'full-access' : string(defaults.runtimeMode, 'defaults.runtimeMode');
+  if (!RUNTIME_MODES.includes(runtimeMode as RuntimeMode)) throw new ConfigError('Invalid defaults.runtimeMode');
   return {
     t3: { origin: origin.origin, tokenFile: path(t3.tokenFile, 't3.tokenFile'), ...(t3.expectedVersion !== undefined ? { expectedVersion: String(t3.expectedVersion) } : {}) },
     feishu: { appId: string(feishu.appId, 'feishu.appId'), secretFile: path(feishu.secretFile, 'feishu.secretFile'), ownerId,
@@ -118,7 +123,7 @@ export function loadConfig(filename: string): Config {
     notifications:{timezone},
     stateDirectory: path(raw.stateDirectory, 'stateDirectory'),
     discovery: { enabled: discovery.enabled !== false, projectIds: strings(discovery.projectIds), roots: strings(discovery.roots).map(p => path(p, 'discovery.roots')), providers: strings(discovery.providers) },
-    defaults: { projectId: typeof defaults.projectId === 'string' ? defaults.projectId : undefined, provider: defaults.provider === undefined ? 'antigravity' : string(defaults.provider, 'defaults.provider') },
+    defaults: { projectId: typeof defaults.projectId === 'string' ? defaults.projectId : undefined, provider: defaults.provider === undefined ? 'antigravity' : string(defaults.provider, 'defaults.provider'), runtimeMode: runtimeMode as RuntimeMode },
     ...(contextWindowOverrides ? { contextWindowOverrides } : {}),
     pollMs, maxAttachmentBytes,
   };

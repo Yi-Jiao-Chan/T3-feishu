@@ -77,7 +77,7 @@ type CardOptions = {
   filesInThread?: boolean;
   failedVisuals?: string[];
 };
-type CardButton = { label: string; token: string };
+export type CardButton = { label: string; token?: string; url?: string };
 
 const footerText = (text:string):string => safe(text).replace(/[\\`*_\[\]~]/g,'\\$&');
 function renderMiniBar(bar: FooterProgressBar): string {
@@ -419,7 +419,7 @@ function taggedTitle(title: string): string {
 }
 
 function buttonType(label: string): 'primary' | 'danger' | 'default' {
-  if (/^(?:允许一次|同意|提交回答|提交|创建会话|追加引导|继续执行)$/.test(label)) return 'primary';
+  if (/^(?:允许一次|同意|提交回答|提交|创建会话|追加引导|继续执行|前往新群)$/.test(label)) return 'primary';
   if (/^(?:拒绝|取消|移除)$/.test(label)) return 'danger';
   return 'default';
 }
@@ -611,19 +611,19 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
   }
   const button = (b: CardButton): Json => ({
     tag:'button',text:{tag:'plain_text',content:b.label},type:buttonType(b.label),size:'small',
-    behaviors:[{type:'callback',value:{token:b.token}}],
+    behaviors:[b.url ? {type:'open_url',default_url:b.url} : {type:'callback',value:{token:b.token}}],
   });
-  if (questions?.length && buttons[0]) {
+  if (questions?.length && buttons[0]?.token) {
     const fields: Json[] = [];
     questions.forEach((q,i) => {
       fields.push(markdown(q.text));
       if (q.options.length) {
-        fields.push({tag:q.multiple?'multi_select_static':'select_static',name:`q${i}`,required:true,width:'fill',
+        fields.push({tag:q.multiple?'multi_select_static':'select_static',name:`q${i}`,required:q.required !== false,width:'fill',
           placeholder:{tag:'plain_text',content:q.multiple?'请选择答案（可多选）':'请选择一个答案'},
-          ...(!q.multiple&&q.initialIndex!==undefined&&q.initialIndex>=0&&q.initialIndex<q.options.length?{initial_index:q.initialIndex}:{}),
+          ...(!q.multiple&&q.initialIndex!==undefined&&q.initialIndex>=0&&q.initialIndex<q.options.length?{initial_option:`option_${q.initialIndex}`}:{}),
           options:q.options.map((label,index)=>({text:{tag:'plain_text',content:label},value:`option_${index}`}))});
       } else {
-        fields.push({tag:'input',name:`q${i}`,input_type:'multiline_text',required:true,width:'fill',
+        fields.push({tag:'input',name:`q${i}`,input_type:'multiline_text',required:q.required !== false,width:'fill',
           placeholder:{tag:'plain_text',content:q.placeholder??'输入回答'},
           ...(q.defaultValue?{default_value:q.defaultValue}:{}),
           max_length:1000,rows:1,auto_resize:true,max_rows:4});
@@ -639,6 +639,165 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     elements.push({tag:'column_set',flex_mode:'none',horizontal_spacing:'8px',columns:buttons.map(b => ({tag:'column',width:'auto',padding:'0px',elements:[button(b)]}))});
   }
   return {type:'interactive',content:normalizeCardContent(JSON.stringify({schema:'2.0',config:{update_multi:true,width_mode:reply || input || interaction || progress || thinking || (title === 'T3 飞书' && body.length > 260) ? 'default' : 'compact'},body:{padding:'12px 12px',vertical_spacing:'6px',elements}}))};
+}
+
+export interface NewSessionPickerSpec {
+  intro: string;
+  projects: string[];
+  projectIndex?: number;
+  projectToken: string;
+  workspaceOptions: string[];
+  workspaceIndex: number;
+  workspaceToken: string;
+  workspaceNote?: string;
+  branches?: string[];
+  branchIndex?: number;
+  models: string[];
+  modelIndex?: number;
+  runtimeModes: string[];
+  runtimeModeIndex: number;
+  efforts: string[];
+  effortIndex: number;
+  firstInput?: string;
+  submitToken: string;
+}
+
+function labeledSelect(
+  label: string,
+  options: string[],
+  opts: { name?: string; required?: boolean; initialIndex?: number; placeholder?: string; callbackToken?: string },
+): Json[] {
+  const select: Json = {
+    tag: 'select_static',
+    width: 'fill',
+    placeholder: { tag: 'plain_text', content: opts.placeholder ?? '请选择' },
+    ...(opts.name ? { name: opts.name } : {}),
+    ...(opts.required !== undefined ? { required: opts.required } : {}),
+    ...(opts.initialIndex !== undefined && opts.initialIndex >= 0 && opts.initialIndex < options.length
+      ? { initial_option: `option_${opts.initialIndex}` } : {}),
+    options: options.map((content, index) => ({ text: { tag: 'plain_text', content }, value: `option_${index}` })),
+    ...(opts.callbackToken ? { behaviors: [{ type: 'callback', value: { token: opts.callbackToken } }] } : {}),
+  };
+  return [markdown(`**${label}**`), select];
+}
+
+function twoColumnRow(left: Json[], right: Json[]): Json {
+  return {
+    tag: 'column_set',
+    flex_mode: 'bisect',
+    horizontal_spacing: '8px',
+    columns: [
+      { tag: 'column', width: 'weighted', weight: 1, vertical_spacing: '4px', elements: left },
+      { tag: 'column', width: 'weighted', weight: 1, vertical_spacing: '4px', elements: right },
+    ],
+  };
+}
+
+export function newSessionPickerCard(spec: NewSessionPickerSpec): PlatformMessage {
+  const elements: Json[] = [
+    { tag: 'markdown', content: taggedTitle('新建 T3 会话'), margin: '0px' },
+    markdown(spec.intro),
+    twoColumnRow(
+      labeledSelect('项目', spec.projects, {
+        initialIndex: spec.projectIndex,
+        placeholder: '选择项目',
+        callbackToken: spec.projectToken,
+      }),
+      labeledSelect('工作区', spec.workspaceOptions, {
+        initialIndex: spec.workspaceIndex,
+        placeholder: '选择工作区',
+        callbackToken: spec.workspaceToken,
+      }),
+    ),
+  ];
+  if (spec.workspaceNote) {
+    elements.push({ tag: 'markdown', content: `<font color='grey'>${safe(spec.workspaceNote)}</font>`, text_size: 'notation', margin: '0px' });
+  }
+  elements.push({ tag: 'hr', margin: '0px' });
+
+  const formFields: Json[] = [];
+  if (spec.branches?.length) {
+    formFields.push(twoColumnRow(
+      labeledSelect('基线分支', spec.branches, {
+        name: 'baseRef',
+        required: true,
+        initialIndex: spec.branchIndex ?? 0,
+        placeholder: '选择基线分支',
+      }),
+      [
+        markdown('**新分支名** <font color=\'grey\'>可选</font>'),
+        {
+          tag: 'input',
+          name: 'branch',
+          input_type: 'text',
+          required: false,
+          width: 'fill',
+          placeholder: { tag: 'plain_text', content: '留空自动生成' },
+          max_length: 120,
+        },
+      ],
+    ));
+  }
+  if (spec.models.length) {
+    formFields.push(...labeledSelect('模型', spec.models, {
+      name: 'model',
+      required: true,
+      initialIndex: spec.modelIndex,
+      placeholder: '选择模型',
+    }));
+  }
+  const runtimeField = labeledSelect('审批模式', spec.runtimeModes, {
+    name: 'runtimeMode',
+    required: true,
+    initialIndex: spec.runtimeModeIndex,
+    placeholder: '选择审批模式',
+  });
+  if (spec.efforts.length) {
+    formFields.push(twoColumnRow(
+      runtimeField,
+      labeledSelect('思考强度', spec.efforts, {
+        name: 'effort',
+        required: true,
+        initialIndex: spec.effortIndex,
+        placeholder: '选择思考强度',
+      }),
+    ));
+  } else {
+    formFields.push(...runtimeField);
+  }
+  formFields.push(markdown('**首轮输入**'));
+  formFields.push({
+    tag: 'input',
+    name: 'firstInput',
+    input_type: 'multiline_text',
+    required: true,
+    width: 'fill',
+    placeholder: { tag: 'plain_text', content: '发送给新会话的首轮任务' },
+    ...(spec.firstInput ? { default_value: spec.firstInput } : {}),
+    max_length: 1000,
+    rows: 1,
+    auto_resize: true,
+    max_rows: 4,
+  });
+  formFields.push({
+    tag: 'button',
+    text: { tag: 'plain_text', content: '创建会话' },
+    type: 'primary',
+    size: 'small',
+    name: `submit_${spec.submitToken}`,
+    form_action_type: 'submit',
+    behaviors: [{ type: 'callback', value: { token: spec.submitToken } }],
+  });
+  elements.push({ tag: 'form', name: 'answers', elements: formFields });
+
+  return {
+    type: 'interactive',
+    content: normalizeCardContent(JSON.stringify({
+      schema: '2.0',
+      config: { update_multi: true, width_mode: 'default' },
+      body: { padding: '12px 12px', vertical_spacing: '6px', elements },
+    })),
+  };
 }
 export function answeredCard(request: AnsweredRequest): PlatformMessage {
   return card('已回答',request.questions.map(question=>{

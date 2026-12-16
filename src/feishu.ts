@@ -244,6 +244,8 @@ export function decodeCardClick(payload: unknown, appId: string): CardClick | un
   const chatId = identifier(context?.open_chat_id ?? event?.open_chat_id);
   const messageId = identifier(context?.open_message_id ?? event?.open_message_id);
   const form = object(action?.form_value);
+  const rawOption = string(action?.option);
+  const option = rawOption && rawOption.length <= 256 ? rawOption : undefined;
   const valueToken = identifier(object(action?.value)?.token);
   const buttonName = string(action?.name);
   const nameToken = action?.tag === 'button' && form && buttonName.startsWith('submit_')
@@ -252,8 +254,8 @@ export function decodeCardClick(payload: unknown, appId: string): CardClick | un
   const token = valueToken || nameToken;
   if (!senderId || !chatId || !messageId || !token) return undefined;
   const dedupe = eventId || createHash('sha256')
-    .update(JSON.stringify([appId, string(event?.token) || token, senderId, messageId])).digest('hex');
-  return { id: `card:${dedupe}`, appId, senderId, chatId, messageId, token, form };
+    .update(JSON.stringify([appId, string(event?.token) || token, senderId, messageId, option ?? ''])).digest('hex');
+  return { id: `card:${dedupe}`, appId, senderId, chatId, messageId, token, form, ...(option !== undefined ? { option } : {}) };
 }
 
 function integer(value: unknown): number | undefined {

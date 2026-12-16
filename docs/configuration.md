@@ -34,6 +34,7 @@
 | `discovery.providers` | `string[]` | 否 | `[]` | 允许发现和绑定的 provider 白名单（精确匹配或 `provider:` 前缀匹配），空数组表示不限 |
 | `defaults.projectId` | `string` | 否 | `undefined` | 飞书 `/new` 表单默认预选的项目 ID |
 | `defaults.provider` | `string` | 否 | `'antigravity'` | 飞书 `/new` 创建会话未选中具体模型时的兜底 provider（表单默认预选项取自 T3 服务端的 `defaultModelSelection`） |
+| `defaults.runtimeMode` | `'full-access' \| 'auto' \| 'auto-accept-edits' \| 'approval-required'` | 否 | `'full-access'` | 飞书 `/new` 表单默认预选的审批模式（默认全部权限、无需审批） |
 | `contextWindowOverrides` | `Record<string, number>` | 否 | `undefined` | 覆盖模型上下文窗口上限，值为 `1000..100000000` 的整数；禁止 `__proto__`、`constructor`、`prototype` 键 |
 | `pollMs` | `number` | 否 | `3000` | 定时轮询周期（毫秒），整数，范围 `1000..60000` |
 | `maxAttachmentBytes` | `number` | 否 | `31457280` | 单附件下载/上传大小上限（字节），默认 30 MiB，整数，范围 `1..52428800`（50 MiB） |

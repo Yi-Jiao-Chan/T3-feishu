@@ -248,6 +248,23 @@ test('card callbacks show receipt or rejection instead of silently acknowledging
     assert.deepEqual(await dispatch(action),{toast:{type:'error',content:'未能接收提交：你没有操作权限。'}});
     assert.deepEqual(await dispatch({...action,name:'submit'}),{toast:{type:'error',content:'未能接收提交，请等待卡片更新后重试。'}});
     assert.equal(calls,2,'malformed forms never reach the bridge');
+    const selectClickA = decodeCardClick({
+      event: {
+        operator: { open_id: 'ou_owner' },
+        context: { open_chat_id: 'oc_group', open_message_id: 'om_card' },
+        action: { tag: 'select_static', option: 'option_0', value: { token: 'switch_tok' } },
+      },
+    }, appId);
+    const selectClickB = decodeCardClick({
+      event: {
+        operator: { open_id: 'ou_owner' },
+        context: { open_chat_id: 'oc_group', open_message_id: 'om_card' },
+        action: { tag: 'select_static', option: 'option_1', value: { token: 'switch_tok' } },
+      },
+    }, appId);
+    assert.equal(selectClickA?.option, 'option_0');
+    assert.equal(selectClickB?.option, 'option_1');
+    assert.notEqual(selectClickA?.id, selectClickB?.id, 'distinct select options must not collide on fallback dedupe key');
   }finally{await gateway.close()}
 });
 

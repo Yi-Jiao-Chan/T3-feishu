@@ -1,9 +1,28 @@
 import type { Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
-import { card, finishedSubagentStatuses, helpCard, subagentBoardCard, type HelpTableSection } from './cards.js';
+import { card, finishedSubagentStatuses, helpCard, newSessionPickerCard, subagentBoardCard, type HelpTableSection } from './cards.js';
 import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP } from './notifications.js';
 import { QueueFeedback, queueActions } from './queue.js';
-import { UncertainWriteError, type Attachment, type CardClick, type FeishuPort, type Incoming, type PendingRequest, type PlatformMessage, type Question, type QueueAction, type SlashCommand, type Submission, type T3Port, type Target, type ThreadInfo, type ThreadSnapshot } from './types.js';
+import {
+  UncertainWriteError,
+  type Attachment,
+  type CardClick,
+  type FeishuPort,
+  type Incoming,
+  type PendingRequest,
+  type PlatformMessage,
+  type ProjectBranch,
+  type QueueAction,
+  type RuntimeMode,
+  type SlashCommand,
+  type Submission,
+  type T3Port,
+  type Target,
+  type ThreadInfo,
+  type ThreadSnapshot,
+  type WorkspaceMode,
+  type WorkspaceStrategy,
+} from './types.js';
 import { uploadIncomingResources } from './media-sync.js';
 import { activateTopic, allowed, allowedBinding, enrichSubagents, ensureManagedGroup } from './session-routing.js';
 
@@ -132,15 +151,79 @@ function buildHelpCard(
   return helpCard(HELP_INTRO, sections, extraPanel, note);
 }
 
+const RUNTIME_MODE_OPTIONS: readonly { value: RuntimeMode; label: string }[] = [
+  { value: 'full-access', label: '全部权限（无需审批）' },
+  { value: 'auto', label: '自动（Auto）' },
+  { value: 'auto-accept-edits', label: '自动编辑（命令需审批）' },
+  { value: 'approval-required', label: '每次审批' },
+];
+
+const WORKSPACE_MODE_LABELS: Record<WorkspaceMode, string> = {
+  root: '原地干活（项目根目录）',
+  worktree: '新建分支（Worktree）',
+};
+
+function runtimeModeLabel(mode: RuntimeMode): string {
+  return RUNTIME_MODE_OPTIONS.find(entry => entry.value === mode)?.label ?? mode;
+}
+
+function feishuChatUrl(domain: 'feishu' | 'lark', chatId: string): string {
+  const host = domain === 'lark' ? 'applink.larksuite.com' : 'applink.feishu.cn';
+  return `https://${host}/client/chat/open?openChatId=${encodeURIComponent(chatId)}`;
+}
+
+function formatWorkspaceSummary(strategy?: WorkspaceStrategy): string {
+  if (!strategy || strategy.type === 'root') return WORKSPACE_MODE_LABELS.root;
+  const parts: string[] = [];
+  if (strategy.branch) parts.push(strategy.branch);
+  if (strategy.baseRef) parts.push(`基于 ${strategy.baseRef}`);
+  return parts.length ? `新建分支 · ${parts.join(' · ')}` : WORKSPACE_MODE_LABELS.worktree;
+}
+
+const NO_PROJECT_RE = /^no\s*project$/i;
+
+function isNoProject(project: { name: string }): boolean {
+  return NO_PROJECT_RE.test(project.name.trim());
+}
+
+function projectDisplayName(project: { id: string; name: string }): string {
+  if (isNoProject(project)) return '无项目（临时对话）';
+  return project.name || project.id.slice(0, 8);
+}
+
+function defaultWorkspaceModeFor(
+  project: { defaultThreadEnvMode?: 'local' | 'worktree' } | undefined,
+  branches: ProjectBranch[],
+): WorkspaceMode {
+  return project?.defaultThreadEnvMode === 'worktree' && branches.length > 0 ? 'worktree' : 'root';
+}
+
+function branchLabel(branch: ProjectBranch): string {
+  if (branch.isDefault) return `${branch.name}（默认）`;
+  if (branch.isCurrent) return `${branch.name}（当前）`;
+  return branch.name;
+}
+
 type NewSessionDraft = {
-  projects: { id: string; name: string }[];
+  projects: { id: string; name: string; defaultThreadEnvMode?: 'local' | 'worktree' }[];
+  projectIndex: number;
+  workspaceMode: WorkspaceMode;
+  branches: ProjectBranch[];
   models: { instanceId: string; slug: string; label: string }[];
+  modelIndex: number;
   efforts: string[];
-  fields: string[];
+  effortIndex: number;
+  runtimeMode: RuntimeMode;
+  firstInput: string;
   rootId: string;
   draftId: string;
   // A private chat cannot host a session; creation opens a managed group instead.
   group?: true;
+};
+
+type NewSessionSwitchAction = {
+  draft: NewSessionDraft;
+  field: 'project' | 'workspace';
 };
 
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
@@ -151,7 +234,22 @@ function heldQueueNote(snapshot?: ThreadSnapshot): string {
 type Mutation =
   | { kind: 'stop'; threadId: string; runId: string }
   | { kind: 'stop-subagent'; threadId: string }
-  | { kind: 'create'; project: string; id: string; firstInput: string; target: Target; createdAt: string; provider?: string; model?: string; effort?: string; draftId?: string; group?: true }
+  | {
+      kind: 'create';
+      project: string;
+      projectName?: string;
+      id: string;
+      firstInput: string;
+      target: Target;
+      createdAt: string;
+      provider?: string;
+      model?: string;
+      effort?: string;
+      runtimeMode?: RuntimeMode;
+      workspaceStrategy?: WorkspaceStrategy;
+      draftId?: string;
+      group?: true;
+    }
   | { kind: 'side'; threadId: string; id: string; question: string; target: Target; createdAt: string };
 
 const sessionTitle = (firstInput: string): string => firstInput.slice(0, 80).trim() || '飞书任务';
@@ -186,11 +284,70 @@ async function helpMessage(ctx: ActionContext, binding: Binding | undefined, get
   }
 }
 
+function stageNewSessionDraft(ctx: ActionContext, target: Target, draft: NewSessionDraft): void {
+  const canWorktree = draft.branches.length > 0;
+  const workspaceMode: WorkspaceMode = canWorktree ? draft.workspaceMode : 'root';
+  const normalized: NewSessionDraft = workspaceMode === draft.workspaceMode ? draft : { ...draft, workspaceMode };
+  const projectToken = ctx.store.action('', target.chatId, `${draft.draftId}:project`, {
+    newSwitch: { draft: normalized, field: 'project' } satisfies NewSessionSwitchAction,
+  });
+  const workspaceToken = ctx.store.action('', target.chatId, `${draft.draftId}:workspace`, {
+    newSwitch: { draft: normalized, field: 'workspace' } satisfies NewSessionSwitchAction,
+  });
+  const submitToken = ctx.store.action('', target.chatId, draft.draftId, { new: normalized });
+  const workspaceOptions = canWorktree
+    ? [WORKSPACE_MODE_LABELS.root, WORKSPACE_MODE_LABELS.worktree]
+    : [WORKSPACE_MODE_LABELS.root];
+  const runtimeModeIndex = Math.max(0, RUNTIME_MODE_OPTIONS.findIndex(entry => entry.value === normalized.runtimeMode));
+  const intro = normalized.group
+    ? '将创建新的 T3 会话并新建飞书群承载；切换项目或工作区会自动刷新分支列表。'
+    : `将创建新的 T3 会话并绑定当前${normalized.rootId ? '话题' : '群'}；切换项目或工作区会自动刷新分支列表。`;
+  const workspaceNote = normalized.projectIndex >= 0 && !canWorktree
+    ? '当前项目未检测到 Git 分支，仅支持原地干活。'
+    : undefined;
+  ctx.store.stage(`new-draft:${normalized.draftId}`, target, newSessionPickerCard({
+    intro,
+    projects: normalized.projects.map(projectDisplayName),
+    ...(normalized.projectIndex >= 0 ? { projectIndex: normalized.projectIndex } : {}),
+    projectToken,
+    workspaceOptions,
+    workspaceIndex: workspaceMode === 'worktree' ? 1 : 0,
+    workspaceToken,
+    ...(workspaceNote ? { workspaceNote } : {}),
+    ...(workspaceMode === 'worktree' && canWorktree ? {
+      branches: normalized.branches.map(branchLabel),
+      branchIndex: 0,
+    } : {}),
+    models: normalized.models.map(model => model.label),
+    ...(normalized.modelIndex >= 0 ? { modelIndex: normalized.modelIndex } : {}),
+    runtimeModes: RUNTIME_MODE_OPTIONS.map(entry => entry.label),
+    runtimeModeIndex,
+    efforts: normalized.efforts.length ? ['默认', ...normalized.efforts] : [],
+    effortIndex: normalized.effortIndex,
+    ...(normalized.firstInput ? { firstInput: normalized.firstInput } : {}),
+    submitToken,
+  }));
+}
+
+async function loadProjectBranches(ctx: ActionContext, projectId?: string): Promise<ProjectBranch[]> {
+  if (!projectId || !ctx.t3.listBranches) return [];
+  try {
+    return await ctx.t3.listBranches(projectId);
+  } catch {
+    return [];
+  }
+}
+
 async function newSessionCard(ctx: ActionContext, row: Inbox, target: Target, m: Incoming, args: string[]): Promise<void> {
   const choices = await ctx.t3.sessionCreationChoices();
   const allowedProjects = ctx.config.discovery.projectIds;
-  const projects = allowedProjects.length ? choices.projects.filter(p => allowedProjects.includes(p.id)) : choices.projects;
-  if (!projects.length) { reply(ctx, row, target, '没有可用的 T3 项目。'); return; }
+  const rawProjects = allowedProjects.length ? choices.projects.filter(p => allowedProjects.includes(p.id)) : choices.projects;
+  if (!rawProjects.length) { reply(ctx, row, target, '没有可用的 T3 项目。'); return; }
+  // 将 T3 内置的 "No project" 置顶并展示为中文，方便发起临时对话。
+  const projects = [
+    ...rawProjects.filter(isNoProject),
+    ...rawProjects.filter(p => !isNoProject(p)),
+  ];
   // Offer favorites first; fall back to each provider's default model.
   const providerById = new Map(choices.providers.map(provider => [provider.instanceId, provider]));
   const wantedModels = choices.favorites.length ? choices.favorites :
@@ -215,7 +372,10 @@ async function newSessionCard(ctx: ActionContext, row: Inbox, target: Target, m:
   let explicit = args[0] ? projects.findIndex(p => p.id === args[0]) : -1;
   if (explicit < 0 && args[0]) {
     const lower = args[0].toLowerCase();
-    const matches = projects.reduce<number[]>((acc, p, idx) => (p.name.toLowerCase() === lower ? [...acc, idx] : acc), []);
+    const matches = projects.reduce<number[]>((acc, p, idx) => (
+      p.name.toLowerCase() === lower || projectDisplayName(p).toLowerCase() === lower || (isNoProject(p) && (lower === 'noproject' || lower === '无项目'))
+        ? [...acc, idx] : acc
+    ), []);
     if (matches.length === 1) explicit = matches[0]!;
   }
   const projectPick = explicit >= 0 ? explicit : projects.length === 1 ? 0 :
@@ -225,35 +385,29 @@ async function newSessionCard(ctx: ActionContext, row: Inbox, target: Target, m:
   const defaultLevel = modelPick >= 0 ? models[modelPick]?.effort?.choices.find(choice => choice.isDefault)?.id : undefined;
   const effortPick = defaultLevel ? efforts.indexOf(defaultLevel) + 1 : 0;
   const firstInput = (explicit >= 0 ? args.slice(1) : args).join(' ').trim();
-  const questions: Question[] = [
-    {
-      id: 'project', text: '**项目**', options: projects.map(p => p.name || p.id.slice(0, 8)), multiple: false,
-      ...(projectPick >= 0 ? { initialIndex: projectPick } : {}),
-    },
-    ...models.length ? [{
-      id: 'model', text: '**模型**', options: models.map(model => model.label), multiple: false,
-      ...(modelPick >= 0 ? { initialIndex: modelPick } : {}),
-    } as Question] : [],
-    ...efforts.length ? [{
-      id: 'effort', text: '**思考强度**', options: ['默认', ...efforts], multiple: false,
-      initialIndex: effortPick,
-    } as Question] : [],
-    {
-      id: 'firstInput', text: '**首轮输入**', options: [], multiple: false,
-      ...(firstInput ? { defaultValue: firstInput } : {}), placeholder: '发送给新会话的首轮任务',
-    },
-  ];
+  const pickedProject = projectPick >= 0 ? projects[projectPick] : undefined;
+  const branches = await loadProjectBranches(ctx, pickedProject?.id);
+  const workspaceMode = defaultWorkspaceModeFor(pickedProject, branches);
   const draftId = stableId('new-draft', row.id);
   const draft: NewSessionDraft = {
-    projects, models, efforts,
-    fields: ['project', ...models.length ? ['model'] : [], ...efforts.length ? ['effort'] : [], 'firstInput'],
-    rootId: m.rootId ?? '', draftId, ...(m.isPrivate ? { group: true as const } : {}),
+    projects: projects.map(p => ({
+      id: p.id, name: p.name,
+      ...(p.defaultThreadEnvMode ? { defaultThreadEnvMode: p.defaultThreadEnvMode } : {}),
+    })),
+    projectIndex: projectPick,
+    workspaceMode,
+    branches,
+    models: models.map(({ instanceId, slug, label }) => ({ instanceId, slug, label })),
+    modelIndex: modelPick,
+    efforts,
+    effortIndex: effortPick,
+    runtimeMode: ctx.config.defaults.runtimeMode,
+    firstInput,
+    rootId: m.rootId ?? '',
+    draftId,
+    ...(m.isPrivate ? { group: true as const } : {}),
   };
-  const token = ctx.store.action('', m.chatId, draftId, { new: draft });
-  ctx.store.stage(`new-draft:${draftId}`, target, card('新建 T3 会话',
-    m.isPrivate ? '将创建新的 T3 会话，并新建一个飞书群承载它；回复会同步到新群。' :
-      `将创建新的 T3 会话并绑定当前${m.rootId ? '话题' : '群'}。`,
-    [{ label: '创建会话', token }], questions));
+  stageNewSessionDraft(ctx, target, draft);
 }
 
 function notificationDefaults(ctx: ActionContext) {
@@ -326,8 +480,18 @@ async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<
       reply(ctx, row, { chatId: incoming.chatId, rootId: incoming.rootId }, text + heldQueueNote(latest));
     } else {
       if (!exists) {
-        if (op.kind === 'create') await ctx.t3.create(op.project, op.id, sessionTitle(op.firstInput), op.provider ?? ctx.config.defaults.provider, stableId('create', op.id), op.model, op.effort);
-        else await ctx.t3.fork(op.threadId, op.id, stableId('fork', row.id));
+        if (op.kind === 'create') {
+          await ctx.t3.create(
+            op.project, op.id, sessionTitle(op.firstInput), op.provider ?? ctx.config.defaults.provider,
+            stableId('create', op.id), op.model, op.effort,
+            {
+              runtimeMode: op.runtimeMode ?? ctx.config.defaults.runtimeMode,
+              workspaceStrategy: op.workspaceStrategy ?? { type: 'root' },
+            },
+          );
+        } else {
+          await ctx.t3.fork(op.threadId, op.id, stableId('fork', row.id));
+        }
       }
       const title = op.kind === 'create' ? sessionTitle(op.firstInput) : `侧聊：${op.question.slice(0, 30)}`;
       let bound = op.target;
@@ -344,9 +508,20 @@ async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<
         if (!ctx.store.binding(op.id)) ctx.store.bind(op.id, bound, title, op.createdAt);
         if (op.kind === 'create' && op.draftId) {
           // Retire the picker form so it cannot be submitted again.
-          ctx.store.stage(`new-draft:${op.draftId}`, op.target, card('会话已创建',
-            op.group ? `${title}\n\n已在新群「📌 🤖 ${title}」中继续，回复会同步到该群。` :
-              `${title}\n\n首轮输入已提交，回复会继续同步到${op.target.rootId ? '本话题' : '本群'}。`));
+          const summaryLines = [
+            `**${title}**`,
+            op.group
+              ? `已在新群「📌 🤖 ${title}」中继续，回复会同步到该群。`
+              : `首轮输入已提交，回复会继续同步到${op.target.rootId ? '本话题' : '本群'}。`,
+            '',
+            ...(op.projectName ? [`项目：${op.projectName}`] : []),
+            `工作区：${formatWorkspaceSummary(op.workspaceStrategy)}`,
+            `权限：${runtimeModeLabel(op.runtimeMode ?? ctx.config.defaults.runtimeMode)}`,
+          ];
+          const buttons = op.group
+            ? [{ label: '前往新群', url: feishuChatUrl(ctx.config.feishu.domain, bound.chatId) }]
+            : [];
+          ctx.store.stage(`new-draft:${op.draftId}`, op.target, card('会话已创建', summaryLines.join('\n'), buttons));
         }
         ctx.store.prepare(row.id, op.id, submission);
         ctx.store.state(row.id, 'pending');
@@ -375,19 +550,64 @@ async function performResponse(
   catch (e) { ctx.store.state(row.id, e instanceof UncertainWriteError ? 'unknown' : 'failed'); throw e; }
 }
 
+function parseOptionIndex(value: unknown): number | undefined {
+  return typeof value === 'string' && /^option_\d+$/.test(value) ? Number(value.slice('option_'.length)) : undefined;
+}
+
+async function switchNewSessionDraft(
+  ctx: ActionContext,
+  row: Inbox,
+  click: CardClick,
+  action: NewSessionSwitchAction,
+): Promise<void> {
+  if (click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
+  const { draft, field } = action;
+  const target: Target = { chatId: click.chatId, rootId: draft.rootId || undefined };
+  if (ctx.store.target(click.chatId, draft.rootId)) {
+    reply(ctx, row, target, '当前位置已绑定会话，这张卡片已失效。');
+    ctx.store.state(row.id, 'done'); return;
+  }
+  const pickedIndex = parseOptionIndex(click.option);
+  if (pickedIndex === undefined) { ctx.store.state(row.id, 'ignored'); return; }
+  if (field === 'project') {
+    const project = draft.projects[pickedIndex];
+    if (!project) { ctx.store.state(row.id, 'ignored'); return; }
+    const branches = await loadProjectBranches(ctx, project.id);
+    const workspaceMode = defaultWorkspaceModeFor(project, branches);
+    stageNewSessionDraft(ctx, target, { ...draft, projectIndex: pickedIndex, branches, workspaceMode });
+  } else {
+    const workspaceMode: WorkspaceMode = pickedIndex === 1 && draft.branches.length > 0 ? 'worktree' : 'root';
+    if (workspaceMode !== draft.workspaceMode) {
+      stageNewSessionDraft(ctx, target, { ...draft, workspaceMode });
+    }
+  }
+  ctx.store.state(row.id, 'done');
+}
+
 async function createNewSession(ctx: ActionContext, row: Inbox, click: CardClick, draft: NewSessionDraft): Promise<void> {
   // Card-driven creation stays owner-only, matching the /new command.
   if (click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
-  const option = (name: string) => {
-    const value = click.form?.[`q${draft.fields.indexOf(name)}`];
-    return typeof value === 'string' && /^option_\d+$/.test(value) ? Number(value.slice('option_'.length)) : undefined;
-  };
-  const project = draft.projects[option('project') ?? -1];
-  const model = draft.models[option('model') ?? -1];
-  const effortIndex = option('effort');
-  const effort = effortIndex && effortIndex > 0 ? draft.efforts[effortIndex - 1] : undefined;
-  const rawInput = click.form?.[`q${draft.fields.indexOf('firstInput')}`];
+  const formOption = (name: string) => parseOptionIndex(click.form?.[name]);
+  const project = draft.projects[draft.projectIndex];
+  const model = draft.models[formOption('model') ?? draft.modelIndex];
+  const effortIndex = formOption('effort') ?? draft.effortIndex;
+  const effort = effortIndex > 0 ? draft.efforts[effortIndex - 1] : undefined;
+  const runtimeModeIndex = formOption('runtimeMode');
+  const runtimeMode = (runtimeModeIndex !== undefined ? RUNTIME_MODE_OPTIONS[runtimeModeIndex]?.value : undefined)
+    ?? draft.runtimeMode ?? ctx.config.defaults.runtimeMode;
+  const rawInput = click.form?.firstInput;
   const firstInput = (typeof rawInput === 'string' ? rawInput : '').trim();
+  const rawBranch = click.form?.branch;
+  const customBranch = typeof rawBranch === 'string' ? rawBranch.trim() : '';
+  let workspaceStrategy: WorkspaceStrategy = { type: 'root' };
+  if (draft.workspaceMode === 'worktree' && draft.branches.length > 0) {
+    const pickedBranch = draft.branches[formOption('baseRef') ?? 0] ?? draft.branches[0];
+    workspaceStrategy = {
+      type: 'worktree',
+      ...(pickedBranch ? { baseRef: pickedBranch.name, startFromOrigin: pickedBranch.isRemote } : {}),
+      ...(customBranch ? { branch: customBranch } : {}),
+    };
+  }
   if (ctx.store.target(click.chatId, draft.rootId)) {
     // Another card already claimed this group or topic; say so instead of failing silently.
     reply(ctx, row, { chatId: click.chatId, rootId: draft.rootId || undefined }, '当前位置已绑定会话，这张卡片已失效。');
@@ -400,9 +620,20 @@ async function createNewSession(ctx: ActionContext, row: Inbox, click: CardClick
   // The draft ID keeps every submission of the same card on one thread ID, so
   // resubmitting or retrying a click reconciles instead of duplicating.
   await operation(ctx, row, {
-    kind: 'create', project: project.id, id: stableId('new', draft.draftId), firstInput,
-    provider: model?.instanceId, model: model?.slug, effort, draftId: draft.draftId, ...(draft.group ? { group: true as const } : {}),
-    target: { chatId: click.chatId, rootId: draft.rootId || undefined }, createdAt: new Date().toISOString(),
+    kind: 'create',
+    project: project.id,
+    projectName: projectDisplayName(project),
+    id: stableId('new', draft.draftId),
+    firstInput,
+    provider: model?.instanceId,
+    model: model?.slug,
+    effort,
+    runtimeMode,
+    workspaceStrategy,
+    draftId: draft.draftId,
+    ...(draft.group ? { group: true as const } : {}),
+    target: { chatId: click.chatId, rootId: draft.rootId || undefined },
+    createdAt: new Date().toISOString(),
   });
 }
 
@@ -618,14 +849,24 @@ export async function handleClick(ctx: ActionContext, row: Inbox): Promise<void>
         const binding = a.thread_id ? ctx.store.binding(a.thread_id) : undefined;
         rootId = binding?.root_id || undefined;
         if (!rootId) {
-          try { rootId = (JSON.parse(a.payload) as { new?: { rootId?: string } }).new?.rootId || undefined; } catch { /* ignore */ }
+          try {
+            const parsed = JSON.parse(a.payload) as { new?: { rootId?: string }; newSwitch?: { draft?: { rootId?: string } } };
+            rootId = parsed.new?.rootId || parsed.newSwitch?.draft?.rootId || undefined;
+          } catch { /* ignore */ }
         }
       }
       ctx.store.stage(`expired-action:${click.messageId}`, { chatId: click.chatId, rootId }, card('T3 飞书', '这张操作卡片已过期或失效，请重新触发后再提交。'));
     }
     ctx.store.state(row.id, 'ignored'); return;
   }
-  const action = JSON.parse(a.payload) as { decision?: string; question?: boolean; queue?: QueueAction; new?: NewSessionDraft };
+  const action = JSON.parse(a.payload) as {
+    decision?: string;
+    question?: boolean;
+    queue?: QueueAction;
+    new?: NewSessionDraft;
+    newSwitch?: NewSessionSwitchAction;
+  };
+  if (action.newSwitch) { await switchNewSessionDraft(ctx, row, click, action.newSwitch); return; }
   if (action.new) { await createNewSession(ctx, row, click, action.new); return; }
   if (!action.queue && ctx.store.deliveredId(`request:${a.thread_id}:${a.request_id}`) !== click.messageId) {
     ctx.store.state(row.id, 'ignored'); return;

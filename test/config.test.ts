@@ -114,6 +114,13 @@ test('loadConfig rejects invalid origins, allowedBots, and contextWindowOverride
     const file = writeCfg(`bad-override-${i}.json`, JSON.stringify(raw));
     assert.throws(() => loadConfig(file), ConfigError, `invalid contextWindowOverrides case #${i} should be rejected`);
   }
+
+  const raw = { ...baseConfig(dir), defaults: { provider: 'antigravity', runtimeMode: 'invalid-mode' } };
+  const badModeFile = writeCfg('bad-runtime-mode.json', JSON.stringify(raw));
+  assert.throws(() => loadConfig(badModeFile), ConfigError, 'invalid defaults.runtimeMode must be rejected');
+
+  const okDefaultFile = writeCfg('default-runtime-mode.json', JSON.stringify(baseConfig(dir)));
+  assert.equal(loadConfig(okDefaultFile).defaults.runtimeMode, 'full-access', 'defaults.runtimeMode should default to full-access');
 });
 
 test('readSecret validates permissions, symlinks, size limit, and whitespace', t => {

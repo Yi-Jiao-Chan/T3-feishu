@@ -1,3 +1,5 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
 import { parseProviderUsageLimits, type ProviderUsageLimits } from './usage-limits.js';
@@ -18,8 +20,10 @@ import {
 import {
   UncertainWriteError,
   type Attachment,
+  type CreateThreadOptions,
   type Json,
   type PendingRequest,
+  type ProjectBranch,
   type QueueAction,
   type QueueRun,
   type SessionChoices,
@@ -29,6 +33,58 @@ import {
   type ThreadInfo,
   type ThreadSnapshot,
 } from './types.js';
+
+const execFileAsync = promisify(execFile);
+const MAX_PROJECT_BRANCHES = 30;
+const GIT_BRANCH_TIMEOUT_MS = 5_000;
+
+export async function listLocalGitBranches(workspaceRoot: string): Promise<ProjectBranch[]> {
+  if (!workspaceRoot) return [];
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync(
+      'git',
+      ['for-each-ref', '--sort=-committerdate', '--format=%(refname)%09%(HEAD)%09%(symref)', 'refs/heads', 'refs/remotes'],
+      { cwd: workspaceRoot, timeout: GIT_BRANCH_TIMEOUT_MS, maxBuffer: 512 * 1024 },
+    ));
+  } catch {
+    return [];
+  }
+  let remoteDefaultRef = '';
+  const entries: { refname: string; name: string; isRemote: boolean; isCurrent: boolean }[] = [];
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+    const [refname = '', head = '', symref = ''] = line.split('\t');
+    if (refname.startsWith('refs/remotes/') && refname.endsWith('/HEAD')) {
+      if (symref.startsWith('refs/remotes/') && (!remoteDefaultRef || refname === 'refs/remotes/origin/HEAD')) {
+        remoteDefaultRef = symref;
+      }
+      continue;
+    }
+    if (refname.startsWith('refs/heads/')) {
+      entries.push({ refname, name: refname.slice('refs/heads/'.length), isRemote: false, isCurrent: head === '*' });
+    } else if (refname.startsWith('refs/remotes/')) {
+      entries.push({ refname, name: refname.slice('refs/remotes/'.length), isRemote: true, isCurrent: false });
+    }
+  }
+  if (!entries.length) return [];
+  const defaultRef = (remoteDefaultRef && entries.some(entry => entry.refname === remoteDefaultRef) ? remoteDefaultRef : '')
+    || entries.find(entry => !entry.isRemote && (entry.name === 'main' || entry.name === 'master'))?.refname
+    || entries.find(entry => entry.isCurrent)?.refname
+    || entries[0]!.refname;
+  const rank = (entry: { refname: string; isCurrent: boolean }) =>
+    entry.refname === defaultRef ? 0 : entry.isCurrent ? 1 : 2;
+  return [...entries]
+    .sort((a, b) => rank(a) - rank(b))
+    .slice(0, MAX_PROJECT_BRANCHES)
+    .map(entry => ({
+      name: entry.name,
+      isRemote: entry.isRemote,
+      ...(entry.refname === defaultRef ? { isDefault: true } : {}),
+      ...(entry.isCurrent ? { isCurrent: true } : {}),
+    }));
+}
 
 const protocol = '2';
 const nativeImageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
@@ -484,10 +540,18 @@ export class T3Client implements T3Port {
     const settings = record(config.settings);
     const defaults = record(settings.defaultModelSelection);
     return {
-      projects: [...this.#projects.values()].map(project => ({
-        id: string(project.id),
-        name: string(project.title) || string(record(project.repositoryIdentity).displayName),
-      })).filter(project => project.id),
+      projects: [...this.#projects.values()].map(project => {
+        const envMode: 'local' | 'worktree' | undefined =
+          project.defaultThreadEnvMode === 'local' || project.defaultThreadEnvMode === 'worktree'
+            ? project.defaultThreadEnvMode : undefined;
+        const workspaceRoot = optional(project.workspaceRoot);
+        return {
+          id: string(project.id),
+          name: string(project.title) || string(record(project.repositoryIdentity).displayName),
+          ...(envMode ? { defaultThreadEnvMode: envMode } : {}),
+          ...(workspaceRoot ? { workspaceRoot } : {}),
+        };
+      }).filter(project => project.id),
       providers,
       favorites: rows(settings.favorites).map(favorite => ({
         provider: string(favorite.provider), model: string(favorite.model),
@@ -830,7 +894,22 @@ export class T3Client implements T3Port {
     });
   }
 
-  async create(projectId: string, threadId: string, title: string, provider: string, commandId: string, model?: string, effort?: string): Promise<void> {
+  async listBranches(projectId: string): Promise<ProjectBranch[]> {
+    if (!this.#projects.has(projectId)) await this.#shell();
+    const workspaceRoot = optional(this.#projects.get(projectId)?.workspaceRoot);
+    return workspaceRoot ? listLocalGitBranches(workspaceRoot) : [];
+  }
+
+  async create(
+    projectId: string,
+    threadId: string,
+    title: string,
+    provider: string,
+    commandId: string,
+    model?: string,
+    effort?: string,
+    options?: CreateThreadOptions,
+  ): Promise<void> {
     if (!this.#projects.has(projectId)) await this.#shell();
     const project = this.#projects.get(projectId);
     if (!project) throw new T3Error('thread creation', 'unknown project');
@@ -856,7 +935,9 @@ export class T3Client implements T3Port {
     await this.#rpc('orchestration.launchThread', {
       commandId, threadId, projectId, title, creationSource: 'web',
       modelSelection: level ? { ...base, options: [level] } : base,
-      runtimeMode: 'approval-required', interactionMode: 'default', workspaceStrategy: { type: 'root' },
+      runtimeMode: options?.runtimeMode ?? 'full-access',
+      interactionMode: 'default',
+      workspaceStrategy: options?.workspaceStrategy ?? { type: 'root' },
     }, true);
   }
 }
