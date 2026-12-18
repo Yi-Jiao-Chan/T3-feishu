@@ -5,7 +5,7 @@ import { enableCardFrames, type Diagnostic } from './feishu-ws.js';
 import { feishuSendBody, normalizeCardContent } from './cards.js';
 import {
   CotRejectedError, FeishuRateLimitError, RetryableCotError, type CardClick, type CotEvent, type CotMessage, type FeishuPort,
-  type Incoming, type Json, type PlatformMessage,
+  type Incoming, type Json, type PlatformMessage, type QuotedMessage,
   type Resource, type Target, UncertainWriteError,
 } from './types.js';
 
@@ -228,12 +228,161 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
 
   text = text.trim();
   if (!text && !resources.size && !mentioned) return undefined;
+  const parentId = identifier(message.parent_id) || undefined;
   return {
-    id, appId, senderId, chatId, rootId: identifier(message.root_id) || undefined,
+    id, appId, senderId, chatId,
+    rootId: identifier(message.root_id) || undefined,
+    ...(parentId ? { parentId } : {}),
     isPrivate: message.chat_type === 'p2p', mentioned, text, resources: [...resources.values()],
     ...(allowTarget?{allowTarget}:{}),
     ...(fromBot?{senderType:'bot' as const}:{}),
   };
+}
+
+const MAX_QUOTED_TEXT_CHARS = 4000;
+const CARD_SKIP_TAGS = new Set(['button', 'select_static', 'multi_select_static', 'input', 'action', 'overflow', 'date_picker', 'picker_time', 'picker_datetime']);
+
+function clipQuotedText(text: string): string {
+  const cleaned = text.replace(/\r\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+  const chars = Array.from(cleaned);
+  return chars.length > MAX_QUOTED_TEXT_CHARS ? `${chars.slice(0, MAX_QUOTED_TEXT_CHARS).join('')}…（已截断）` : cleaned;
+}
+
+function collectCardText(node: unknown, lines: string[], depth = 0): void {
+  if (depth > 16 || !node) return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectCardText(item, lines, depth + 1);
+    return;
+  }
+  const obj = object(node);
+  if (!obj) return;
+  const tag = string(obj.tag);
+  if (tag && CARD_SKIP_TAGS.has(tag)) return;
+  if (tag === 'markdown' || tag === 'lark_md' || tag === 'plain_text') {
+    const text = string(obj.content).trim();
+    if (text) lines.push(text);
+    return;
+  }
+  if (tag === 'a') {
+    const text = string(obj.text).trim() || string(obj.href).trim();
+    if (text) lines.push(text);
+    return;
+  }
+  if (tag === 'table' && Array.isArray(obj.rows)) {
+    for (const rawRow of obj.rows) {
+      const row = object(rawRow);
+      if (!row) continue;
+      const cells = Object.values(row).map(v => typeof v === 'string' ? v.trim() : '').filter(Boolean);
+      if (cells.length) lines.push(cells.join(' | '));
+    }
+    return;
+  }
+  const headerTitle = object(object(obj.header)?.title);
+  if (headerTitle) collectCardText(headerTitle, lines, depth + 1);
+  if (typeof obj.title === 'string' && obj.title.trim()) lines.push(obj.title.trim());
+  if (obj.text) collectCardText(obj.text, lines, depth + 1);
+  if (obj.fields) collectCardText(obj.fields, lines, depth + 1);
+  if (obj.elements) collectCardText(obj.elements, lines, depth + 1);
+  if (obj.columns) collectCardText(obj.columns, lines, depth + 1);
+  const body = object(obj.body);
+  if (body?.elements) collectCardText(body.elements, lines, depth + 1);
+}
+
+export function decodeQuotedMessage(item: unknown, expectedChatId: string): QuotedMessage | undefined {
+  const raw = object(item);
+  const messageId = identifier(raw?.message_id);
+  const chatId = identifier(raw?.chat_id);
+  const msgType = string(raw?.msg_type);
+  if (!raw || !messageId || !msgType || chatId !== expectedChatId || raw.deleted === true) return undefined;
+  const rawContent = string(object(raw.body)?.content);
+  const content = parseObject(rawContent);
+  const resources = new Map<string, Resource>();
+  const addResource = (kind: Resource['kind'], value: unknown, rawName?: unknown) => {
+    const key = identifier(value);
+    if (!key) return;
+    const name = fileName(rawName, '');
+    const index = `${kind}:${key}`;
+    const previous = resources.get(index);
+    if (!previous || (previous.name === kind && name)) {
+      resources.set(index, { kind, key, name: name || kind });
+    }
+  };
+
+  let text = '';
+  switch (msgType) {
+    case 'text':
+      text = string(content?.text);
+      break;
+    case 'post': {
+      const body = content ? postBody(content) : undefined;
+      if (body) {
+        const lines = [string(body.title)].filter(Boolean);
+        const rows = Array.isArray(body.content) ? body.content : body.content_v2;
+        for (const row of Array.isArray(rows) ? rows : []) {
+          if (!Array.isArray(row)) continue;
+          let line = '';
+          for (const rawEl of row) {
+            const el = object(rawEl);
+            switch (el?.tag) {
+              case 'text':
+              case 'md':
+              case 'code_block':
+                line += string(el.text);
+                break;
+              case 'a':
+                line += string(el.text) || string(el.href);
+                break;
+              case 'at': {
+                const label = string(el.user_name) || string(el.user_id);
+                if (label) line += label.startsWith('@') ? label : `@${label}`;
+                break;
+              }
+              case 'img':
+                addResource('image', el.image_key, el.file_name);
+                break;
+              case 'file':
+              case 'media':
+                if (el.is_folder !== true) addResource('file', el.file_key, el.file_name);
+                break;
+            }
+          }
+          if (line.trim()) lines.push(line);
+        }
+        for (const files of new Set([body.files, content?.files])) {
+          for (const rawFile of Array.isArray(files) ? files : []) {
+            const file = object(rawFile);
+            if (file && file.is_folder !== true) addResource('file', file.file_key ?? file.key, file.file_name ?? file.name);
+          }
+        }
+        text = lines.join('\n');
+      }
+      break;
+    }
+    case 'interactive': {
+      const lines: string[] = [];
+      collectCardText(content, lines);
+      text = lines.join('\n');
+      break;
+    }
+    case 'image':
+      addResource('image', content?.image_key, content?.file_name);
+      break;
+    case 'file':
+    case 'media':
+      if (content?.is_folder !== true) addResource('file', content?.file_key, content?.file_name);
+      break;
+    case 'merge_forward':
+      text = '（合并转发消息）';
+      break;
+    default:
+      text = string(content?.text);
+      break;
+  }
+
+  const clipped = clipQuotedText(text);
+  const resourceList = [...resources.values()];
+  if (!clipped && !resourceList.length) return undefined;
+  return { messageId, msgType, text: clipped, resources: resourceList };
 }
 
 export function decodeCardClick(payload: unknown, appId: string): CardClick | undefined {
@@ -616,6 +765,25 @@ export class FeishuGateway implements FeishuPort {
       // The SDK supplies an empty object for POST requests with no data.
       transformRequest: [() => undefined],
     });
+  }
+
+  async readMessage(messageId: string, chatId: string): Promise<QuotedMessage | undefined> {
+    const targetChat = pathSegment(chatId);
+    const id = pathSegment(messageId);
+    try {
+      const result = await this.json('read quoted message', {
+        method: 'GET',
+        url: `${IM}/messages/${id}`,
+        signal: AbortSignal.timeout(5_000),
+      });
+      const items = object(result.data)?.items;
+      const matched = Array.isArray(items)
+        ? items.find(raw => identifier(object(raw)?.message_id) === id)
+        : undefined;
+      return decodeQuotedMessage(matched, targetChat);
+    } catch {
+      return undefined;
+    }
   }
 
   async download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array> {

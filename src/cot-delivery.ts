@@ -169,10 +169,10 @@ export class CotDelivery {
     if(row.root_id||row.origin_id)return {id:row.root_id||row.origin_id};
     for(const messageId of [doc.steerMessageId,doc.userMessageId,doc.handoffMessageId]){
       if(!messageId)continue;
-      const source=this.store.db.prepare('SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id WHERE o.message_id=?').get(messageId);
+      const source=this.store.db.prepare("SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id WHERE o.message_id=? AND i.kind='message'").get(messageId);
       if(source){
         const incoming=JSON.parse(String(source.payload));
-        if(incoming.chatId===row.chat_id)return {id:incoming.id};
+        if(incoming.chatId===row.chat_id&&typeof incoming.id==='string'&&/^om_[\w-]+$/.test(incoming.id))return {id:incoming.id};
       }
       const mirror=this.store.db.prepare('SELECT chat_id,root_id,message_id,state,created_at FROM outbox WHERE key=?')
         .get(`message:${row.thread_id}:${messageId}:0`);

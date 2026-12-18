@@ -2,10 +2,16 @@ export type Json = Record<string, unknown>;
 export interface Target { chatId: string; rootId?: string }
 export interface Resource { kind: 'image' | 'file'; key: string; name: string }
 export interface Incoming {
-  id: string; appId: string; senderId: string; chatId: string; rootId?: string;
+  id: string; appId: string; senderId: string; chatId: string; rootId?: string; parentId?: string;
   isPrivate: boolean; mentioned: boolean; text: string; resources: Resource[];
   senderType?: 'user' | 'bot';
   allowTarget?: string;
+}
+export interface QuotedMessage {
+  messageId: string;
+  msgType: string;
+  text: string;
+  resources: Resource[];
 }
 export interface CardClick {
   id: string; appId: string; senderId: string; chatId: string; messageId: string;
@@ -42,6 +48,7 @@ export interface FeishuPort {
   deleteReaction(messageId: string, reactionId: string): Promise<void>;
   findReaction(messageId: string, emoji: string): Promise<string | undefined>;
   download(messageId: string, resource: Resource, maxBytes: number): Promise<Uint8Array>;
+  readMessage?(messageId: string, chatId: string): Promise<QuotedMessage | undefined>;
   upload(kind: 'image' | 'file', bytes: Uint8Array, name: string): Promise<string>;
   isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean>;
   isTopicGroup(chatId: string): Promise<boolean>;
@@ -93,6 +100,7 @@ export interface ChatMessage {
   runId?: string; complete: boolean; attachments: Attachment[];
   renderedVisuals?: RenderedVisual[];
   sideChatHandoff?:true;
+  inputSource?: 'scheduled' | 'webhook';
   replyPlacement?:'answer'|'boundary-answer'|'progress'|'pending';
   providerLabel?: string;
   model?: string;

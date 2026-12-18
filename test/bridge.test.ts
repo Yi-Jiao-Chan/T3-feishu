@@ -465,6 +465,106 @@ test('/new follows project defaultThreadEnvMode, switches workspace/project dyna
   assert.ok(doneCard.message.content.includes('自动（Auto）'), 'confirmation card should summarize runtime mode');
 });
 
+test('group /new emits native CoT without passing card callback id as origin', async t => {
+  const f = fixture(t);
+  const cotOrigins: (string | undefined)[] = [];
+  f.feishu.createCot = async (_target, origin) => {
+    cotOrigins.push(origin);
+    if (origin && !/^om_[\w-]+$/.test(origin)) throw new Error('Feishu identifier is invalid');
+    return { messageId: 'om_cot_new', cotId: 'cot_new' };
+  };
+  await f.bridge.accept({ ...incoming('new-cot-group', '/new'), isPrivate: false, mentioned: true, chatId: 'oc_cot_group' });
+  await f.bridge.tick();
+  const cardSent = findSent(f.feishu, '新建 T3 会话')!;
+  await f.bridge.acceptClick(formClick(cardSent, 'cot-submit', { model: 'option_0', runtimeMode: 'option_0', effort: 'option_0', firstInput: '排查告警' }));
+  await f.bridge.tick();
+  const createdThreadId = f.t3.creations[0]!.threadId;
+  const firstMsgId = f.t3.submissions[0]!.submission.messageId;
+  const snap = f.t3.active.get(createdThreadId)!;
+  snap.cotRuns = [{
+    threadId: createdThreadId,
+    runId: 'run-first',
+    userMessageId: firstMsgId,
+    createdAt: new Date().toISOString(),
+    status: 'inProgress',
+    items: [{ id: 'think-1', kind: 'reasoning', text: '正在排查告警日志', complete: false, timestamp: Date.now() }],
+  }];
+  await f.bridge.tick();
+  assert.equal(cotOrigins.length, 1, 'native CoT should be created for group /new first turn');
+  assert.equal(cotOrigins[0], undefined, 'card callback id must never be passed as Feishu origin_message_id');
+  assert(f.feishu.cotEvents.length > 0, 'CoT events should flush to the group');
+});
+
+test('quoted messages are injected into both /new sessions and existing bound sessions', async t => {
+  const f = fixture(t);
+  f.feishu.quotedMessages.set('om_alert_card', {
+    messageId: 'om_alert_card',
+    msgType: 'interactive',
+    text: '[warning] 登录保护触发',
+    resources: [],
+  });
+  f.feishu.quotedMessages.set('om_bug_msg', {
+    messageId: 'om_bug_msg',
+    msgType: 'text',
+    text: '报错：connection reset by peer',
+    resources: [],
+  });
+
+  // 1. Quoting an alert message with /new in an unbound group attaches preview and injects quote even with empty firstInput.
+  await f.bridge.accept({
+    ...incoming('om_new_quote', '/new'),
+    isPrivate: false,
+    mentioned: true,
+    chatId: 'oc_quote_new',
+    rootId: 'om_alert_card',
+    parentId: 'om_alert_card',
+  });
+  await f.bridge.tick();
+  const cardSent = findSent(f.feishu, '新建 T3 会话')!;
+  assert.ok(cardSent.message.content.includes('已附带引用消息'), 'picker card should display quoted message preview');
+  assert.equal(formFields(cardSent).find(e => e.name === 'firstInput')?.required, false, 'firstInput should be optional when a quote is attached');
+  await f.bridge.acceptClick(formClick(cardSent, 'quote-submit', { model: 'option_0', runtimeMode: 'option_0', effort: 'option_0', firstInput: '' }));
+  await f.bridge.tick();
+  assert.equal(f.t3.creations.length, 1);
+  assert.equal(f.t3.submissions[0]?.submission.text, '[引用消息]\n[warning] 登录保护触发');
+
+  // 2. Quoting a message in an already-bound group prepends the quoted content before the user's prompt.
+  await f.bridge.accept({
+    ...incoming('om_reply_quote', '帮我看看这个报错'),
+    isPrivate: false,
+    mentioned: true,
+    chatId: chat,
+    rootId: 'om_bug_msg',
+    parentId: 'om_bug_msg',
+  });
+  await f.bridge.tick();
+  const boundSub = f.t3.submissions.find(s => s.threadId === 'main');
+  assert.equal(boundSub?.submission.text, '[引用消息]\n报错：connection reset by peer\n\n帮我看看这个报错');
+});
+
+test('scheduled task auto-discovered thread mirrors its initial prompt card even if message timestamp precedes thread createdAt', async t => {
+  const f = fixture(t, { discovery: { enabled: true, projectIds: [], roots: [], providers: [] } });
+  const now = Date.now();
+  const threadCreatedAt = new Date(now + 1000).toISOString();
+  const earlierMsgAt = new Date(now + 500).toISOString();
+  const schedSnap = thread('sched-thread', {
+    title: '每30分钟同步任务',
+    createdAt: threadCreatedAt,
+  });
+  schedSnap.messages.push(
+    message('sched-input-1', 'user', '执行定时同步 master -> feat/eval', { createdAt: earlierMsgAt, inputSource: 'scheduled' }),
+  );
+  f.t3.active.set('sched-thread', schedSnap);
+  await f.bridge.tick();
+  await f.bridge.tick();
+  const binding = f.store.binding('sched-thread');
+  assert.ok(binding, 'scheduled thread should be auto-discovered and bound to a group');
+  const mirror = [...f.feishu.sent.values()].find(sent =>
+    sent.target.chatId === binding.chat_id && sent.message.content.includes('执行定时同步'));
+  assert.ok(mirror, 'initial scheduled prompt should be mirrored into the new Feishu group');
+  assert.ok(mirror.message.content.includes('定时任务'), 'scheduled prompt card should display 定时任务 tag');
+});
+
 test('unbound guidance mentions /new', async t => {
   const f=fixture(t);
   await f.bridge.accept({...incoming('unbound-hello','你好'),isPrivate:true,chatId:'oc_fresh8'});
@@ -602,6 +702,7 @@ class FeishuStub implements FeishuPort {
   readonly renamedGroups: {chatId:string;title:string}[] = [];
   readonly cotEvents: CotEvent[] = [];
   readonly reactions: {messageId:string;emoji?:string;removed?:string}[] = [];
+  readonly quotedMessages = new Map<string, import('../src/types.js').QuotedMessage>();
   failGroupName?: string;
   loseNextSendAck = false;
   topicGroups: readonly string[] = [];
@@ -616,7 +717,8 @@ class FeishuStub implements FeishuPort {
     return `oc_group_${this.createdGroups.length}`;
   }
   async renameGroup(chatId:string,title:string) { this.renamedGroups.push({chatId,title}); }
-  async createCot() { return {messageId:'om_native',cotId:'cot_native'}; }
+  async createCot(_target?: Target, _origin?: string) { return {messageId:'om_native',cotId:'cot_native'}; }
+  async readMessage(messageId: string, _chatId: string) { return structuredClone(this.quotedMessages.get(messageId)); }
   async appendCot(_message: unknown, events: CotEvent[]) { this.cotEvents.push(...events); }
   async completeCot() {}
   async addReaction(messageId:string,emoji:string) {

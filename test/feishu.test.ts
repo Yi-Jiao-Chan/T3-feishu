@@ -3,7 +3,7 @@ import { Readable } from 'node:stream';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import type { Client, WSClient } from '@larksuiteoapi/node-sdk';
-import { decodeCardClick, decodeMessage, FeishuGateway } from '../src/feishu.js';
+import { decodeCardClick, decodeMessage, decodeQuotedMessage, FeishuGateway } from '../src/feishu.js';
 import { CotRejectedError, FeishuRateLimitError, RetryableCotError, UncertainWriteError, type CotEvent } from '../src/types.js';
 
 const appId = 'cli_test';
@@ -600,4 +600,57 @@ test('createGroup and CoT endpoints classify rate limits and retryable origin GE
     api: { request: async () => { throw { response: { status: 503, data: {} } }; } },
   });
   await assert.rejects(transientGet.createCot({ chatId: 'oc_group' }, 'om_origin'), RetryableCotError);
+});
+
+test('decodeMessage retains parent_id and readMessage decodes text, interactive cards, images and enforces chat scope', async () => {
+  const incoming = decodeMessage(messageEnvelope({ ...rootMessage, parent_id: 'om_quoted_1' }), appId, botId);
+  assert.equal(incoming?.parentId, 'om_quoted_1');
+
+  const cardQuoted = decodeQuotedMessage({
+    message_id: 'om_alert',
+    chat_id: 'oc_group',
+    msg_type: 'interactive',
+    deleted: false,
+    body: {
+      content: JSON.stringify({
+        schema: '2.0',
+        header: { title: { tag: 'plain_text', content: '告警通知' } },
+        body: {
+          elements: [
+            { tag: 'markdown', content: '登录保护触发' },
+            { tag: 'button', text: { tag: 'plain_text', content: '忽略按钮文本' } },
+          ],
+        },
+      }),
+    },
+  }, 'oc_group');
+  assert.equal(cardQuoted?.text, '告警通知\n登录保护触发');
+
+  // Cross-chat and deleted messages must be rejected.
+  assert.equal(decodeQuotedMessage({ message_id: 'om_alert', chat_id: 'oc_other', msg_type: 'text', body: { content: '{"text":"secret"}' } }, 'oc_group'), undefined);
+  assert.equal(decodeQuotedMessage({ message_id: 'om_alert', chat_id: 'oc_group', msg_type: 'text', deleted: true, body: { content: '{"text":"gone"}' } }, 'oc_group'), undefined);
+
+  const gateway = new FeishuGateway(config, {
+    api: {
+      request: async () => ({
+        code: 0,
+        data: {
+          items: [{
+            message_id: 'om_img_quote',
+            chat_id: 'oc_group',
+            msg_type: 'image',
+            deleted: false,
+            body: { content: JSON.stringify({ image_key: 'img_v3_quoted', file_name: 'err.png' }) },
+          }],
+        },
+      }),
+    },
+  });
+  const quoted = await gateway.readMessage('om_img_quote', 'oc_group');
+  assert.deepEqual(quoted, {
+    messageId: 'om_img_quote',
+    msgType: 'image',
+    text: '',
+    resources: [{ kind: 'image', key: 'img_v3_quoted', name: 'err.png' }],
+  });
 });

@@ -174,19 +174,43 @@ export function toQueueRuns(runs: Json[]): QueueRun[] {
   })).filter(run => run.id && run.userMessageId);
 }
 
-function toMessage(value: Json, threadId: string, sideChatParents: ReadonlyMap<string, string>): ChatMessage | undefined {
+const SCHEDULED_SOURCE_RE = /^(?:scheduled_task|schedule|scheduled|cron|scheduler)$/i;
+
+function toMessage(
+  value: Json,
+  threadId: string,
+  sideChatParents: ReadonlyMap<string, string>,
+  run?: Json,
+  rawThread?: Json,
+): ChatMessage | undefined {
   if (value.threadId !== undefined && value.threadId !== threadId) return;
   if (value.workflowScript === true || value.notification !== undefined) return;
   const id = string(value.id);
   if (!id || (value.role !== 'user' && value.role !== 'assistant')) return;
   // A side chat can explicitly send a user-facing input to its parent via
-  // MCP, and t3_thread_launch seeds a new top-level thread with an initial
-  // MCP prompt whose ID matches the thread ID. Keep other internal agent inputs hidden.
+  // MCP, t3_thread_launch seeds a new top-level thread with an initial MCP
+  // prompt, and scheduled/webhook tasks seed runs with non-user actors.
+  // Keep other internal agent inputs hidden.
   const sideChatHandoff = value.role === 'user' && value.createdBy === 'agent' && value.creationSource === 'mcp' &&
     sideChatParents.get(string(value.senderThreadId)) === threadId;
   const mcpLaunchInput = value.role === 'user' && value.createdBy === 'agent' && value.creationSource === 'mcp' &&
-    threadId.startsWith('mcp:launch:') && id === threadId;
-  if (value.role === 'user' && value.createdBy !== undefined && value.createdBy !== 'user' && !sideChatHandoff && !mcpLaunchInput) return;
+    id === threadId && (threadId.startsWith('mcp:') || value.senderThreadId === undefined);
+  const scheduledInput = value.role === 'user' && Boolean(
+    optional(value.scheduledTaskId) ||
+    optional(run?.scheduledTaskId) ||
+    optional(rawThread?.scheduledTaskId) ||
+    SCHEDULED_SOURCE_RE.test(string(value.creationSource)) ||
+    SCHEDULED_SOURCE_RE.test(string(value.createdBy)) ||
+    SCHEDULED_SOURCE_RE.test(string(run?.creationSource)),
+  );
+  const webhookInput = value.role === 'user' && Boolean(
+    /^webhook$/i.test(string(value.creationSource)) ||
+    /^webhook$/i.test(string(value.createdBy)) ||
+    /^webhook$/i.test(string(run?.creationSource)),
+  );
+  if (value.role === 'user' && value.createdBy !== undefined && value.createdBy !== 'user' &&
+      !sideChatHandoff && !mcpLaunchInput && !scheduledInput && !webhookInput) return;
+  const inputSource = webhookInput ? 'webhook' as const : scheduledInput ? 'scheduled' as const : undefined;
   return {
     id,
     role: value.role,
@@ -195,6 +219,7 @@ function toMessage(value: Json, threadId: string, sideChatParents: ReadonlyMap<s
     runId: optional(value.runId),
     complete: value.streaming !== true,
     ...(sideChatHandoff ? { sideChatHandoff: true as const } : {}),
+    ...(inputSource ? { inputSource } : {}),
     attachments: rows(value.attachments).flatMap(attachment => toAttachment(attachment) ?? []),
   };
 }
@@ -554,6 +579,8 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
     bootedAt, credentials, resolveItemBody,
   } = input;
   const projectedRuns = rows(projection.runs);
+  const rawThread = record(projection.thread);
+  const runsById = new Map(projectedRuns.map(run => [string(run.id), run]));
   const runProviders = new Map(projectedRuns.map(run => [string(run.id), string(record(run.modelSelection).instanceId) || string(run.providerInstanceId)]));
   const runProviderThreads = new Map(projectedRuns.map(run => [string(run.id), run.providerThreadId]));
   const replyMetadata = runReplyMetadata(projection, projectedRuns, streamMetricsByRun, bootedAt);
@@ -563,7 +590,8 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
     ...localMessageRows(rows(projection.visibleTurnItems), threadId),
     ...rows(projection.messages),
   ]) {
-    const message = toMessage(row, threadId, sideChatParents);
+    const run = optional(row.runId) ? runsById.get(string(row.runId)) : undefined;
+    const message = toMessage(row, threadId, sideChatParents, run, rawThread);
     if (message) {
       const instance = message.runId ? runProviders.get(message.runId) : undefined;
       if (instance) message.providerLabel = providerLabels.get(instance) || instance;

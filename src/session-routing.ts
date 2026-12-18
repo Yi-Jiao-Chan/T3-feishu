@@ -168,7 +168,9 @@ export async function discover(ctx: SessionRoutingContext, threads: ThreadInfo[]
       const name = managedGroupName(snap.thread);
       const ensured = await ensureManagedGroup(ctx, thread.id, name);
       if (!ensured) continue;
-      ctx.store.bind(thread.id, { chatId: ensured.chatId }, ensured.reusedOrUncertain ? snap.thread.title : name, thread.createdAt);
+      const earliestMessage = snap.messages.map(m => m.createdAt).filter(Boolean).sort()[0];
+      const cutoff = earliestMessage && earliestMessage < thread.createdAt ? earliestMessage : thread.createdAt;
+      ctx.store.bind(thread.id, { chatId: ensured.chatId }, ensured.reusedOrUncertain ? snap.thread.title : name, cutoff);
     } catch (e) {
       ctx.store.setMeta(`discoverRetry:${thread.id}`, String(Date.now() + 30000));
       ctx.log('discovery.thread.deferred', errorFields(e));

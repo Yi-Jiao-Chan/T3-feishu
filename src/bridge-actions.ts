@@ -13,6 +13,7 @@ import {
   type PlatformMessage,
   type ProjectBranch,
   type QueueAction,
+  type QuotedMessage,
   type RuntimeMode,
   type SlashCommand,
   type Submission,
@@ -204,6 +205,46 @@ function branchLabel(branch: ProjectBranch): string {
   return branch.name;
 }
 
+function formatQuotedPrefix(quoted: QuotedMessage): string {
+  if (quoted.text) return `[引用消息]\n${quoted.text}`;
+  if (quoted.resources.length) {
+    const names = quoted.resources.map(r => `[${r.kind === 'image' ? '图片' : '文件'}: ${r.name}]`).join(' ');
+    return `[引用消息]\n${names}`;
+  }
+  return '';
+}
+
+function summarizeQuotedPreview(quoted: QuotedMessage): string {
+  const raw = quoted.text
+    ? quoted.text.replace(/\s+/gu, ' ').trim()
+    : quoted.resources.map(r => `[${r.kind === 'image' ? '图片' : '文件'}: ${r.name}]`).join(' ');
+  const chars = Array.from(raw);
+  return chars.length > 80 ? `${chars.slice(0, 79).join('')}…` : raw;
+}
+
+function combineQuotedText(text: string, quoted?: QuotedMessage): string {
+  if (!quoted) return text;
+  const prefix = formatQuotedPrefix(quoted);
+  if (!prefix) return text;
+  return text ? `${prefix}\n\n${text}` : prefix;
+}
+
+async function uploadQuotedResources(ctx: ActionContext, quoted: QuotedMessage | undefined, threadId: string): Promise<Attachment[]> {
+  if (!quoted?.resources.length) return [];
+  const uploaded: Attachment[] = [];
+  for (const resource of quoted.resources) {
+    try {
+      const limit = Math.min(ctx.config.maxAttachmentBytes, resource.kind === 'image' ? 10 * 1024 * 1024 : 50 * 1024 * 1024);
+      const bytes = await ctx.feishu.download(quoted.messageId, resource, limit);
+      const mimeType = resource.kind === 'image' ? 'image/png' : 'application/octet-stream';
+      uploaded.push(await ctx.t3.upload(threadId, bytes, resource.name, mimeType));
+    } catch {
+      // 引用附件下载/上传失败不阻塞主消息或会话创建。
+    }
+  }
+  return uploaded;
+}
+
 type NewSessionDraft = {
   projects: { id: string; name: string; defaultThreadEnvMode?: 'local' | 'worktree' }[];
   projectIndex: number;
@@ -215,6 +256,7 @@ type NewSessionDraft = {
   effortIndex: number;
   runtimeMode: RuntimeMode;
   firstInput: string;
+  quoted?: QuotedMessage;
   rootId: string;
   draftId: string;
   // A private chat cannot host a session; creation opens a managed group instead.
@@ -239,7 +281,9 @@ type Mutation =
       project: string;
       projectName?: string;
       id: string;
+      title?: string;
       firstInput: string;
+      quoted?: QuotedMessage;
       target: Target;
       createdAt: string;
       provider?: string;
@@ -325,6 +369,10 @@ function stageNewSessionDraft(ctx: ActionContext, target: Target, draft: NewSess
     efforts: normalized.efforts.length ? ['默认', ...normalized.efforts] : [],
     effortIndex: normalized.effortIndex,
     ...(normalized.firstInput ? { firstInput: normalized.firstInput } : {}),
+    ...(normalized.quoted ? {
+      quotedPreview: summarizeQuotedPreview(normalized.quoted),
+      firstInputRequired: false,
+    } : {}),
     submitToken,
   }));
 }
@@ -386,7 +434,10 @@ async function newSessionCard(ctx: ActionContext, row: Inbox, target: Target, m:
   const effortPick = defaultLevel ? efforts.indexOf(defaultLevel) + 1 : 0;
   const firstInput = (explicit >= 0 ? args.slice(1) : args).join(' ').trim();
   const pickedProject = projectPick >= 0 ? projects[projectPick] : undefined;
-  const branches = await loadProjectBranches(ctx, pickedProject?.id);
+  const [branches, quoted] = await Promise.all([
+    loadProjectBranches(ctx, pickedProject?.id),
+    m.parentId && ctx.feishu.readMessage ? ctx.feishu.readMessage(m.parentId, m.chatId).catch(() => undefined) : Promise.resolve(undefined),
+  ]);
   const workspaceMode = defaultWorkspaceModeFor(pickedProject, branches);
   const draftId = stableId('new-draft', row.id);
   const draft: NewSessionDraft = {
@@ -403,6 +454,7 @@ async function newSessionCard(ctx: ActionContext, row: Inbox, target: Target, m:
     effortIndex: effortPick,
     runtimeMode: ctx.config.defaults.runtimeMode,
     firstInput,
+    ...(quoted ? { quoted } : {}),
     rootId: m.rootId ?? '',
     draftId,
     ...(m.isPrivate ? { group: true as const } : {}),
@@ -479,10 +531,11 @@ async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<
       const incoming = JSON.parse(row.payload) as Incoming;
       reply(ctx, row, { chatId: incoming.chatId, rootId: incoming.rootId }, text + heldQueueNote(latest));
     } else {
+      const title = op.kind === 'create' ? (op.title || sessionTitle(op.firstInput)) : `侧聊：${op.question.slice(0, 30)}`;
       if (!exists) {
         if (op.kind === 'create') {
           await ctx.t3.create(
-            op.project, op.id, sessionTitle(op.firstInput), op.provider ?? ctx.config.defaults.provider,
+            op.project, op.id, title, op.provider ?? ctx.config.defaults.provider,
             stableId('create', op.id), op.model, op.effort,
             {
               runtimeMode: op.runtimeMode ?? ctx.config.defaults.runtimeMode,
@@ -493,7 +546,6 @@ async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<
           await ctx.t3.fork(op.threadId, op.id, stableId('fork', row.id));
         }
       }
-      const title = op.kind === 'create' ? sessionTitle(op.firstInput) : `侧聊：${op.question.slice(0, 30)}`;
       let bound = op.target;
       if (op.kind === 'create' && op.group && !ctx.store.binding(op.id)) {
         // A private chat cannot host a session; open a managed group for it.
@@ -501,8 +553,9 @@ async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<
         if (!ensured) throw new Error('group creation needs review');
         bound = { chatId: ensured.chatId };
       }
+      const createAttachments = op.kind === 'create' ? await uploadQuotedResources(ctx, op.quoted, op.id) : [];
       const submission = op.kind === 'create'
-        ? { commandId: stableId('create-send', op.id), messageId: stableId('create-message', op.id), text: op.firstInput, attachments: [] }
+        ? { commandId: stableId('create-send', op.id), messageId: stableId('create-message', op.id), text: op.firstInput, attachments: createAttachments }
         : { commandId: stableId('side-send', row.id), messageId: stableId('side-message', row.id), text: op.question, attachments: [] };
       ctx.store.transaction(() => {
         if (!ctx.store.binding(op.id)) ctx.store.bind(op.id, bound, title, op.createdAt);
@@ -613,10 +666,12 @@ async function createNewSession(ctx: ActionContext, row: Inbox, click: CardClick
     reply(ctx, row, { chatId: click.chatId, rootId: draft.rootId || undefined }, '当前位置已绑定会话，这张卡片已失效。');
     ctx.store.state(row.id, 'done'); return;
   }
-  if (!project || !firstInput) {
+  if (!project || (!firstInput && !draft.quoted)) {
     reply(ctx, row, { chatId: click.chatId, rootId: draft.rootId || undefined }, '请先选择项目并填写首轮输入后再提交。');
     ctx.store.state(row.id, 'ignored'); return;
   }
+  const titleSeed = firstInput || (draft.quoted?.text ? draft.quoted.text.split('\n')[0] ?? '' : '') || '引用任务';
+  const combinedFirstInput = combineQuotedText(firstInput, draft.quoted);
   // The draft ID keeps every submission of the same card on one thread ID, so
   // resubmitting or retrying a click reconciles instead of duplicating.
   await operation(ctx, row, {
@@ -624,7 +679,9 @@ async function createNewSession(ctx: ActionContext, row: Inbox, click: CardClick
     project: project.id,
     projectName: projectDisplayName(project),
     id: stableId('new', draft.draftId),
-    firstInput,
+    title: sessionTitle(titleSeed),
+    firstInput: combinedFirstInput,
+    ...(draft.quoted ? { quoted: draft.quoted } : {}),
     provider: model?.instanceId,
     model: model?.slug,
     effort,
@@ -831,7 +888,16 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
     }
     throw e;
   }
-  const submission: Submission = { commandId: stableId('command', row.id), messageId: stableId('message', row.id), text: text || '请查看附件。', attachments };
+  const shouldReadQuote = Boolean(m.parentId && ctx.feishu.readMessage && (!binding.root_id || m.parentId !== binding.root_id));
+  const quoted = shouldReadQuote ? await ctx.feishu.readMessage!(m.parentId!, m.chatId).catch(() => undefined) : undefined;
+  const quotedAttachments = await uploadQuotedResources(ctx, quoted, binding.thread_id);
+  const combinedText = combineQuotedText(text, quoted) || '请查看附件。';
+  const submission: Submission = {
+    commandId: stableId('command', row.id),
+    messageId: stableId('message', row.id),
+    text: combinedText,
+    attachments: [...quotedAttachments, ...attachments],
+  };
   ctx.store.prepare(row.id, binding.thread_id, submission);
   await dispatch(ctx, { ...row, thread_id: binding.thread_id }, submission);
 }

@@ -1369,3 +1369,25 @@ test('create passes runtimeMode and workspaceStrategy to launchThread and listLo
   assert.equal(branches[1]?.name, 'feat/work');
   assert.equal(branches[1]?.isCurrent, true);
 });
+
+test('projects scheduled task and webhook initial user prompts while keeping internal workflow scripts hidden', async t => {
+  const { client } = await mock(t, 3000, '0.1.15', {
+    runs: [
+      { id: 'run-sched', status: 'running', scheduledTaskId: 'task-1', userMessageId: 'msg-sched' },
+      { id: 'run-hook', status: 'completed', creationSource: 'webhook', userMessageId: 'msg-hook' },
+    ],
+    messages: [
+      { id: 'msg-sched', threadId: 'thread', role: 'user', runId: 'run-sched', createdAt: time, createdBy: 'system', creationSource: 'server', text: '每30分钟同步一次分支' },
+      { id: 'msg-hook', threadId: 'thread', role: 'user', runId: 'run-hook', createdAt: time, createdBy: 'system', creationSource: 'webhook', text: 'Webhook 触发构建检查' },
+      { id: 'msg-wf', threadId: 'thread', role: 'user', runId: 'run-sched', createdAt: time, createdBy: 'system', workflowScript: true, text: '内部脚本不应外泄' },
+    ],
+  });
+  const snap = await client.snapshot('thread');
+  const sched = snap.messages.find(m => m.id === 'msg-sched');
+  const hook = snap.messages.find(m => m.id === 'msg-hook');
+  assert.equal(sched?.text, '每30分钟同步一次分支');
+  assert.equal(sched?.inputSource, 'scheduled');
+  assert.equal(hook?.text, 'Webhook 触发构建检查');
+  assert.equal(hook?.inputSource, 'webhook');
+  assert.equal(snap.messages.find(m => m.id === 'msg-wf'), undefined, 'workflowScript messages must remain hidden');
+});

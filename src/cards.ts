@@ -496,7 +496,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
     }
     if (input) {
       const label = options.source || '用户消息';
-      const color = label.startsWith('侧聊回传') ? 'purple' : 'wathet';
+      const color = label.startsWith('侧聊回传') ? 'purple' : (label === '定时任务' || label === 'Webhook 触发') ? 'turquoise' : 'wathet';
       elements.push({ tag: 'markdown', content: `<text_tag color='${color}'>${safe(label)}</text_tag>`, margin: '0px' });
     }
     const hasAttachments = Boolean(options.topImages?.length || options.images?.length || options.files?.length || options.failedVisuals?.length);
@@ -659,6 +659,8 @@ export interface NewSessionPickerSpec {
   efforts: string[];
   effortIndex: number;
   firstInput?: string;
+  firstInputRequired?: boolean;
+  quotedPreview?: string;
   submitToken: string;
 }
 
@@ -765,14 +767,25 @@ export function newSessionPickerCard(spec: NewSessionPickerSpec): PlatformMessag
   } else {
     formFields.push(...runtimeField);
   }
+  if (spec.quotedPreview) {
+    formFields.push({
+      tag: 'markdown',
+      content: `<font color='grey'>📎 已附带引用消息：${footerText(spec.quotedPreview)}</font>`,
+      text_size: 'notation',
+      margin: '0px',
+    });
+  }
   formFields.push(markdown('**首轮输入**'));
   formFields.push({
     tag: 'input',
     name: 'firstInput',
     input_type: 'multiline_text',
-    required: true,
+    required: spec.firstInputRequired !== false,
     width: 'fill',
-    placeholder: { tag: 'plain_text', content: '发送给新会话的首轮任务' },
+    placeholder: {
+      tag: 'plain_text',
+      content: spec.quotedPreview ? '补充任务要求（留空则直接发送引用消息）' : '发送给新会话的首轮任务',
+    },
     ...(spec.firstInput ? { default_value: spec.firstInput } : {}),
     max_length: 1000,
     rows: 1,
