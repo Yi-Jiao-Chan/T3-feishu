@@ -291,3 +291,58 @@ test('staging keeps cot_streams.document lightweight and unchanged items stable'
   assert((JSON.parse(String(after[1]!.payload)) as CotItem).text==='more work');
   assert(!(metaDoc().includes('more work')),'appending an item still leaves the metadata lightweight');
 });
+
+test('mergeItems preserves relative order for sent items and prunes unsent removed message items', async t => {
+  const f = fixture(t);
+  const key = stableId('cot', 'thread', 'run');
+  const now = Date.now();
+  const ids = () => f.store.db.prepare('SELECT item_id FROM cot_items WHERE stream_key=? ORDER BY position')
+    .all(key).map(row => String(row.item_id));
+
+  // 先把 tool-1 和 msg-sent 真正发送到飞书，确认写入 confirmed。
+  f.doc.items = [
+    { id: 'tool-1', kind: 'tool', title: 'Tool 1', status: 'completed', timestamp: now },
+    { id: 'msg-sent', kind: 'reasoning', messageId: 'm-sent', text: '已发进度', complete: true, timestamp: now + 1 },
+  ];
+  f.delivery.stage(f.doc, f.target);
+  await f.delivery.flush();
+
+  // 再暂存一条 msg-unsent（尚未 flush 发给飞书）。
+  f.doc.items.push({ id: 'msg-unsent', kind: 'reasoning', messageId: 'm-unsent', text: '未发进度', complete: false, timestamp: now + 2 });
+  f.delivery.stage(f.doc, f.target);
+  assert.deepEqual(ids(), ['tool-1', 'msg-sent', 'msg-unsent']);
+
+  // 下次同步时两条消息均从 doc.items 移出（例如晋升为卡片），同时新增 tool-2。
+  f.doc.items = [
+    { id: 'tool-1', kind: 'tool', title: 'Tool 1', status: 'completed', timestamp: now },
+    { id: 'tool-2', kind: 'tool', title: 'Tool 2', status: 'completed', timestamp: now + 3 },
+  ];
+  f.delivery.stage(f.doc, f.target);
+  assert.deepEqual(
+    ids(),
+    ['tool-1', 'msg-sent', 'tool-2'],
+    '已发送的 msg-sent 应保留在 tool-1 之后而非倒置到 pos=0；未发送的 msg-unsent 应被剔除避免重复',
+  );
+});
+
+test('topic CoT waits for a pending mirrored desktop user card before creating while keeping rootId as origin', async t => {
+  const f = fixture(t);
+  const topicTarget = { chatId: 'oc_test', rootId: 'om_side_root' };
+  const userMessageId = 'desktop-followup';
+  const mirrorKey = `message:thread:${userMessageId}:0`;
+  const payload = { type: 'interactive', content: JSON.stringify({ text: '桌面侧聊续问' }) };
+  f.store.stage(mirrorKey, topicTarget, payload);
+  f.doc.userMessageId = userMessageId;
+  f.delivery.stage(f.doc, topicTarget);
+
+  // 用户消息镜像仍在 outbox 待发时，话题 CoT 与主聊一致先等待镜像落地，避免 CoT 跑在用户消息前面。
+  await f.delivery.flush();
+  assert.deepEqual(f.calls, [], '待发的用户消息镜像卡落地前，话题 CoT 不应抢跑创建');
+
+  // 用户消息镜像送达后，CoT 立刻创建并保持以 rootId 为飞书 reply_in_thread 锚点。
+  const hash = String(f.store.db.prepare('SELECT hash FROM outbox WHERE key=?').get(mirrorKey)!.hash);
+  f.store.delivered(mirrorKey, 'om_user_mirror', hash);
+  await f.delivery.flush();
+  assert.deepEqual(f.calls.map(c => c.phase), ['create', 'append'], '用户消息镜像送达后应立即创建并推送 CoT');
+  assert.deepEqual(f.origins, ['om_side_root'], '话题 CoT 的 origin_message_id 仍须绑定话题根消息 rootId');
+});

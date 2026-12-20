@@ -207,6 +207,8 @@ function parseBody(text:string):{source:string;blocks:Block[]} {
 export const MAX_CARD_REQUEST_BYTES=29_000;
 const PREVIEW_REQUEST_BYTES=16_000;
 const MAX_PAGES=4;
+// 飞书卡片 JSON 2.0 单卡最多允许 5 个原生 table 组件，超过会触发 230099 错误。
+const MAX_CARD_TABLES=5;
 export function paginateBody(text:string,measure:(elements:Json[],first:boolean)=>number,complete:boolean):{pages:Json[][];overflow:boolean} {
   // Each unit is one block, one code line, or one table row. Rendering any
   // contiguous range reconstructs its enclosing fence or table header.
@@ -239,7 +241,8 @@ export function paginateBody(text:string,measure:(elements:Json[],first:boolean)
     let low=start+1,high=total;
     while(low<=high){
       const end=Math.floor((low+high)/2),candidate=render(start,end);
-      if(candidate.length<=48&&measure(candidate,first)<=limit){
+      const tables=candidate.reduce((count,element)=>count+(element.tag==='table'?1:0),0);
+      if(candidate.length<=48&&tables<=MAX_CARD_TABLES&&measure(candidate,first)<=limit){
         best=candidate;
         low=end+1;
       }else high=end-1;

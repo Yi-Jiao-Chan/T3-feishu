@@ -217,6 +217,9 @@ export class Store {
     return this.db.prepare('SELECT * FROM groups WHERE thread_id=?').get(threadId) as unknown as {nonce:string;state:string;chat_id:string|null;created_at:string};
   }
   groupState(threadId: string, state: string, chatId?: string): void { this.db.prepare('UPDATE groups SET state=?,chat_id=COALESCE(?,chat_id) WHERE thread_id=?').run(state, chatId ?? null, threadId); }
+  managedGroupThread(chatId: string): string | undefined {
+    return (this.db.prepare('SELECT thread_id FROM groups WHERE chat_id=?').get(chatId) as { thread_id?: string } | undefined)?.thread_id;
+  }
   recordTurnUsage(threadId: string, turnId: string, usage: TokenUsage): void {
     const input = Math.max(0, Math.trunc(usage.inputTokens));
     const output = Math.max(0, Math.trunc(usage.outputTokens));

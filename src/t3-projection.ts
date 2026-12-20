@@ -1,5 +1,5 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
-import { replyPlacements } from './reply-timeline.js';
+import { isSubstantiveUpdate, replyPlacements } from './reply-timeline.js';
 import { clipPreview, publicToolText, toolPreview, toolSummaryTitle } from './tool-preview.js';
 import { selectProviderQuotaWindows, type ProviderUsageLimits } from './usage-limits.js';
 import { completedTurnUsages, effortOptionIds, runReplyMetadata, type RunStreamMetrics } from './t3-metrics.js';
@@ -38,6 +38,9 @@ const htmlRenderTool = /(?:^|[._:/-])html_render$/i;
 const offloadedImagePattern = /\[Resource offloaded to file:\/\/([^\]]+\.(?:png|jpe?g|webp))\]/i;
 // Pure housekeeping tools carry no user-visible progress; keep them out of CoT.
 const housekeepingTool = /(?:^|[._:/\s-])(?:watch_pull_request|unwatch_pull_request|link_pull_requests?|link_issue|t3_background_wait|taskstop|manage_task|t3_preview_close|preview_close|device_close|t3_thread_organize|toolsearch|todowrite|tasklist|taskget|taskoutput)$/i;
+const liveWaitTool = /(?:^|[._:/\s-])(?:schedule|t3_background_wait)$/i;
+const QUIESCENT_MS = 5_000;
+const LIVE_WAIT_QUIESCENT_MS = 2_000;
 
 export const providerNames: Record<string, string> = { antigravity: 'Agy', claudeAgent: 'Claude Code', codex: 'Codex' };
 const subagentStatuses = new Set<unknown>(['idle', 'pending', 'running', 'waiting', 'completed', 'failed', 'cancelled', 'interrupted']);
@@ -660,17 +663,56 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
   const subagents = projectSubagents(threadId, [...history.subagents, ...rows(projection.subagents)], credentials, providerLabels, modelLabels);
   const hasLiveSubagent = subagents.some(agent =>
     agent.status === 'pending' || agent.status === 'running' || agent.status === 'waiting');
-  // A finished message still waiting for placement must not swallow its
-  // mirror slot: with a live delegated agent, or once the message has stayed
-  // silent long enough, it belongs in the run's progress stream until the
-  // timeline reclassifies it as an answer.
+  const liveWaitRuns = new Set<string>();
+  for (const item of orderedItems) {
+    const runId = optional(item.runId);
+    if (runId && item.type === 'dynamic_tool' && activeToolStatuses.has(string(item.status)) && liveWaitTool.test(string(item.toolName))) {
+      liveWaitRuns.add(runId);
+    }
+  }
+  const nowMs = Date.now();
+  const messageActivityAt = (projected: Json, message: ChatMessage): number => {
+    const runMetrics = message.runId ? streamMetricsByRun.get(message.runId) : undefined;
+    const tracked = runMetrics?.itemLastTextChangeAt.get(`msg:${message.id}`)
+      ?? runMetrics?.itemLastTextChangeAt.get(`item:${string(projected.id)}`);
+    if (tracked !== undefined) return tracked;
+    const timestamps = [
+      Date.parse(message.createdAt),
+      Date.parse(string(projected.updatedAt)),
+      Date.parse(string(projected.startedAt)),
+    ].filter(Number.isFinite);
+    return timestamps.length ? Math.max(...timestamps) : nowMs;
+  };
+  const pendingWaitThreshold = (projected: Json): number => {
+    const runId = optional(projected.runId);
+    return hasLiveSubagent || (runId !== undefined && liveWaitRuns.has(runId))
+      ? LIVE_WAIT_QUIESCENT_MS
+      : QUIESCENT_MS;
+  };
+  const pendingSettled = (projected: Json, message: ChatMessage): boolean =>
+    (hasLiveSubagent && message.complete) ||
+    nowMs - messageActivityAt(projected, message) >= pendingWaitThreshold(projected);
+  // T3 的 Agy 适配层在进入定时/子代理等待期时不会主动关闭 assistant_message 的
+  // streaming 标志；按文本静止超时判定已说完的停顿期实质性汇报，直推阶段卡片。
+  for (const projected of orderedItems) {
+    if (projected.type !== 'assistant_message') continue;
+    const msgId = optional(projected.messageId);
+    if (!msgId || placements.get(msgId) !== 'pending') continue;
+    const message = messages.get(msgId);
+    if (!message || message.role !== 'assistant' || !message.text.trim()) continue;
+    if (isSubstantiveUpdate(message.text) && pendingSettled(projected, message)) {
+      message.interimCard = true;
+    }
+  }
+  // A pending message that is not promoted to an interim card escapes into CoT
+  // once its text stays quiescent (even if T3 keeps streaming=true during a wait)
+  // or immediately when already settled alongside a live delegated agent.
   const pendingAsProgress = (projected: Json): boolean => {
-    if (placements.get(string(projected.messageId)) !== 'pending') return false;
-    const message = messages.get(string(projected.messageId));
-    if (message?.role !== 'assistant' || !message.complete) return false;
-    if (hasLiveSubagent) return true;
-    const silentSince = Date.parse(message.createdAt) || Date.parse(string(projected.updatedAt) || string(projected.startedAt));
-    return Date.now() - silentSince >= 5000;
+    const msgId = string(projected.messageId);
+    if (placements.get(msgId) !== 'pending') return false;
+    const message = messages.get(msgId);
+    if (message?.role !== 'assistant' || message.interimCard || !message.text.trim()) return false;
+    return pendingSettled(projected, message);
   };
   const reasoning: Reasoning[] = [];
   const itemsByRun = new Map<string, CotItem[]>();
@@ -678,7 +720,8 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
   const pendingVisualsByRun = new Map<string, RenderedVisual[]>();
   const lastAnswerByRun = new Map<string, ChatMessage>();
   const isVisualHost = (msg: ChatMessage | undefined): msg is ChatMessage =>
-    Boolean(msg && msg.role === 'assistant' && msg.replyPlacement !== 'progress' && msg.replyPlacement !== 'pending');
+    Boolean(msg && msg.role === 'assistant' &&
+      ((msg.replyPlacement !== 'progress' && msg.replyPlacement !== 'pending') || msg.interimCard === true));
   for (const projected of orderedItems) {
     if (projected.type === 'assistant_message') {
       const msgId = optional(projected.messageId);

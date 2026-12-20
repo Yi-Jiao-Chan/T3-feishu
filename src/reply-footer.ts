@@ -245,6 +245,7 @@ export function replyFooter(
     context: resolvedContext,
     footerLayout,
   };
+  const isFinalEligible = message.replyPlacement !== 'progress' && message.replyPlacement !== 'pending';
   if (steer) {
     if (steer.reply?.id === message.id && metadata.mentionMessageId !== message.id &&
         message.createdAt >= ctx.store.meta('replySteerMentionsSince')! &&
@@ -253,7 +254,7 @@ export function replyFooter(
         inputId: steer.input.id, messageId: message.id, recipient: replyRecipient(ctx, binding, steer.input.id, managedGroup),
       }];
     }
-  } else if (!metadata.mentionMessageId && !metadata.steerMentions?.length && message.complete && run?.status === 'completed') {
+  } else if (isFinalEligible && !metadata.mentionMessageId && !metadata.steerMentions?.length && message.complete && run?.status === 'completed') {
     metadata.mentionMessageId = message.id;
     if (message.createdAt >= ctx.store.meta('replyMentionsSince')!) {
       metadata.mention = replyRecipient(ctx, binding, run.userMessageId, managedGroup);
@@ -261,7 +262,7 @@ export function replyFooter(
   }
   // Keep the original footer when T3 pages this run out of its live window.
   const encoded = JSON.stringify(metadata);
-  if (key && message.complete && encoded !== stored) ctx.store.setMeta(key, encoded);
+  if (key && isFinalEligible && message.complete && encoded !== stored) ctx.store.setMeta(key, encoded);
   const mention = metadata.mentionMessageId === message.id ? metadata.mention :
     metadata.steerMentions?.find(saved => saved.messageId === message.id)?.recipient;
   return {

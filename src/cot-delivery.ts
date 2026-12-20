@@ -72,6 +72,18 @@ export class CotDelivery {
     for(const entry of entries)upsert.run(streamKey,entry.item_id,entry.position,entry.payload,entry.hash);
   }
 
+  private pruneRemovedItems(streamKey: string, items: CotItem[]): number {
+    const keep=new Set(items.map(item=>item.id));
+    const current=this.store.db.prepare('SELECT item_id FROM cot_items WHERE stream_key=?').all(streamKey);
+    let removed=0;
+    const del=this.store.db.prepare('DELETE FROM cot_items WHERE stream_key=? AND item_id=?');
+    for(const entry of current){
+      const id=String(entry.item_id);
+      if(!keep.has(id)){del.run(streamKey,id);removed++;}
+    }
+    return removed;
+  }
+
   hasRun(threadId: string, runId: string): boolean {
     return Boolean(this.store.db.prepare('SELECT 1 FROM cot_streams WHERE key=?').get(stableId('cot',threadId,runId)));
   }
@@ -114,8 +126,32 @@ export class CotDelivery {
           const prior = items.get(item.id);
           return item.detailOmitted && prior && !prior.detailOmitted ? prior : item;
         });
-        const present = new Set(doc.items.map(item => item.id));
-        return [...old.items.filter(item => !present.has(item.id)), ...fresh];
+        const present = new Set(fresh.map(item => item.id));
+        // 尚未发往飞书且已从本轮 doc 移除的消息项（如刚暂存就晋升为卡片）直接剔除，
+        // 避免 CoT 与卡片双份重复；其余缺失旧项按原前驱锚点保序插回，不再粗暴前置到 pos=0。
+        const keptMissing = old.items.filter(item =>
+          !present.has(item.id) && (!item.messageId || Boolean(confirmed?.items['item:' + item.id])),
+        );
+        if (!keptMissing.length) return fresh;
+        const result = [...fresh];
+        const oldIndex = new Map(old.items.map((item, idx) => [item.id, idx]));
+        const inserted = new Set(present);
+        let headOffset = 0;
+        for (const missing of keptMissing) {
+          const pos = oldIndex.get(missing.id) ?? 0;
+          let anchorId: string | undefined;
+          for (let i = pos - 1; i >= 0; i--) {
+            const candidateId = old.items[i]!.id;
+            if (inserted.has(candidateId)) { anchorId = candidateId; break; }
+          }
+          if (anchorId) {
+            const idx = result.findIndex(item => item.id === anchorId);
+            if (idx >= 0) { result.splice(idx + 1, 0, missing); inserted.add(missing.id); continue; }
+          }
+          result.splice(headOffset++, 0, missing);
+          inserted.add(missing.id);
+        }
+        return result;
       };
       if(confirmed?.finished && ['ready','active','closed'].includes(previous.state)){
         // A confirmed terminal event freezes this segment, including during completion.
@@ -132,6 +168,7 @@ export class CotDelivery {
         const next=nextCotSegment(merged,confirmed,true);
         next.lastSteerMessageId=merged.steerMessageId;
         this.store.transaction(()=>{
+          this.pruneRemovedItems(key,merged.items);
           this.applyItems(key,this.diffItems(key,merged.items));
           this.store.db.prepare("UPDATE cot_streams SET state='ready',document=?,confirmed=?,message_id=NULL,cot_id=NULL,origin_id='' WHERE key=?")
             .run(JSON.stringify({...merged,items:[]}),JSON.stringify(next),key);
@@ -145,6 +182,7 @@ export class CotDelivery {
     // also considers whether any cot_items row was touched.
     const pending=this.diffItems(key,doc.items);
     this.store.transaction(()=>{
+      this.pruneRemovedItems(key,doc.items);
       this.applyItems(key,pending);
       this.store.db.prepare(`INSERT INTO cot_streams(key,thread_id,run_id,chat_id,root_id,document,created_at) VALUES(?,?,?,?,?,?,?)
         ON CONFLICT(key) DO UPDATE SET document=excluded.document,
@@ -166,22 +204,24 @@ export class CotDelivery {
   }
 
   private origin(row:Stream,doc:CotDocument):{id?:string;pending?:true}{
-    if(row.root_id||row.origin_id)return {id:row.root_id||row.origin_id};
+    if(row.origin_id)return {id:row.origin_id};
+    // 无论群级绑定还是话题绑定，只要该轮最新用户输入在同目标 outbox 中排队镜像，
+    // 都先等待用户消息卡片落地再开 CoT；话题绑定受飞书 reply_in_thread 限制最终仍锚定到 root_id。
     for(const messageId of [doc.steerMessageId,doc.userMessageId,doc.handoffMessageId]){
       if(!messageId)continue;
       const source=this.store.db.prepare("SELECT i.payload FROM origins o JOIN inbox i ON o.inbox_id=i.id WHERE o.message_id=? AND i.kind='message'").get(messageId);
       if(source){
         const incoming=JSON.parse(String(source.payload));
-        if(incoming.chatId===row.chat_id&&typeof incoming.id==='string'&&/^om_[\w-]+$/.test(incoming.id))return {id:incoming.id};
+        if(incoming.chatId===row.chat_id&&typeof incoming.id==='string'&&/^om_[\w-]+$/.test(incoming.id))return {id:row.root_id||incoming.id};
       }
       const mirror=this.store.db.prepare('SELECT chat_id,root_id,message_id,state,created_at FROM outbox WHERE key=?')
         .get(`message:${row.thread_id}:${messageId}:0`);
       if(mirror?.chat_id!==row.chat_id||mirror.root_id!==row.root_id)continue;
-      if(typeof mirror.message_id==='string')return {id:mirror.message_id};
+      if(typeof mirror.message_id==='string')return {id:row.root_id||mirror.message_id};
       if(['pending','unknown','sending'].includes(String(mirror.state))&&
           Date.now()-Date.parse(String(mirror.created_at))<ORIGIN_WAIT_MS)return {pending:true};
     }
-    return {};
+    return row.root_id?{id:row.root_id}:{};
   }
 
   async flush(): Promise<void> {

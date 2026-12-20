@@ -19,7 +19,7 @@
 | --- | --- | --- |
 | [src/bridge.ts](../src/bridge.ts) | 顶层协调器：启动协议检查与告警、配对鉴权、事件驱动增量与全量调度、`sync()` 编排、`stageBody()` 分页缓存与两阶段 `flush()` | `Bridge`, `decisionLabel`（re-export） |
 | [src/bridge-actions.ts](../src/bridge-actions.ts) | 处理全部飞书斜杠命令、普通用户输入转发、新建会话表单、审批/问答/队列点击回调与持久写操作恢复 | `ActionContext`, `decisionLabel`, `handleMessage`, `handleClick` |
-| [src/session-routing.ts](../src/session-routing.ts) | 会话范围白名单校验、自动发现主会话与桌面侧聊、共享建群幂等状态机 `ensureManagedGroup`、话题激活、只读子线程进展穿透与按 `runId`（单卡最多 8 项）分轮看板同步 | `SessionRoutingContext`, `managedGroupName`, `allowed`, `allowedBinding`, `topicRoute`, `activateTopic`, `ensureManagedGroup`, `discover`, `discoverDesktopSides`, `enrichSubagents`, `syncSubagents` |
+| [src/session-routing.ts](../src/session-routing.ts) | 会话范围白名单校验、自动发现主会话与桌面侧聊、共享建群幂等状态机 `ensureManagedGroup`、统一侧聊/子 Agent 父子路由、话题激活、只读子线程进展穿透与按 `runId`（单卡最多 8 项）分轮看板同步 | `SessionRoutingContext`, `managedGroupName`, `allowed`, `allowedBinding`, `topicRoute`, `recordSideChatRoute`, `parentBindingId`, `activateTopic`, `ensureManagedGroup`, `discover`, `discoverDesktopSides`, `enrichSubagents`, `syncSubagents` |
 | [src/reply-footer.ts](../src/reply-footer.ts) | 构建并持久化两行回复底栏（上下文覆盖、缓存命中/写缓存态、TTFT、tok/s、总耗时、额度倒计时），计算 steer 归属并在发送前执行 `@` 免打扰剥离 | `ReplyMetadata`, `ReplyFooter`, `ReplyFooterContext`, `steeredReplies`, `replyFooter`, `pendingReplyMention`, `applyReplyNotification` |
 | [src/media-sync.ts](../src/media-sync.ts) | 同步入站附件至 T3、出站附件与视觉预览（含 `realpathSync` 路径白名单校验和 HTML 截图降级）以及溢出全文 `T3-完整正文.md` 上传 | `MediaSyncContext`, `SyncedMessageMedia`, `uploadIncomingResources`, `syncMessageMedia`, `fullBodyFile` |
 
@@ -31,7 +31,7 @@
 | [src/t3-projection-cache.ts](../src/t3-projection-cache.ts) | 维护 64 条目 LRU 的 `#watchedThreads`/`#projections`/`#history` 缓存、WS 增量事件合并与断连/回滚/乱序失效 | `ThreadHistory`, `ProjectionCache` |
 | [src/t3-projection.ts](../src/t3-projection.ts) | 将原始投影与历史数据规范化为 `ThreadSnapshot`，处理 Agy/Claude/OpenCode 推理筛选与压缩、HTML 视觉挂载、CoT 组装、子 Agent 与请求映射及子线程活动提取 | `approvedDecisions`, `providerNames`, `effortDescriptor`, `toThread`, `toQueueRuns`, `extractSubagentActivity`, `buildThreadSnapshot` 等 |
 | [src/t3-metrics.ts](../src/t3-metrics.ts) | 追踪 WS 实时吐字事件（`STREAM_GAP_MS = 3500` ms 间隙剔除、512 run 容量上限），计算每轮 TTFT、单步/多步工具 tok/s、耗时与 token 用量 | `effortOptionIds`, `RunStreamMetrics`, `RunStreamTracker`, `completedTurnUsages`, `runReplyMetadata` |
-| [src/reply-timeline.ts](../src/reply-timeline.ts) | 按轮次时间线与 steering/问答边界判定 assistant 消息应归入独立正文卡还是 CoT 进度流 | `replyPlacements` |
+| [src/reply-timeline.ts](../src/reply-timeline.ts) | 按轮次时间线与 steering/问答边界判定 assistant 消息应归入独立正文卡还是 CoT 进度流，并提供停顿期实质性汇报识别 | `replyPlacements`, `isSubstantiveUpdate` |
 | [src/usage-limits.ts](../src/usage-limits.ts) | 解析 T3 返回的 provider 额度窗口，按引擎和模型池匹配对应窗口并格式化重置倒计时 | `ProviderUsageLimits`, `parseProviderUsageLimits`, `selectProviderQuotaWindows`, `formatQuotaReset` |
 
 ## 4. 飞书通道与协议适配
@@ -46,7 +46,7 @@
 | 模块 | 职责 | 核心导出 |
 | --- | --- | --- |
 | [src/cards.ts](../src/cards.ts) | 构建飞书 Card 2.0 交互卡片（正文、帮助、审批、问答、队列、新建会话、子 Agent 单卡与聚合看板）、邮箱脱敏与脱敏错误字段提取 | `card`, `helpCard`, `answeredCard`, `subagentCard`, `subagentBoardCard`, `finishedSubagentStatuses`, `maskEmails`, `feishuSendBody`, `splitText`, `errorCode`, `errorFields` 等 |
-| [src/message-body.ts](../src/message-body.ts) | 基于 `mdast` 解析 GFM Markdown，改写链接与图片引用、将适合的表格转为飞书原生表格，并按 29 KB 字节预算与 4 页上限分页（保留代码围栏与表头） | `safe`, `safeMarkdown`, `markdown`, `markdownBody`, `rewriteReferences`, `MAX_CARD_REQUEST_BYTES`, `paginateBody` |
+| [src/message-body.ts](../src/message-body.ts) | 基于 `mdast` 解析 GFM Markdown，改写链接与图片引用、将适合的表格转为飞书原生表格，并按 29 KB 字节预算、单卡最多 5 个原生表格与 4 页上限分页（保留代码围栏与表头） | `safe`, `safeMarkdown`, `markdown`, `markdownBody`, `rewriteReferences`, `MAX_CARD_REQUEST_BYTES`, `paginateBody` |
 | [src/tool-preview.ts](../src/tool-preview.ts) | 线性时间凭据与控制字符脱敏、支持头部/尾部优先的码点截断、以及各类型工具的中文可读摘要标题生成 | `clipPreview`, `publicToolText`, `toolPreview`, `toolSummaryTitle` |
 | [src/cot-tool-content.ts](../src/cot-tool-content.ts) | 在飞书单事件 4,096 字节上限内二分平衡工具调用输入与输出的展示长度 | `toolContent` |
 | [src/cot.ts](../src/cot.ts) | 飞书原生 CoT 事件流规划器：将 `CotDocument` 编译为事件批次（每批最多 50 事件），在接近 900/1000 事件上限时执行收尾翻段与游标推进 | `CotState`, `CotBatch`, `planCot`, `closeCotSegment`, `nextCotSegment` |

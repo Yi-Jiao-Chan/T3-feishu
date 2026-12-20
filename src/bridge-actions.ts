@@ -25,7 +25,7 @@ import {
   type WorkspaceStrategy,
 } from './types.js';
 import { uploadIncomingResources } from './media-sync.js';
-import { activateTopic, allowed, allowedBinding, enrichSubagents, ensureManagedGroup } from './session-routing.js';
+import { activateTopic, allowed, allowedBinding, enrichSubagents, ensureManagedGroup, recordSideChatRoute } from './session-routing.js';
 
 const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'agents', 'stop', 'answer', 'btw', 'side']);
 
@@ -559,6 +559,9 @@ async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<
         : { commandId: stableId('side-send', row.id), messageId: stableId('side-message', row.id), text: op.question, attachments: [] };
       ctx.store.transaction(() => {
         if (!ctx.store.binding(op.id)) ctx.store.bind(op.id, bound, title, op.createdAt);
+        if (op.kind === 'side') {
+          recordSideChatRoute(ctx.store, { threadId: op.id, parentId: op.threadId, title, cutoff: op.createdAt });
+        }
         if (op.kind === 'create' && op.draftId) {
           // Retire the picker form so it cannot be submitted again.
           const summaryLines = [

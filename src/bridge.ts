@@ -8,7 +8,7 @@ import { QueueFeedback } from './queue.js';
 import { FeishuRateLimitError, type T3Port, type FeishuPort, type Incoming, type CardClick, type ThreadInfo, type ThreadSnapshot, type QueueAction, type Target, type Json } from './types.js';
 import { applyReplyNotification, pendingReplyMention, replyFooter, steeredReplies, type ReplyFooter } from './reply-footer.js';
 import { fullBodyFile, syncMessageMedia } from './media-sync.js';
-import { activateTopic, allowedBinding, desktopSideKey, discover, discoverDesktopSides, enrichSubagents, managedGroupName, managedTopicKey, syncSubagents, topicRoute } from './session-routing.js';
+import { activateTopic, allowedBinding, desktopSideKey, discover, discoverDesktopSides, enrichSubagents, managedGroupName, managedTopicKey, parentBindingId, syncSubagents, topicRoute } from './session-routing.js';
 import { decisionLabel, handleClick, handleMessage, type ActionContext } from './bridge-actions.js';
 
 export { decisionLabel } from './bridge-actions.js';
@@ -30,6 +30,7 @@ export class Bridge {
   private readonly activeBindings = new Set<string>();
   private readonly bodyStageCache = new Map<string, string>();
   private readonly lastSnapshots = new Map<string, ThreadSnapshot>();
+  private readonly missingThreadBackoff = new Map<string, { until: number; failures: number }>();
   private fullSyncNeeded = false;
   private shellWake = false;
   private inboxWake = false;
@@ -349,14 +350,18 @@ export class Bridge {
     const getThreads = async () => threads;
     for (const row of this.store.pending()) await this.processInboxRow(row, getThreads);
     await discoverDesktopSides(this.ctx, threads);
-    // 已归档会话不会再变化：连同以其为父会话的子任务绑定一起跳过；
+    // 已归档会话不会再变化：连同以其为父会话的子任务与侧聊绑定一起跳过；
     // 定时兜底对账同时跳过已 settled 且当前非活跃的旧会话，若重新活跃仍由 onChange(threadId) 唤醒。
     const archivedIds = new Set(threads.filter(value => value.archived).map(value => value.id));
     const settledIds = skipSettled ? new Set(threads.filter(value => value.settled).map(value => value.id)) : undefined;
+    const now = Date.now();
     const bindings = this.store.bindings().filter(binding => {
-      if (archivedIds.has(binding.thread_id) || (binding.subagent_parent_id && archivedIds.has(binding.subagent_parent_id))) return false;
+      const parentId = parentBindingId(this.store, binding);
+      if (archivedIds.has(binding.thread_id) || (parentId && archivedIds.has(parentId))) return false;
       if (settledIds && !this.activeBindings.has(binding.thread_id) &&
         (settledIds.has(binding.thread_id) || (binding.subagent_parent_id && settledIds.has(binding.subagent_parent_id)))) return false;
+      const backoff = this.missingThreadBackoff.get(binding.thread_id);
+      if (backoff && now < backoff.until) return false;
       return true;
     });
     await this.syncBindings(bindings);
@@ -384,7 +389,7 @@ export class Bridge {
     for (const threadId of dirty) {
       const binding = this.store.binding(threadId);
       if (!binding) { this.activeBindings.delete(threadId); continue; }
-      try { await this.sync(binding); } catch (e) { this.log('sync.deferred', { kind: errorCode(e), thread: threadId, detail: String((e as Error)?.message ?? '').slice(0, 160) }); }
+      try { await this.sync(binding); } catch (e) { this.handleSyncError(binding.thread_id, e); }
     }
     await this.flush();
     this.store.setMeta('lastSuccessfulPoll', new Date().toISOString());
@@ -395,10 +400,21 @@ export class Bridge {
     const worker = async (): Promise<void> => {
       while (cursor < bindings.length) {
         const binding = bindings[cursor++]!;
-        try { await this.sync(binding); } catch (e) { this.log('sync.deferred', { kind: errorCode(e), thread: binding.thread_id, detail: String((e as Error)?.message ?? '').slice(0, 160) }); }
+        try { await this.sync(binding); } catch (e) { this.handleSyncError(binding.thread_id, e); }
       }
     };
     await Promise.all(Array.from({ length: Math.min(6, bindings.length) }, () => worker()));
+  }
+  private handleSyncError(threadId: string, error: unknown): void {
+    const detail = String((error as Error)?.message ?? '').slice(0, 160);
+    if (/\bHTTP 404\b/.test(detail)) {
+      const prior = this.missingThreadBackoff.get(threadId);
+      const failures = (prior?.failures ?? 0) + 1;
+      const delayMs = Math.min(3_600_000, 300_000 * (1 << Math.min(failures - 1, 4)));
+      this.missingThreadBackoff.set(threadId, { until: Date.now() + delayMs, failures });
+      this.activeBindings.delete(threadId);
+    }
+    this.log('sync.deferred', { kind: errorCode(error), thread: threadId, detail });
   }
   private async isTopicGroup(chatId: string): Promise<boolean> {
     if (!this.topicGroups.has(chatId)) {
@@ -409,6 +425,7 @@ export class Bridge {
   }
   private async sync(binding: Binding): Promise<ThreadSnapshot> {
     const snapshot = await this.t3.snapshot(binding.thread_id);
+    this.missingThreadBackoff.delete(binding.thread_id);
     if (!allowedBinding(this.config, this.store, binding, snapshot.thread)) { this.activeBindings.delete(binding.thread_id); return snapshot; }
     for (const entry of snapshot.completedTurnUsages ?? []) {
       this.store.recordTurnUsage(binding.thread_id, entry.turnId, entry.usage);
@@ -467,23 +484,28 @@ export class Bridge {
     const pastProgress = new Map<string, Set<string>>();
     for (const message of snapshot.messages) {
       if (message.role !== 'assistant' || message.createdAt < binding.cutoff) continue;
+      const alreadyMirrored = Boolean(existingMirror.get(`message:${binding.thread_id}:${message.id}:0`));
       if (message.replyPlacement === 'progress') {
-        commentary.add(message.id);
+        if (!alreadyMirrored) commentary.add(message.id);
       } else if (message.replyPlacement !== 'answer' && message.replyPlacement !== 'pending' && message.runId && !commentary.has(message.id)) {
         // A steering boundary can infer an answer from prior progress. Keep
         // the recorded CoT placement unless T3 confirms an actual answer.
-        let ids = pastProgress.get(message.runId);
-        if (!ids) {
-          ids = this.cot.progressMessageIds(binding.thread_id, message.runId);
-          pastProgress.set(message.runId, ids);
+        if (!alreadyMirrored) {
+          let ids = pastProgress.get(message.runId);
+          if (!ids) {
+            ids = this.cot.progressMessageIds(binding.thread_id, message.runId);
+            pastProgress.set(message.runId, ids);
+          }
+          if (ids.has(message.id)) commentary.add(message.id);
         }
-        if (ids.has(message.id)) commentary.add(message.id);
       }
     }
-    const group = this.store.db.prepare('SELECT chat_id FROM groups WHERE thread_id=?').get(binding.thread_id);
-    const managedGroup = !binding.root_id && group?.chat_id === binding.chat_id;
+    const managedGroupOwner = this.store.managedGroupThread(binding.chat_id);
+    const ownsManagedGroup = !binding.root_id && managedGroupOwner === binding.thread_id;
+    // 托管群内的主聊与侧聊在桌面端提问回复完成时统一 @owner；子 Agent 话题仍仅在飞书主动发言时提醒。
+    const managedGroup = Boolean(managedGroupOwner) && !binding.subagent_parent_id;
     const groupName = managedGroupName(snapshot.thread);
-    if (managedGroup && groupName !== binding.title) {
+    if (ownsManagedGroup && groupName !== binding.title) {
       try { await this.feishu.renameGroup(binding.chat_id, groupName); this.store.title(binding.thread_id, groupName); } catch (e) { this.log('rename.deferred', errorFields(e)); }
     }
     for (const thought of snapshot.reasoning ?? []) {
@@ -507,7 +529,11 @@ export class Bridge {
       if (message.createdAt < binding.cutoff || this.store.isOrigin(message.id)) continue;
       const key = `message:${binding.thread_id}:${message.id}`;
       const old = existingMirror.get(`${key}:0`)?.created_at;
-      const willStageBody = message.id !== rootInputId && !commentary.has(message.id) && !(message.replyPlacement === 'pending' && !old);
+      const interim = !this.store.isOrigin(message.id) && message.role === 'assistant' &&
+        ((message.interimCard === true && message.replyPlacement === 'pending') ||
+          (message.replyPlacement === 'progress' && Boolean(old)));
+      const willStageBody = message.id !== rootInputId && !commentary.has(message.id) &&
+        (!(message.replyPlacement === 'pending' && !old) || message.interimCard === true);
       const legacyLayout = typeof old === 'string' && old < bodyLayoutSince;
       const embedInCard = willStageBody && !legacyLayout;
       const { topImages, cardImages, cardFiles, failedVisuals, deferredOutbox } = await syncMessageMedia(this.ctx, binding, target, message, embedInCard);
@@ -517,7 +543,8 @@ export class Bridge {
         const inputLabel = message.sideChatHandoff ? '侧聊回传' : message.inputSource === 'webhook' ? 'Webhook 触发' : message.inputSource === 'scheduled' ? '定时任务' : '用户消息';
         const footer = input ? { source: inputLabel, mention: undefined } : replyFooter(this.ctx, binding, message, run, managedGroup, run && steered.get(run.id));
         if (footer.mention) footer.mention = pendingReplyMention(this.store, `${key}:0`, footer.mention, run?.completedAt);
-        const label = input ? '用户消息' : message.complete ? 'T3 回复' : 'T3 正在回复';
+        const label = input ? '用户消息' : interim ? '阶段进展' : message.complete ? 'T3 回复' : 'T3 正在回复';
+        const bodyComplete = Boolean(input || message.complete || interim);
         const cotKey = !input && message.runId ? cotKeys.get(message.runId) : undefined;
         if (legacyLayout) {
           // Existing outbox indices keep their original 6,000-character boundaries.
@@ -525,14 +552,14 @@ export class Bridge {
           for (let i = 0; i < parts.length; i++) this.store.stage(`${key}:${i}`, target,
             card(label, parts[i]!, [], undefined, { ...footer, mention: i === 0 ? footer.mention : undefined }), cotKey);
         } else {
-          // 已完成且已投递过的正文，内容、附件和 footer 未变时跳过重复的分页、
-          // Markdown AST 解析与字节测量；有变化则重算并刷新签名缓存。
+          // 已完成或已静止发卡且未变更的正文，跳过重复的分页、Markdown AST 解析与字节测量；
+          // 内容、标签、附件或 footer 变化时重算并刷新签名缓存。
           const bodyAttachments = topImages.length || cardImages.length || cardFiles.length || failedVisuals.length
             ? { topImages, images: cardImages, files: cardFiles, failedVisuals, filesInThread: !target.rootId } : undefined;
-          const stable = Boolean(input || message.complete) && Boolean(existingMirror.get(`${key}:0`));
+          const stable = bodyComplete && Boolean(existingMirror.get(`${key}:0`));
           const sig = stable ? stableId('body-stage', JSON.stringify([message.text, label, footer, cotKey ?? '', bodyAttachments ?? null])) : undefined;
           if (sig === undefined || this.bodyStageCache.get(key) !== sig) {
-            await this.stageBody(key, target, message.text, Boolean(input || message.complete), label, footer, cotKey, bodyAttachments);
+            await this.stageBody(key, target, message.text, bodyComplete, label, footer, cotKey, bodyAttachments);
             if (sig !== undefined) this.rememberBodyStage(key, sig);
           }
         }

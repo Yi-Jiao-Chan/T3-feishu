@@ -16,6 +16,7 @@ export const effortOptionIds = new Set(['effort', 'thought_level', 'variant']);
 export interface RunStreamMetrics {
   firstOutputAt?: number;
   itemTextLengths: Map<string, number>;
+  itemLastTextChangeAt: Map<string, number>;
   lastDeltaAt?: number;
   activeStreamMs: number;
   lastPhaseLastDeltaAt?: number;
@@ -246,7 +247,7 @@ export class RunStreamTracker {
     if (!runId) return;
     let metrics = this.#metrics.get(runId);
     if (!metrics) {
-      metrics = { itemTextLengths: new Map(), activeStreamMs: 0, lastPhaseStreamMs: 0 };
+      metrics = { itemTextLengths: new Map(), itemLastTextChangeAt: new Map(), activeStreamMs: 0, lastPhaseStreamMs: 0 };
       this.#metrics.set(runId, metrics);
       if (this.#metrics.size > 512) {
         const oldest = this.#metrics.keys().next().value;
@@ -278,6 +279,11 @@ export class RunStreamTracker {
     const prevLen = metrics.itemTextLengths.get(key) ?? 0;
     if (textLen > prevLen) {
       metrics.itemTextLengths.set(key, textLen);
+      metrics.itemLastTextChangeAt.set(key, now);
+      if (isTurnItem && payload.type === 'assistant_message') {
+        const messageId = optional(payload.messageId);
+        if (messageId) metrics.itemLastTextChangeAt.set(`msg:${messageId}`, now);
+      }
       if (metrics.lastDeltaAt !== undefined) {
         const dt = now - metrics.lastDeltaAt;
         if (dt > 0 && dt <= STREAM_GAP_MS) metrics.activeStreamMs += dt;

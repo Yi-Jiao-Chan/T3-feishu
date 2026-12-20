@@ -70,6 +70,15 @@ export function topicRoute(store: Store, key: string): TopicRoute | undefined {
   return raw ? JSON.parse(raw) as TopicRoute : undefined;
 }
 
+export function recordSideChatRoute(store: Store, route: TopicRoute): void {
+  store.setMeta(`route:${desktopSideKey(route.threadId)}`, JSON.stringify(route));
+}
+
+export function parentBindingId(store: Store, binding: Binding): string | undefined {
+  if (binding.subagent_parent_id) return binding.subagent_parent_id;
+  return binding.root_id ? topicRoute(store, desktopSideKey(binding.thread_id))?.parentId : undefined;
+}
+
 export function allowedBinding(config: Config, store: Store, binding: Binding, thread: ThreadInfo): boolean {
   if (!allowed(config, thread)) return false;
   const subagentParent = binding.subagent_parent_id;
@@ -148,10 +157,10 @@ export async function discoverDesktopSides(ctx: SessionRoutingContext, threads: 
       if (!input) continue;
       const body = input.text.trim();
       const inRoot = Boolean(body && body.length <= 1200);
-      ctx.store.setMeta(`route:${key}`, JSON.stringify({
+      recordSideChatRoute(ctx.store, {
         threadId: child.id, parentId: parent.thread_id, title: child.title, cutoff: child.createdAt,
         rootInputId: inRoot ? input.id : undefined,
-      } satisfies TopicRoute));
+      });
       ctx.store.stage(key, { chatId: parent.chat_id }, card('T3 侧聊', inRoot ? body : child.title.slice(0, 200) || '在此话题继续侧聊。'));
     } catch (e) { ctx.log('side.discovery.deferred', { kind: errorCode(e) }); }
   }

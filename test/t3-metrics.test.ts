@@ -155,3 +155,43 @@ test('runReplyMetadata falls back to estimated assistant text tokens/s for multi
   assert.ok(meta.turnMetrics.tokensPerSec > 5 && meta.turnMetrics.tokensPerSec < 50,
     `estimated tokensPerSec (${meta.turnMetrics.tokensPerSec}) should reflect final text rather than aggregate tool output tokens`);
 });
+
+test('RunStreamTracker records itemLastTextChangeAt only when text length grows', t => {
+  const t0 = 1_700_000_000_000;
+  t.mock.timers.enable({ apis: ['Date'], now: t0 });
+  const tracker = new RunStreamTracker();
+  tracker.record('turn-item.updated', {
+    id: 'item-1',
+    runId: 'run-1',
+    type: 'assistant_message',
+    messageId: 'msg-1',
+    text: '第一阶段',
+    streaming: true,
+  });
+  const first = tracker.metrics.get('run-1');
+  assert.equal(first?.itemLastTextChangeAt.get('item:item-1'), t0);
+  assert.equal(first?.itemLastTextChangeAt.get('msg:msg-1'), t0);
+
+  // 相同长度的重复事件不得刷新静止计时起点
+  t.mock.timers.tick(4_000);
+  tracker.record('turn-item.updated', {
+    id: 'item-1',
+    runId: 'run-1',
+    type: 'assistant_message',
+    messageId: 'msg-1',
+    text: '第一阶段',
+    streaming: true,
+  });
+  assert.equal(first?.itemLastTextChangeAt.get('msg:msg-1'), t0);
+
+  // 文本继续增长时刷新时间戳
+  t.mock.timers.tick(2_000);
+  tracker.record('message.updated', {
+    id: 'msg-1',
+    runId: 'run-1',
+    role: 'assistant',
+    text: '第一阶段已完成，继续推进',
+    streaming: true,
+  });
+  assert.equal(first?.itemLastTextChangeAt.get('msg:msg-1'), t0 + 6_000);
+});

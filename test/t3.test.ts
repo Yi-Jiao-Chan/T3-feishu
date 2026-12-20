@@ -1391,3 +1391,66 @@ test('projects scheduled task and webhook initial user prompts while keeping int
   assert.equal(hook?.inputSource, 'webhook');
   assert.equal(snap.messages.find(m => m.id === 'msg-wf'), undefined, 'workflowScript messages must remain hidden');
 });
+
+test('releases quiescent streaming Agy pending updates to CoT or interimCard without waiting for streaming=false', async t => {
+  const staleAt = new Date(Date.now() - 8_000).toISOString();
+  const waitAt = new Date(Date.now() - 3_000).toISOString();
+  const freshAt = new Date().toISOString();
+  const base = { threadId: 'thread', runId: 'agy-run', status: 'running', streaming: true };
+
+  // 1. 仍在流式吐字（<2s）的播报不应提前放行
+  const { client: liveClient } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [{ id: 'agy-pt', driver: 'antigravity' }],
+    runs: [{ id: 'agy-run', status: 'running', providerThreadId: 'agy-pt' }],
+    messages: [{ id: 'm-fresh', threadId: 'thread', runId: 'agy-run', role: 'assistant', text: '阶段排查结论：\n\n- 发现问题一\n- 发现问题二', createdAt: freshAt, streaming: true }],
+    turnItems: [{ ...base, id: 'item-fresh', type: 'assistant_message', messageId: 'm-fresh', startedAt: freshAt, updatedAt: freshAt, ordinal: 1 }],
+  });
+  const liveSnap = await liveClient.snapshot('thread');
+  assert.equal(liveSnap.messages.find(m => m.id === 'm-fresh')?.interimCard, undefined, '刚产出的流式播报不应提前发卡');
+  assert.deepEqual(liveSnap.cotRuns?.[0]?.items, [], '刚产出的流式播报不应提前进 CoT');
+
+  // 2. 挂载了活跃 schedule 定时器且静止 >=2s 的短状态提示，即便 streaming=true 也立刻进 CoT
+  const { client: waitClient } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [{ id: 'agy-pt', driver: 'antigravity' }],
+    runs: [{ id: 'agy-run', status: 'running', providerThreadId: 'agy-pt' }],
+    messages: [{ id: 'm-short', threadId: 'thread', runId: 'agy-run', role: 'assistant', text: '已设好 10 分钟定时唤醒，届时复查进度。', createdAt: waitAt, streaming: true }],
+    turnItems: [
+      { threadId: 'thread', runId: 'agy-run', id: 'sched-1', type: 'dynamic_tool', toolName: 'Run schedule', status: 'running', startedAt: waitAt, updatedAt: waitAt, ordinal: 1 },
+      { ...base, id: 'item-short', type: 'assistant_message', messageId: 'm-short', startedAt: waitAt, updatedAt: waitAt, ordinal: 2 },
+    ],
+  });
+  const waitSnap = await waitClient.snapshot('thread');
+  const shortMsg = waitSnap.messages.find(m => m.id === 'm-short');
+  assert.equal(shortMsg?.complete, false, '消息本身仍保留 T3 原始 complete=false 状态');
+  assert.equal(shortMsg?.interimCard, undefined, '短状态提示不发独立卡片');
+  assert.equal(waitSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-short'), true, '短状态提示在静止 >=2s 后即便 streaming=true 也应进入 CoT');
+
+  // 3. 静止 >=5s 的实质性阶段汇报，即便 streaming=true 也标为 interimCard 且不重复进 CoT，并能挂载前置可视化
+  const { client: reportClient } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [{ id: 'agy-pt', driver: 'antigravity' }],
+    runs: [{ id: 'agy-run', status: 'running', providerThreadId: 'agy-pt' }],
+    messages: [{ id: 'm-report', threadId: 'thread', runId: 'agy-run', role: 'assistant', text: '### 阶段性取证结论\n\n- 根因 A：T3 未及时关闭 streaming\n- 根因 B：门控误拦', createdAt: staleAt, streaming: true }],
+    turnItems: [
+      { threadId: 'thread', runId: 'agy-run', id: 'rend-1', type: 'dynamic_tool', toolName: 't3-code.html_render', status: 'completed', output: JSON.stringify({ htmlRender: { attachmentId: 'att-interim', title: '阶段对比图' } }), startedAt: staleAt, updatedAt: staleAt, ordinal: 1 },
+      { ...base, id: 'item-report', type: 'assistant_message', messageId: 'm-report', startedAt: staleAt, updatedAt: staleAt, ordinal: 2 },
+    ],
+  });
+  const reportSnap = await reportClient.snapshot('thread');
+  const reportMsg = reportSnap.messages.find(m => m.id === 'm-report');
+  assert.equal(reportMsg?.replyPlacement, 'pending', '时间线仍保持 pending');
+  assert.equal(reportMsg?.interimCard, true, '静止的实质性汇报应标为 interimCard');
+  assert.equal(reportMsg?.renderedVisuals?.[0]?.htmlAttachmentId, 'att-interim', 'interimCard 应直接挂载前置可视化预览');
+  assert.equal(reportSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-report'), false, '已标 interimCard 的消息不得再重复写入 CoT');
+
+  // 4. 活跃子代理并存且实质性阶段汇报已 complete=true 时，立即走 interimCard 而非先漏进 CoT 再转卡片
+  const { client: subClient } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [{ id: 'agy-pt', driver: 'antigravity' }],
+    runs: [{ id: 'agy-run', status: 'running', providerThreadId: 'agy-pt' }],
+    subagents: [{ id: 'sub-1', threadId: 'thread', childThreadId: 'child-1', status: 'running', createdAt: freshAt, updatedAt: freshAt }],
+    messages: [{ id: 'm-sub-report', threadId: 'thread', runId: 'agy-run', role: 'assistant', text: '### 阶段性汇报\n\n- 子代理已派发\n- 关键指标正常', createdAt: freshAt, streaming: false }],
+    turnItems: [{ threadId: 'thread', runId: 'agy-run', id: 'item-sub-report', type: 'assistant_message', messageId: 'm-sub-report', status: 'completed', streaming: false, startedAt: freshAt, updatedAt: freshAt, ordinal: 1 }],
+  });
+  const subSnap = await subClient.snapshot('thread');
+  assert.equal(subSnap.messages.find(m => m.id === 'm-sub-report')?.interimCard, true, '活跃子代理下已落盘的实质性汇报应直接标为 interimCard');
+  assert.equal(subSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-sub-report'), false, '直接标为 interimCard 后不得同时进入 CoT');
+});

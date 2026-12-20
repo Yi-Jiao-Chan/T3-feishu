@@ -571,3 +571,31 @@ test('newSessionPickerCard renders plan B two-column layout and card() supports 
   assert.equal(btn.type, 'primary');
   assert.deepEqual(btn.behaviors, [{ type: 'open_url', default_url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_123' }]);
 });
+
+test('paginateBody caps native table components at 5 per card and card() renders interim progress badge', () => {
+  const table = (idx: number) => [
+    `### 表格 ${idx}`,
+    '| 列1 | 列2 | 列3 | 列4 |',
+    '| --- | --- | --- | --- |',
+    `| a${idx} | b${idx} | c${idx} | d${idx} |`,
+  ].join('\n');
+  const source = Array.from({ length: 7 }, (_, i) => table(i + 1)).join('\n\n');
+  const { pages, overflow } = paginateBody(source, requestBytes, true);
+  assert.equal(overflow, false, '7 个小表格应在 2 页内完成分页而不溢出');
+  assert.equal(pages.length, 2, '7 个原生表格应自动拆分为 2 张卡片');
+  for (const [pageIdx, page] of pages.entries()) {
+    const count = page.filter(el => el.tag === 'table').length;
+    assert(count <= 5, `第 ${pageIdx + 1} 页包含 ${count} 个原生 table，超出飞书单卡上限 5`);
+  }
+  assert.equal(pages[0]!.filter(el => el.tag === 'table').length, 5);
+  assert.equal(pages[1]!.filter(el => el.tag === 'table').length, 2);
+
+  const interim = JSON.parse(card('阶段进展', '阶段性结论正文', [], undefined, {
+    footerLayout: { identity: 'Agy · Gemini 4 Neon', perf: [] },
+  }).content);
+  assert.equal(interim.config.width_mode, 'default', '阶段进展卡片沿用正文宽卡模式');
+  assert(
+    interim.body.elements.some((el: { content?: string }) => String(el.content ?? '').includes("<text_tag color='turquoise'>阶段进展</text_tag>")),
+    '阶段进展卡片应在底栏展示阶段进展标签',
+  );
+});
