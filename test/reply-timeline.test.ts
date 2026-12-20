@@ -116,3 +116,20 @@ test('demotes unclassified Agy messages after real tools but keeps schedule wait
   assert.equal(isSubstantiveUpdate('独立评审已完成，发现两处根因：\n\n- 根因一：事件流未关闭\n- 根因二：门控阻塞'), true, '含多段/列表的实质阶段汇报应判为 substantive');
   assert.equal(isSubstantiveUpdate('### 阶段结论\n已定位主要退化来源。'), true, '含 Markdown 标题的阶段汇报应判为 substantive');
 });
+
+test('demotes unclassified Claude/Codex messages once real tools follow and ignores TodoWrite housekeeping', () => {
+  const f = feed();
+  f.add('mid-claude', 'assistant', '### 排查思路\n\n- 先检查配置初始化顺序\n- 再运行全量单测定位失败用例');
+  assert.equal(f.place('running', false)['mid-claude'], 'pending', '无后续工具时保持 pending');
+  f.work('dynamic_tool', { toolName: 'TodoWrite' });
+  assert.equal(f.place('running', false)['mid-claude'], 'pending', 'TodoWrite 属于 housekeeping，不算新工作');
+  f.work('command_execution');
+  assert.equal(f.place('running', false)['mid-claude'], 'progress', '即使 deferFinal=false，phase 未定义且后跟实质工具也应立刻归入 progress');
+
+  // 整轮结束时：实质结论后紧跟 TodoWrite + 简短收尾，前置实质结论仍保留为 answer
+  const g = feed();
+  g.add('report', 'assistant', '排查已完成，两处配置冲突已全部修正并验证通过。'.repeat(9));
+  g.work('dynamic_tool', { toolName: 'TodoWrite' });
+  g.add('done', 'assistant', '已完成。');
+  assert.deepEqual(g.place('completed', false), { report: 'answer', done: 'answer' });
+});

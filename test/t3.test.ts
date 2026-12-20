@@ -1454,3 +1454,54 @@ test('releases quiescent streaming Agy pending updates to CoT or interimCard wit
   assert.equal(subSnap.messages.find(m => m.id === 'm-sub-report')?.interimCard, true, '活跃子代理下已落盘的实质性汇报应直接标为 interimCard');
   assert.equal(subSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-sub-report'), false, '直接标为 interimCard 后不得同时进入 CoT');
 });
+
+test('redacts secrets in Codex reasoning, formats GPT/Codex subagent slugs, and maps claude alias', async t => {
+  const { client, requests } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [{ id: 'codex-pt', driver: 'codex' }],
+    runs: [{ id: 'codex-run', status: 'running', providerThreadId: 'codex-pt' }],
+    turnItems: [{
+      threadId: 'thread',
+      runId: 'codex-run',
+      id: 'codex-reason',
+      type: 'reasoning',
+      text: `Checking curl with Bearer sk-secret1234567890 and ${token}`,
+      streaming: false,
+      startedAt: time,
+      updatedAt: time,
+      ordinal: 1,
+    }],
+    subagents: [
+      {
+        id: 'sub-gpt',
+        threadId: 'thread',
+        origin: 'app_owned',
+        title: 'Codex worker',
+        driver: 'codex',
+        providerInstanceId: 'codex-side',
+        status: 'running',
+        executedModel: 'gpt-5.3-codex-xhigh',
+        startedAt: time,
+        updatedAt: time,
+      },
+    ],
+  });
+  const snap = await client.snapshot('thread');
+  const reasoningItem = snap.cotRuns?.find(run => run.runId === 'codex-run')?.items[0];
+  assert.ok(reasoningItem, 'Codex reasoning summary 应保留在 CoT 中');
+  assert(!reasoningItem.text?.includes('sk-secret1234567890'), 'Codex reasoning 中的 Bearer 密钥必须脱敏');
+  assert(!reasoningItem.text?.includes(token), 'Codex reasoning 中的 T3 token 必须脱敏');
+  assert.equal(snap.subagents?.[0]?.model, 'GPT 5.3 Codex (Extra High)', '未命中目录的 GPT/Codex slug 应友好格式化');
+
+  // claude 别名在 create() 时应自动映射到 claudeAgent（进入模型校验而非报 provider 未启用）
+  await assert.rejects(
+    () => client.create('project', 'new-claude-thread', 'Title', 'claude', 'cmd-claude-alias', 'claude-4'),
+    /requested provider has no available model/,
+    'claude 别名应解析到已启用的 claudeAgent 实例而非报 provider 未启用',
+  );
+  // 未知别名仍报 provider 未启用
+  await assert.rejects(
+    () => client.create('project', 'new-unknown-thread', 'Title', 'unknown-driver', 'cmd-unknown', 'm1'),
+    /requested provider is not enabled/,
+  );
+  void requests;
+});

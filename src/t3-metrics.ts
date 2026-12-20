@@ -10,7 +10,7 @@ const optional = (value: unknown): string | undefined => string(value) || undefi
 const toolItemTypes = new Set([
   'command_execution', 'file_change', 'file_search', 'web_search', 'dynamic_tool', 'subagent',
 ]);
-export const effortOptionIds = new Set(['effort', 'thought_level', 'variant']);
+export const effortOptionIds = new Set(['effort', 'reasoning_effort', 'thought_level', 'variant']);
 
 // 实时 WebSocket 流式指标：记录每个 run 的首个模型输出时间与活跃吐字窗口（自动剔除工具与 Prefill 等待）
 export interface RunStreamMetrics {

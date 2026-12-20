@@ -915,7 +915,8 @@ export class T3Client implements T3Port {
     if (!project) throw new T3Error('thread creation', 'unknown project');
     const config = await this.#rpc('server.getConfig', {});
     const providers = rows(config.providers).filter(entry => entry.enabled === true);
-    const wanted = provider.toLowerCase() === 'agy' ? 'antigravity' : provider.toLowerCase();
+    const providerAliases: Record<string, string> = { agy: 'antigravity', claude: 'claudeAgent' };
+    const wanted = providerAliases[provider.toLowerCase()] ?? provider.toLowerCase();
     const selection = record(project.defaultModelSelection);
     const picked = providers.find(entry => entry.instanceId === provider) ??
       providers.find(entry => entry.driver === wanted && entry.instanceId === selection.instanceId) ??

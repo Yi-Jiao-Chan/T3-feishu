@@ -377,7 +377,7 @@ function progressFor(items: Json[], runId: string | undefined): string[] {
 }
 
 const subagentEffortSuffix = /-(xhigh|high|medium|low|minimal)$/i;
-const knownModelSlug = /^(?:gemini|claude)(?:-[a-z0-9.]+)+$/i;
+const knownModelSlug = /^(?:gemini|claude|gpt|codex)(?:-[a-z0-9.]+)+$/i;
 
 function formatSubagentModel(model: string, instance: string, modelLabels: ReadonlyMap<string, string>): string {
   const direct = modelLabels.get(JSON.stringify([instance, model]));
@@ -393,7 +393,8 @@ function formatSubagentModel(model: string, instance: string, modelLabels: Reado
     if (baseLabel) return `${baseLabel} (${effortLabel})`;
   }
   if (knownModelSlug.test(baseSlug)) {
-    const pretty = baseSlug.split('-').map(part => part.replace(/^[a-z]/, c => c.toUpperCase())).join(' ');
+    const pretty = baseSlug.split('-').map(part =>
+      part.toLowerCase() === 'gpt' ? 'GPT' : part.replace(/^[a-z]/, c => c.toUpperCase())).join(' ');
     return effortLabel ? `${pretty} (${effortLabel})` : pretty;
   }
   return model;
@@ -756,8 +757,8 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
     const detail = bodyOmitted(item) ? { detailOmitted: true as const } : {};
     let cot: CotItem;
     if (item.type === 'reasoning') {
-      const sourceText = string(item.text);
-      const visibleText = compact ? compactAgyReasoning(sourceText.trim()) : sourceText;
+      const sourceText = publicToolText(string(item.text), credentials);
+      const visibleText = compact ? compactAgyReasoning(sourceText) : sourceText;
       if (compact && (!visibleText || item.streaming === true)) continue;
       const text = [visibleText, detail.detailOmitted ? '（完整思考暂未加载）' : ''].filter(Boolean).join('\n\n');
       if (!text) continue;
