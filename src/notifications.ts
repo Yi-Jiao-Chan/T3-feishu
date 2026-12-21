@@ -1,17 +1,25 @@
 export const DEFAULT_NOTIFICATION_TIMEZONE='Asia/Shanghai';
 export const NOTIFY_HELP=[
-  '管理你在本部署所有会话的回复 @ 提醒。',
-  '- `/notify at status` 查看状态、暂停截止时间和时区。',
+  '管理你自己的回复 @ 提醒（按作用域独立生效）：',
+  '- 在私聊发送：修改全局设置，对你在本部署的所有会话生效。',
+  '- 在群聊发送：仅对当前群生效（优先级高于全局）。',
+  '- 在话题发送：仅对当前话题生效（优先级：话题 > 群聊 > 全局）。',
+  '',
+  '可用指令：',
+  '- `/notify at status` 查看当前生效状态、作用域、暂停截止时间和时区。',
   '- `/notify at off` 长期关闭，保留暂停和免打扰设置。',
   '- `/notify at on` 开启并清除临时暂停，保留每日免打扰。',
   '- `/notify at snooze 2h` 暂停一段时间，也支持 `30m`、`1h30m`。',
   '- `/notify at until YYYY-MM-DD HH:mm` 暂停到指定未来时间。',
   '- `/notify at quiet 23:00-08:00` 设置每日免打扰，可跨午夜。',
   '- `/notify at quiet off` 清除每日免打扰。',
+  '- `/notify at reset` 清除当前群/话题的独立设置（私聊则重置全局设置）。',
   '',
   '只修改你自己的设置。回复正文、审批和问答照常同步。',
 ].join('\n');
 
+export type NotificationScopeKind = 'global' | 'chat' | 'topic';
+export type NotificationPolicySource = NotificationScopeKind | 'default';
 export interface NotificationPolicy {
   enabled:boolean;
   timezone:string;
@@ -19,7 +27,32 @@ export interface NotificationPolicy {
   quiet?:{start:number;end:number};
 }
 export interface NotificationRevision { changedAt:number; policy:NotificationPolicy }
+export interface ScopedNotificationEntry { changedAt:number; id?:number; policy:NotificationPolicy|null }
+export interface NotificationStatusOptions {
+  scope?:NotificationScopeKind;
+  source?:NotificationPolicySource;
+  resetApplied?:boolean;
+}
 export const defaultNotificationPolicy=(timezone:string):NotificationPolicy=>({enabled:true,timezone});
+
+export function notificationScopeKey(target?:{chatId:string;rootId?:string}):string {
+  if(!target)return '';
+  return target.rootId?`topic:${target.chatId}:${target.rootId}`:`chat:${target.chatId}`;
+}
+
+export function notificationScopeChain(
+  target?:{chatId:string;rootId?:string},
+):{kind:NotificationScopeKind;key:string}[] {
+  const chain:{kind:NotificationScopeKind;key:string}[]=[{kind:'global',key:''}];
+  if(!target)return chain;
+  chain.push({kind:'chat',key:`chat:${target.chatId}`});
+  if(target.rootId)chain.push({kind:'topic',key:`topic:${target.chatId}:${target.rootId}`});
+  return chain;
+}
+
+export function isNotificationResetCommand(args:string[]):boolean {
+  return args.length===2&&args[0]==='at'&&args[1]==='reset';
+}
 
 const minuteMs=60_000;
 const minuteOfDay=(clock:string):number|undefined=>{
@@ -111,17 +144,81 @@ function suppression(policy:NotificationPolicy,at:number):string|undefined {
   if(inQuietHours(policy,at))return '每日免打扰';
 }
 
-export function notificationStatus(policy:NotificationPolicy,now:number):string {
+function scopeSummary(options?:NotificationStatusOptions):{line:string;footer:string} {
+  const scope=options?.scope??'global';
+  const source=options?.source??(scope==='global'?'global':'default');
+  if(scope==='global'){
+    return {
+      line:source==='global'?'作用域 · 全局（私聊设置）':'作用域 · 全局（默认）',
+      footer:'全局设置对你在本部署的所有会话生效（群聊/话题单独设置优先级更高），正文照常同步。',
+    };
+  }
+  const targetName=scope==='topic'?'当前话题':'当前群';
+  const parentName=source==='chat'?'所在群':source==='global'?'全局':'默认';
+  if(source===scope){
+    return {
+      line:`作用域 · ${targetName}（独立覆盖，优先级高于${scope==='topic'?'群聊与全局':'全局'}）`,
+      footer:`仅对${targetName}生效；发送 \`/notify at reset\` 可恢复继承${scope==='topic'?'上级':'全局'}设置，正文照常同步。`,
+    };
+  }
+  return {
+    line:`作用域 · ${targetName}（继承${parentName}设置）`,
+    footer:`当前未对${targetName}单独覆盖；在此发送 \`/notify at ...\` 仅对${targetName}生效，正文照常同步。`,
+  };
+}
+
+export function notificationStatus(policy:NotificationPolicy,now:number,options?:NotificationStatusOptions):string {
   const reason=suppression(policy,now);
   const snooze=policy.snoozeUntil!==undefined?formatter(policy.timezone).format(policy.snoozeUntil):undefined;
-  return [
+  const scope=scopeSummary(options);
+  const lines=[
+    ...(options?.resetApplied?[options.scope==='global'?'已重置全局 @ 提醒设置为默认。':`已清除${options.scope==='topic'?'当前话题':'当前群'}的独立设置，恢复继承上级设置。`]:[]),
     reason?`当前 @ 提醒已暂停（${reason}）。`:'当前允许 @ 提醒。',
+    scope.line,
     `长期设置 · ${policy.enabled?'开启':'关闭'}`,
     `临时暂停 · ${snooze?((policy.snoozeUntil??0)>now?`至 ${snooze}`:`已于 ${snooze} 到期`):'无'}`,
     `每日免打扰 · ${policy.quiet?`${clockText(policy.quiet.start)}–${clockText(policy.quiet.end)}`:'关闭'}`,
     `时区 · ${policy.timezone}`,
-    '设置对你在本部署的所有会话生效，正文照常同步。',
-  ].join('\n\n');
+    scope.footer,
+  ];
+  return lines.join('\n\n');
+}
+
+// 按作用域优先级（数组索引越高优先级越高：global < chat < topic）归并历史时间线，
+// 任何时刻取最高优先级层的非空覆盖，清除覆盖（null）后自动回落到低优先级层或默认值。
+export function mergeNotificationHistory(
+  layers:ScopedNotificationEntry[][],
+  defaults:NotificationPolicy,
+  since:number,
+):NotificationRevision[] {
+  const state:(NotificationPolicy|null)[]=layers.map(()=>null);
+  let initialAt=-Infinity;
+  const later:{layer:number;changedAt:number;id:number;policy:NotificationPolicy|null}[]=[];
+  for(let layer=0;layer<layers.length;layer++){
+    for(const entry of layers[layer]!){
+      if(entry.changedAt<=since){
+        state[layer]=entry.policy;
+        if(entry.changedAt>initialAt)initialAt=entry.changedAt;
+      }else{
+        later.push({layer,changedAt:entry.changedAt,id:entry.id??0,policy:entry.policy});
+      }
+    }
+  }
+  const effective=():NotificationPolicy|undefined=>{
+    for(let i=state.length-1;i>=0;i--){
+      const value=state[i];
+      if(value)return value;
+    }
+  };
+  const result:NotificationRevision[]=[];
+  const initialPolicy=effective();
+  if(initialPolicy&&Number.isFinite(initialAt))result.push({changedAt:initialAt,policy:initialPolicy});
+  later.sort((a,b)=>a.changedAt-b.changedAt||a.id-b.id||a.layer-b.layer);
+  for(const event of later){
+    state[event.layer]=event.policy;
+    result.push({changedAt:event.changedAt,policy:effective()??defaults});
+  }
+  return result;
 }
 
 function suppressedBetween(policy:NotificationPolicy,from:number,through:number):boolean {

@@ -1,7 +1,16 @@
 import type { Config } from './config.js';
 import { Store, stableId, type Binding, type Inbox } from './store.js';
 import { card, finishedSubagentStatuses, helpCard, newSessionPickerCard, subagentBoardCard, type HelpTableSection } from './cards.js';
-import { applyNotificationCommand, DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, notificationStatus, NOTIFY_HELP } from './notifications.js';
+import {
+  applyNotificationCommand,
+  DEFAULT_NOTIFICATION_TIMEZONE,
+  defaultNotificationPolicy,
+  isNotificationResetCommand,
+  notificationScopeKey,
+  notificationStatus,
+  NOTIFY_HELP,
+  type NotificationScopeKind,
+} from './notifications.js';
 import { QueueFeedback, queueActions } from './queue.js';
 import {
   UncertainWriteError,
@@ -40,7 +49,7 @@ const BRIDGE_HELP_ROWS: { cmd: string; desc: string }[] = [
   { cmd: '`/status`', desc: '查看当前会话标题、运行状态与待处理请求数' },
   { cmd: '`/agents`', desc: '查看当前会话全部子任务进度与摘要' },
   { cmd: '`/answer [ID] <回答>`', desc: '以文字或 JSON 回答挂起的问题（单问题可省 ID）' },
-  { cmd: '`/notify at status`', desc: '查看你在所有会话的 @ 设置（发 `/help notify` 查看完整用法）' },
+  { cmd: '`/notify at status`', desc: '查看当前群/话题或全局的 @ 设置（发 `/help notify` 查看用法）' },
   { cmd: '`@机器人 /allow @成员`', desc: '所有者授权群成员在当前群内使用机器人' },
 ];
 
@@ -466,13 +475,43 @@ function notificationDefaults(ctx: ActionContext) {
   return defaultNotificationPolicy(ctx.config.notifications?.timezone ?? DEFAULT_NOTIFICATION_TIMEZONE);
 }
 
-function handleNotification(ctx: ActionContext, row: Inbox, target: Target, message: Incoming, args: string[]): void {
+function handleNotification(
+  ctx: ActionContext,
+  row: Inbox,
+  target: Target,
+  message: Incoming,
+  args: string[],
+  scopeTarget?: Target,
+): void {
   const now = Date.now();
-  const policy = ctx.store.notificationHistory(message.senderId, now, now).at(-1)?.policy ?? notificationDefaults(ctx);
-  const next = message.resources.length ? undefined : applyNotificationCommand(policy, args, now);
-  const body = next ? notificationStatus(next, now) : args.length || message.resources.length ?
-    `通知指令无效。请检查参数、未来日期和时区（${policy.timezone}）。\n\n${NOTIFY_HELP}` : NOTIFY_HELP;
-  ctx.store.finishNotification(row.id, target, card('T3 飞书', body), message.senderId, now, next === policy ? undefined : next);
+  const defaults = notificationDefaults(ctx);
+  const scopeKind: NotificationScopeKind = !scopeTarget ? 'global' : scopeTarget.rootId ? 'topic' : 'chat';
+  const scopeKey = notificationScopeKey(scopeTarget);
+  const current = ctx.store.currentNotification(message.senderId, scopeTarget, defaults);
+  if (!message.resources.length && isNotificationResetCommand(args)) {
+    const parentTarget = scopeKind === 'topic' ? { chatId: scopeTarget!.chatId } : undefined;
+    const fallback = scopeKind === 'global'
+      ? { policy: defaults, source: 'default' as const }
+      : ctx.store.currentNotification(message.senderId, parentTarget, defaults);
+    const body = notificationStatus(fallback.policy, now, {
+      scope: scopeKind,
+      source: fallback.source,
+      resetApplied: current.hasLocalOverride,
+    });
+    ctx.store.finishNotification(
+      row.id, target, card('T3 飞书', body), message.senderId, now,
+      current.hasLocalOverride ? null : undefined, scopeKey,
+    );
+    return;
+  }
+  const next = message.resources.length ? undefined : applyNotificationCommand(current.policy, args, now);
+  const changed = next !== undefined && next !== current.policy;
+  const body = next
+    ? notificationStatus(next, now, { scope: scopeKind, source: changed ? scopeKind : current.source })
+    : args.length || message.resources.length
+      ? `通知指令无效。请检查参数、未来日期和时区（${current.policy.timezone}）。\n\n${NOTIFY_HELP}`
+      : NOTIFY_HELP;
+  ctx.store.finishNotification(row.id, target, card('T3 飞书', body), message.senderId, now, changed ? next : undefined, scopeKey);
 }
 
 async function dispatch(ctx: ActionContext, row: Inbox, submission: Submission): Promise<void> {
@@ -805,7 +844,11 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
     ctx.store.state(row.id, 'done'); return;
   }
   if (command === '/notify') {
-    handleNotification(ctx, row, target, m, args);
+    const topicScopeRoot = !m.isPrivate
+      ? (binding?.root_id || (m.rootId && await ctx.isTopicGroup(m.chatId) ? m.rootId : undefined))
+      : undefined;
+    const scopeTarget = m.isPrivate ? undefined : { chatId: m.chatId, ...(topicScopeRoot ? { rootId: topicScopeRoot } : {}) };
+    handleNotification(ctx, row, target, m, args, scopeTarget);
     return;
   }
   if (command === '/sessions') {

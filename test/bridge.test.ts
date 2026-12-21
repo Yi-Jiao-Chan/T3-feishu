@@ -2053,10 +2053,10 @@ test('notify help and personal settings work across bound groups and survive a r
   }
   await ownerCommand('om_notify_help','/help');
   await ownerCommand('om_notify_detail','/help /notify');
-  const help=findSent(f.feishu,'查看你在所有会话的 @ 设置')!;
+  const help=findSent(f.feishu,'查看当前群/话题或全局的 @ 设置')!;
   assert.match(help.message.content,/help notify/);
   const detail=findSent(f.feishu,'暂停到指定未来时间')!;
-  for(const subcommand of ['status','on','off','snooze','until','quiet 23:00-08:00','quiet off']){
+  for(const subcommand of ['status','on','off','snooze','until','quiet 23:00-08:00','quiet off','reset']){
     assert(detail.message.content.includes('/notify at '+subcommand));
   }
   await ownerCommand('om_notify_off','/notify at off');
@@ -2088,8 +2088,9 @@ test('notify help and personal settings work across bound groups and survive a r
   await f.bridge.accept({...incoming('om_denied_on','/notify at on','ou_stranger'),isPrivate:false,mentioned:true});
   await f.bridge.accept({...incoming('om_wrong_group','/notify at on',member),chatId:otherChat,isPrivate:false,mentioned:true});
   await f.bridge.tick();
-  assert.equal(f.store.notificationHistory(member,Date.now(),Date.now()).at(-1)?.policy.enabled,false);
-  assert.equal(f.store.notificationHistory('ou_stranger',Date.now(),Date.now()).length,0);
+  assert.equal(f.store.notificationHistory(member,Date.now(),Date.now(),{chatId:chat}).at(-1)?.policy.enabled,false,'群内 /notify 仅在当前群生效');
+  assert.equal(f.store.notificationHistory(member,Date.now(),Date.now()).length,0,'群内 /notify 不得改写全局配置');
+  assert.equal(f.store.notificationHistory('ou_stranger',Date.now(),Date.now(),{chatId:chat}).length,0);
   assert.equal(f.store.notificationHistory(owner,Date.now(),Date.now()).at(-1)?.policy.enabled,false);
 
   await ownerCommand('om_notify_on','/notify at on');
@@ -3259,4 +3260,87 @@ test('records unified side-chat route for /side and skips polling side chats onc
   };
   await f.bridge.tick();
   assert.equal(sideReads, 0, '父主聊已归档时，全量轮询应联动跳过下属侧聊');
+});
+
+test('scopes /notify at to topic > group > global with private chat as global and supports reset', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-09T14:00:00Z') });
+  const f = fixture(t);
+  const cutoff = new Date().toISOString();
+  f.store.setMeta('replyMentionsSince', cutoff);
+  const otherChat = 'oc_other_scope';
+  const sideRoot = 'om_side_scope_root';
+
+  // 绑定主聊 A (chat)、主聊 B (otherChat) 以及群 A 内的侧聊话题 (sideRoot)
+  f.store.group('main');
+  f.store.groupState('main', 'created', chat);
+  f.store.bind('other', { chatId: otherChat }, 'other', oldTimestamp);
+  f.store.group('other');
+  f.store.groupState('other', 'created', otherChat);
+  f.t3.active.set('other', thread('other'));
+  f.store.bind('side-a', { chatId: chat, rootId: sideRoot }, 'side-a', oldTimestamp);
+  f.t3.active.set('side-a', thread('side-a', { parentId: 'main', sideChat: true }));
+
+  const emitReply = (id: string, text: string, threadId: string) => {
+    const snap = f.t3.active.get(threadId)!;
+    snap.queueRuns ??= [];
+    snap.queueRuns.push({
+      id, userMessageId: `input-${id}`, status: 'completed',
+      completedAt: new Date().toISOString(), position: 0, held: false, steerPending: false, freshContext: false,
+    });
+    snap.messages.push(message(id, 'assistant', text, { runId: id, replyPlacement: 'answer' }));
+  };
+
+  // 1. 私聊发 /notify at off -> 全局关闭，群 A、群 B、侧聊话题全部静音
+  await f.bridge.accept(incoming('om_priv_off', '/notify at off'));
+  await f.bridge.tick();
+  t.mock.timers.tick(1000);
+  emitReply('r-all-off-a', 'Global off in A', 'main');
+  emitReply('r-all-off-b', 'Global off in B', 'other');
+  emitReply('r-all-off-side', 'Global off in side', 'side-a');
+  await f.bridge.tick();
+  assert(!findSent(f.feishu, 'Global off in A')!.message.content.includes('<at id='), '全局关闭时群 A 应静音');
+  assert(!findSent(f.feishu, 'Global off in B')!.message.content.includes('<at id='), '全局关闭时群 B 应静音');
+  assert(!findSent(f.feishu, 'Global off in side')!.message.content.includes('<at id='), '全局关闭时侧聊应静音');
+
+  // 2. 在群 A 主时间线发 /notify at on -> 群 A 及未覆盖的侧聊恢复 @，群 B 仍受全局关闭影响
+  await f.bridge.accept({ ...incoming('om_grp_a_on', '/notify at on'), isPrivate: false, mentioned: true });
+  await f.bridge.tick();
+  t.mock.timers.tick(1000);
+  emitReply('r-a-on-a', 'Group A on in A', 'main');
+  emitReply('r-a-on-b', 'Group A on in B', 'other');
+  emitReply('r-a-on-side', 'Group A on in side', 'side-a');
+  await f.bridge.tick();
+  assert.match(findSent(f.feishu, 'Group A on in A')!.message.content, /<at id=\\"ou_owner\\"><\/at>/, '群 A 开启优先级应高于全局关闭');
+  assert(!findSent(f.feishu, 'Group A on in B')!.message.content.includes('<at id='), '群 A 开启不得影响群 B');
+  assert.match(findSent(f.feishu, 'Group A on in side')!.message.content, /<at id=\\"ou_owner\\"><\/at>/, '未单独覆盖的侧聊应继承所在群 A 的开启配置');
+
+  // 3. 在群 A 的侧聊话题里发 /notify at off -> 仅该话题静音，群 A 主聊照常 @
+  await f.bridge.accept({ ...incoming('om_topic_off', '/notify at off'), isPrivate: false, mentioned: true, rootId: sideRoot });
+  await f.bridge.tick();
+  t.mock.timers.tick(1000);
+  emitReply('r-topic-off-a', 'Topic off in A', 'main');
+  emitReply('r-topic-off-side', 'Topic off in side', 'side-a');
+  await f.bridge.tick();
+  assert.match(findSent(f.feishu, 'Topic off in A')!.message.content, /<at id=\\"ou_owner\\"><\/at>/, '话题关闭不得影响主群 A');
+  assert(!findSent(f.feishu, 'Topic off in side')!.message.content.includes('<at id='), '话题关闭优先级高于群聊开启');
+
+  // 4. 在普通群 A 回复一条普通主聊消息发 /notify at off -> 应归到群 A（而非无绑定的假话题）
+  await f.bridge.accept({ ...incoming('om_reply_main_off', '/notify at off'), isPrivate: false, mentioned: true, rootId: 'om_plain_main_msg' });
+  await f.bridge.tick();
+  t.mock.timers.tick(1000);
+  emitReply('r-plain-reply-a', 'Plain reply mutated group A', 'main');
+  await f.bridge.tick();
+  assert(!findSent(f.feishu, 'Plain reply mutated group A')!.message.content.includes('<at id='), '普通群回复主聊消息发 /notify 应落到本群作用域');
+
+  // 5. 侧聊话题发 /notify at reset -> 恢复继承所在群 A（此时为 off）；私聊改全局 on + 群 A reset -> 群 A 恢复跟随全局 on
+  await f.bridge.accept({ ...incoming('om_topic_reset', '/notify at reset'), isPrivate: false, mentioned: true, rootId: sideRoot });
+  await f.bridge.accept(incoming('om_priv_on', '/notify at on'));
+  await f.bridge.accept({ ...incoming('om_grp_a_reset', '/notify at reset'), isPrivate: false, mentioned: true });
+  await f.bridge.tick();
+  t.mock.timers.tick(1000);
+  emitReply('r-after-reset-a', 'After reset in A', 'main');
+  emitReply('r-after-reset-side', 'After reset in side', 'side-a');
+  await f.bridge.tick();
+  assert.match(findSent(f.feishu, 'After reset in A')!.message.content, /<at id=\\"ou_owner\\"><\/at>/, '群 A reset 后应恢复继承全局 on');
+  assert.match(findSent(f.feishu, 'After reset in side')!.message.content, /<at id=\\"ou_owner\\"><\/at>/, '话题 reset 后应随群 A 继承全局 on');
 });

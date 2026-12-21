@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { applyNotificationCommand, defaultNotificationPolicy, notificationStatus, suppressQueuedNotification } from '../src/notifications.js';
+import {
+  applyNotificationCommand,
+  defaultNotificationPolicy,
+  isNotificationResetCommand,
+  mergeNotificationHistory,
+  notificationScopeChain,
+  notificationScopeKey,
+  notificationStatus,
+  suppressQueuedNotification,
+} from '../src/notifications.js';
 
 const now=Date.parse('2026-12-09T14:00:00.000Z');
 const defaultPolicy=defaultNotificationPolicy('Asia/Shanghai');
@@ -66,4 +75,60 @@ test('a queued mention is suppressed across an expired snooze or off-on change',
     {changedAt:now+1000,policy:{...defaultPolicy,enabled:false}},
     {changedAt:now+2000,policy:defaultPolicy},
   ],defaultPolicy,now,now+60*60_000),true);
+});
+
+test('scoped notification precedence merges topic > chat > global timelines and handles reset fallback', () => {
+  assert.equal(isNotificationResetCommand(['at', 'reset']), true);
+  assert.equal(isNotificationResetCommand(['at', 'reset', 'extra']), false);
+  assert.equal(notificationScopeKey(undefined), '');
+  assert.equal(notificationScopeKey({ chatId: 'oc_a' }), 'chat:oc_a');
+  assert.equal(notificationScopeKey({ chatId: 'oc_a', rootId: 'om_root' }), 'topic:oc_a:om_root');
+  assert.deepEqual(notificationScopeChain({ chatId: 'oc_a', rootId: 'om_root' }), [
+    { kind: 'global', key: '' },
+    { kind: 'chat', key: 'chat:oc_a' },
+    { kind: 'topic', key: 'topic:oc_a:om_root' },
+  ]);
+
+  const off = { ...defaultPolicy, enabled: false };
+  const on = { ...defaultPolicy, enabled: true };
+  // 全局关闭但群聊开启：群优先级 > 全局，允许 @
+  const chatOverridesGlobal = mergeNotificationHistory(
+    [
+      [{ id: 1, changedAt: now - 5_000, policy: off }],
+      [{ id: 2, changedAt: now - 2_000, policy: on }],
+    ],
+    defaultPolicy,
+    now,
+  );
+  assert.equal(suppressQueuedNotification(chatOverridesGlobal, defaultPolicy, now, now + 5_000), false, '群聊开启应覆盖全局关闭');
+
+  // 话题关闭覆盖群聊开启：话题优先级 > 群聊 > 全局
+  const topicOverridesChat = mergeNotificationHistory(
+    [
+      [{ id: 1, changedAt: now - 5_000, policy: on }],
+      [{ id: 2, changedAt: now - 3_000, policy: on }],
+      [{ id: 3, changedAt: now - 1_000, policy: off }],
+    ],
+    defaultPolicy,
+    now,
+  );
+  assert.equal(suppressQueuedNotification(topicOverridesChat, defaultPolicy, now, now + 5_000), true, '话题关闭应覆盖群聊与全局');
+
+  // 群聊原本开启（覆盖全局关闭），在排队期间执行 reset（policy=null）回落到全局关闭 -> 抑制 @
+  const resetFallback = mergeNotificationHistory(
+    [
+      [{ id: 1, changedAt: now - 5_000, policy: off }],
+      [
+        { id: 2, changedAt: now - 2_000, policy: on },
+        { id: 3, changedAt: now + 2_000, policy: null },
+      ],
+    ],
+    defaultPolicy,
+    now,
+  );
+  assert.equal(suppressQueuedNotification(resetFallback, defaultPolicy, now, now + 5_000), true, '群聊 reset 后应立刻回落到全局关闭');
+
+  assert.match(notificationStatus(off, now, { scope: 'chat', source: 'chat' }), /当前群（独立覆盖/);
+  assert.match(notificationStatus(off, now, { scope: 'topic', source: 'chat' }), /当前话题（继承所在群设置）/);
+  assert.match(notificationStatus(on, now, { scope: 'chat', source: 'global', resetApplied: true }), /已清除当前群的独立设置/);
 });

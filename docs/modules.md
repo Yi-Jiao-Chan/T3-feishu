@@ -10,7 +10,7 @@
 | [src/config.ts](../src/config.ts) | 加载并校验 `config.json`，通过 `O_NOFOLLOW` 与权限/大小检查安全读取凭据文件，防护 `contextWindowOverrides` 原型污染 | `ConfigError`, `Config`, `readSecret`, `loadConfig` |
 | [src/types.ts](../src/types.ts) | 定义全仓共享领域类型、端口接口（`T3Port`、`FeishuPort`）与错误分类 | `ThreadSnapshot`, `ChatMessage`, `CotDocument`, `QueueRun`, `Subagent`, `SubagentActivity`, `UncertainWriteError`, `FeishuRateLimitError`, `CotRejectedError`, `RetryableCotError` 等 |
 | [src/lock.ts](../src/lock.ts) | 在 Linux 上通过 `flock` 对 `<stateDirectory>/bridge.lock` 加排他非阻塞锁，冲突时返回退出码 `73` | `runLocked` |
-| [src/notifications.ts](../src/notifications.ts) | 解析 `/notify at` 子命令、校验 IANA 时区、格式化提醒状态、按历史策略时间线判定是否抑制 `@` 提醒 | `DEFAULT_NOTIFICATION_TIMEZONE`, `NOTIFY_HELP`, `validateNotificationTimezone`, `applyNotificationCommand`, `notificationStatus`, `suppressQueuedNotification` |
+| [src/notifications.ts](../src/notifications.ts) | 解析 `/notify at` 子命令（含 `reset`）、校验 IANA 时区、格式化分级作用域提醒状态、按「话题 > 群聊 > 全局」归并历史策略时间线并判定是否抑制 `@` 提醒 | `DEFAULT_NOTIFICATION_TIMEZONE`, `NOTIFY_HELP`, `validateNotificationTimezone`, `applyNotificationCommand`, `isNotificationResetCommand`, `notificationScopeKey`, `notificationScopeChain`, `mergeNotificationHistory`, `notificationStatus`, `suppressQueuedNotification` |
 | [src/html-screenshot.ts](../src/html-screenshot.ts) | 探测本机 Chromium/Chrome，启动临时 `127.0.0.1` 单文件 HTTP 服务与无外网 CSP 沙箱，将 HTML 渲染为 PNG（并发上限 2、超时强杀进程组） | `findChromiumBinary`, `HtmlScreenshotOptions`, `renderHtmlToPng` |
 
 ## 2. Bridge 编排与业务处理

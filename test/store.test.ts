@@ -2,10 +2,12 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test, { type TestContext } from 'node:test';
 import { Store } from '../src/store.js';
 import { card } from '../src/cards.js';
 import { decisionLabel } from '../src/bridge.js';
+import { defaultNotificationPolicy } from '../src/notifications.js';
 
 function fixture(t: TestContext) {
   const directory = mkdtempSync(join(tmpdir(), 't3-feishu-store-'));
@@ -178,4 +180,28 @@ test('pruneExpired cleans old terminal inbox rows and expired retry meta without
   assert.equal(store.meta('attachmentRetry:a-expired'), undefined, 'expired attachmentRetry meta should be deleted');
   assert.ok(store.meta('discoverRetry:t-future'), 'non-expired discoverRetry meta should be preserved');
   assert.equal(store.meta('ownerId'), 'ou_owner', 'unrelated meta keys must be preserved');
+});
+
+test('migrates legacy notification_rules rows without scope column as global policies', t => {
+  const directory = mkdtempSync(join(tmpdir(), 't3-feishu-notif-mig-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const legacyDb = new DatabaseSync(join(directory, 'bridge.sqlite'));
+  legacyDb.exec(`
+    CREATE TABLE notification_rules(id INTEGER PRIMARY KEY,user_id TEXT NOT NULL,changed_at INTEGER NOT NULL,policy TEXT NOT NULL);
+    INSERT INTO notification_rules(user_id,changed_at,policy) VALUES('ou_legacy',1000,'{"enabled":false,"timezone":"Asia/Shanghai"}');
+  `);
+  legacyDb.close();
+
+  const store = new Store(directory);
+  t.after(() => store.close());
+  const defaults = defaultNotificationPolicy('Asia/Shanghai');
+  const globalCurrent = store.currentNotification('ou_legacy', undefined, defaults);
+  assert.equal(globalCurrent.policy.enabled, false, '老库记录应自动迁移为全局策略');
+  assert.equal(globalCurrent.source, 'global');
+  assert.equal(globalCurrent.hasLocalOverride, true);
+
+  const chatCurrent = store.currentNotification('ou_legacy', { chatId: 'oc_any' }, defaults);
+  assert.equal(chatCurrent.policy.enabled, false, '群聊应默认继承迁移后的全局策略');
+  assert.equal(chatCurrent.source, 'global');
+  assert.equal(chatCurrent.hasLocalOverride, false);
 });

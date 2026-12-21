@@ -300,15 +300,15 @@ export function applyReplyNotification(ctx: Pick<ReplyFooterContext, 'config' | 
   const now = Date.now();
   const saved = ctx.store.meta(notificationKey(row.key));
   const intent: ReplyNotification = saved ? JSON.parse(saved) : { since: Math.min(Date.parse(row.created_at), now) };
-  const history = ctx.store.notificationHistory(recipient, intent.since, now);
   const defaults = defaultNotificationPolicy(ctx.config.notifications?.timezone ?? DEFAULT_NOTIFICATION_TIMEZONE);
+  const target = { chatId: row.chat_id, rootId: row.root_id || undefined };
+  const history = ctx.store.notificationHistory(recipient, intent.since, now, target, defaults);
   if (!intent.suppressed && !suppressQueuedNotification(history, defaults, intent.since, now)) return row;
   // Persist suppression before attempting the body. Future snapshots and
   // retries must not add the mention back after the quiet period ends.
   ctx.store.setMeta(notificationKey(row.key), JSON.stringify({ ...intent, suppressed: true }));
   footer.content = footer.content.replace(replyMentionTag, (_, prefix: string) => prefix === ' · </font>' ? '</font>' : '');
   message.content = JSON.stringify(doc);
-  const target = { chatId: row.chat_id, rootId: row.root_id || undefined };
   ctx.store.stage(row.key, target, message);
   const payload = JSON.stringify(message);
   return { ...row, payload, hash: stableId(payload) };

@@ -141,7 +141,7 @@ flowchart LR
 | `actions` | 卡片按钮与表单令牌（24 小时有效期），绑定 `chat_id`、`thread_id` 与 `request_id` |
 | `groups` | 自动创建托管群的幂等记录与状态机 |
 | `group_members` | 群级 `/allow` 授权成员白名单 |
-| `notification_rules` | 用户级 `@` 提醒策略变更历史（用于判断队列延迟后是否跨越免打扰窗口） |
+| `notification_rules` | 用户按作用域（全局 / 群聊 / 话题）记录的 `@` 提醒策略变更历史（用于分级覆盖与判断队列延迟后是否跨越免打扰窗口） |
 | `attachments` | 入站上传至 T3、出站上传至飞书的媒体与全文附件缓存 |
 | `origins` | T3 消息 ID 到飞书 `inbox.id` 的反向索引，用于防回声与定位原始发送者 |
 | `cot_streams` | 原生 CoT 流的状态、确认游标、当前段 `cot_id` 及重试退避状态 |

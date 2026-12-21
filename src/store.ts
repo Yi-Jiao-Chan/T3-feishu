@@ -2,7 +2,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import type { NotificationPolicy, NotificationRevision } from './notifications.js';
+import {
+  DEFAULT_NOTIFICATION_TIMEZONE,
+  defaultNotificationPolicy,
+  mergeNotificationHistory,
+  notificationScopeChain,
+  type NotificationPolicy,
+  type NotificationPolicySource,
+  type NotificationRevision,
+  type ScopedNotificationEntry,
+} from './notifications.js';
 import type { Incoming, CardClick, PlatformMessage, Target, Submission, TokenUsage } from './types.js';
 
 export const stableId = (...parts: string[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex').slice(0, 32);
@@ -27,7 +36,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS actions(token TEXT PRIMARY KEY,thread_id TEXT NOT NULL,chat_id TEXT NOT NULL,request_id TEXT NOT NULL,payload TEXT NOT NULL,expires_at TEXT NOT NULL,message_id TEXT);
       CREATE TABLE IF NOT EXISTS groups(thread_id TEXT PRIMARY KEY,nonce TEXT NOT NULL,state TEXT NOT NULL,chat_id TEXT,created_at TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS group_members(chat_id TEXT NOT NULL,user_id TEXT NOT NULL,PRIMARY KEY(chat_id,user_id));
-      CREATE TABLE IF NOT EXISTS notification_rules(id INTEGER PRIMARY KEY,user_id TEXT NOT NULL,changed_at INTEGER NOT NULL,policy TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS notification_rules(id INTEGER PRIMARY KEY,user_id TEXT NOT NULL,scope TEXT NOT NULL DEFAULT '',changed_at INTEGER NOT NULL,policy TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS notification_rules_user_time ON notification_rules(user_id,changed_at,id);
       CREATE TABLE IF NOT EXISTS attachments(key TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS origins(message_id TEXT PRIMARY KEY,inbox_id TEXT NOT NULL);
@@ -54,6 +63,9 @@ export class Store {
     if(!inboxColumns.includes('updated_at'))this.db.exec('ALTER TABLE inbox ADD COLUMN updated_at TEXT');
     const cotColumns=this.db.prepare('PRAGMA table_info(cot_streams)').all().map(row=>row.name);
     for(const column of ['retry_at','attempts'])if(!cotColumns.includes(column))this.db.exec(`ALTER TABLE cot_streams ADD COLUMN ${column} INTEGER NOT NULL DEFAULT 0`);
+    const notifColumns=this.db.prepare('PRAGMA table_info(notification_rules)').all().map(row=>row.name);
+    if(!notifColumns.includes('scope'))this.db.exec("ALTER TABLE notification_rules ADD COLUMN scope TEXT NOT NULL DEFAULT ''");
+    this.db.exec('CREATE INDEX IF NOT EXISTS notification_rules_user_scope_time ON notification_rules(user_id,scope,changed_at,id)');
     this.db.exec("CREATE INDEX IF NOT EXISTS outbox_pending_idx ON outbox(state, retry_at) WHERE state IN ('pending','unknown')");
     this.db.exec("CREATE INDEX IF NOT EXISTS cot_streams_ready_idx ON cot_streams(state, created_at) WHERE state='ready'");
     this.db.exec('CREATE INDEX IF NOT EXISTS origins_inbox_idx ON origins(inbox_id)');
@@ -134,16 +146,50 @@ export class Store {
   isAllowedGroupMember(chatId: string, userId: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM group_members WHERE chat_id=? AND user_id=?').get(chatId,userId);
   }
-  notificationHistory(user:string,since:number,through:number):NotificationRevision[]{
-    const first=this.db.prepare('SELECT changed_at,policy FROM notification_rules WHERE user_id=? AND changed_at<=? ORDER BY changed_at DESC,id DESC LIMIT 1').get(user,since);
-    const later=this.db.prepare('SELECT changed_at,policy FROM notification_rules WHERE user_id=? AND changed_at>? AND changed_at<=? ORDER BY changed_at,id').all(user,since,through);
-    return (first?[first,...later]:later).map(row=>({changedAt:Number(row.changed_at),policy:JSON.parse(String(row.policy)) as NotificationPolicy}));
+  notificationHistory(
+    user:string,since:number,through:number,target?:Target,defaults?:NotificationPolicy,
+  ):NotificationRevision[]{
+    const chain=notificationScopeChain(target);
+    const readFirst=this.db.prepare('SELECT id,changed_at,policy FROM notification_rules WHERE user_id=? AND scope=? AND changed_at<=? ORDER BY changed_at DESC,id DESC LIMIT 1');
+    const readLater=this.db.prepare('SELECT id,changed_at,policy FROM notification_rules WHERE user_id=? AND scope=? AND changed_at>? AND changed_at<=? ORDER BY changed_at,id');
+    const layers:ScopedNotificationEntry[][]=chain.map(({key})=>{
+      const first=readFirst.get(user,key,since);
+      const later=readLater.all(user,key,since,through);
+      return (first?[first,...later]:later).map(row=>({
+        id:Number(row.id),
+        changedAt:Number(row.changed_at),
+        policy:JSON.parse(String(row.policy)) as NotificationPolicy|null,
+      }));
+    });
+    return mergeNotificationHistory(layers,defaults??defaultNotificationPolicy(DEFAULT_NOTIFICATION_TIMEZONE),since);
+  }
+  currentNotification(
+    user:string,target:Target|undefined,defaults:NotificationPolicy,
+  ):{policy:NotificationPolicy;source:NotificationPolicySource;hasLocalOverride:boolean}{
+    const chain=notificationScopeChain(target);
+    const readLatest=this.db.prepare('SELECT policy FROM notification_rules WHERE user_id=? AND scope=? ORDER BY changed_at DESC,id DESC LIMIT 1');
+    let policy:NotificationPolicy=defaults;
+    let source:NotificationPolicySource='default';
+    let hasLocalOverride=false;
+    for(let i=0;i<chain.length;i++){
+      const row=readLatest.get(user,chain[i]!.key);
+      const parsed=row?(JSON.parse(String(row.policy)) as NotificationPolicy|null):null;
+      if(parsed){
+        policy=parsed;
+        source=chain[i]!.kind;
+        if(i===chain.length-1)hasLocalOverride=true;
+      }
+    }
+    return {policy,source,hasLocalOverride};
   }
   finishNotification(
-    rowId:string,target:Target,reply:PlatformMessage,user:string,now:number,policy?:NotificationPolicy,
+    rowId:string,target:Target,reply:PlatformMessage,user:string,now:number,policy?:NotificationPolicy|null,scope='',
   ):void{
     this.transaction(()=>{
-      if(policy)this.db.prepare('INSERT INTO notification_rules(user_id,changed_at,policy) VALUES(?,?,?)').run(user,now,JSON.stringify(policy));
+      if(policy!==undefined){
+        this.db.prepare('INSERT INTO notification_rules(user_id,scope,changed_at,policy) VALUES(?,?,?,?)')
+          .run(user,scope,now,policy===null?'null':JSON.stringify(policy));
+      }
       this.stage(`reply:${rowId}`,target,reply);
       this.state(rowId,'done');
     });
