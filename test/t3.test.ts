@@ -1392,13 +1392,13 @@ test('projects scheduled task and webhook initial user prompts while keeping int
   assert.equal(snap.messages.find(m => m.id === 'msg-wf'), undefined, 'workflowScript messages must remain hidden');
 });
 
-test('releases quiescent streaming Agy pending updates to CoT or interimCard without waiting for streaming=false', async t => {
+test('releases all quiescent streaming Agy pending updates into CoT without waiting for streaming=false', async t => {
   const staleAt = new Date(Date.now() - 8_000).toISOString();
   const waitAt = new Date(Date.now() - 3_000).toISOString();
   const freshAt = new Date().toISOString();
   const base = { threadId: 'thread', runId: 'agy-run', status: 'running', streaming: true };
 
-  // 1. 仍在流式吐字（<2s）的播报不应提前放行
+  // 1. 仍在流式吐字（<2s）的播报不应提前进 CoT
   const { client: liveClient } = await mock(t, 3000, '0.1.15', {
     providerThreads: [{ id: 'agy-pt', driver: 'antigravity' }],
     runs: [{ id: 'agy-run', status: 'running', providerThreadId: 'agy-pt' }],
@@ -1406,7 +1406,6 @@ test('releases quiescent streaming Agy pending updates to CoT or interimCard wit
     turnItems: [{ ...base, id: 'item-fresh', type: 'assistant_message', messageId: 'm-fresh', startedAt: freshAt, updatedAt: freshAt, ordinal: 1 }],
   });
   const liveSnap = await liveClient.snapshot('thread');
-  assert.equal(liveSnap.messages.find(m => m.id === 'm-fresh')?.interimCard, undefined, '刚产出的流式播报不应提前发卡');
   assert.deepEqual(liveSnap.cotRuns?.[0]?.items, [], '刚产出的流式播报不应提前进 CoT');
 
   // 2. 挂载了活跃 schedule 定时器且静止 >=2s 的短状态提示，即便 streaming=true 也立刻进 CoT
@@ -1422,10 +1421,9 @@ test('releases quiescent streaming Agy pending updates to CoT or interimCard wit
   const waitSnap = await waitClient.snapshot('thread');
   const shortMsg = waitSnap.messages.find(m => m.id === 'm-short');
   assert.equal(shortMsg?.complete, false, '消息本身仍保留 T3 原始 complete=false 状态');
-  assert.equal(shortMsg?.interimCard, undefined, '短状态提示不发独立卡片');
   assert.equal(waitSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-short'), true, '短状态提示在静止 >=2s 后即便 streaming=true 也应进入 CoT');
 
-  // 3. 静止 >=5s 的实质性阶段汇报，即便 streaming=true 也标为 interimCard 且不重复进 CoT，并能挂载前置可视化
+  // 3. 静止 >=5s 的长段阶段汇报同样统一进 CoT（不提前挂载可视化，留待最终回复卡）
   const { client: reportClient } = await mock(t, 3000, '0.1.15', {
     providerThreads: [{ id: 'agy-pt', driver: 'antigravity' }],
     runs: [{ id: 'agy-run', status: 'running', providerThreadId: 'agy-pt' }],
@@ -1438,11 +1436,10 @@ test('releases quiescent streaming Agy pending updates to CoT or interimCard wit
   const reportSnap = await reportClient.snapshot('thread');
   const reportMsg = reportSnap.messages.find(m => m.id === 'm-report');
   assert.equal(reportMsg?.replyPlacement, 'pending', '时间线仍保持 pending');
-  assert.equal(reportMsg?.interimCard, true, '静止的实质性汇报应标为 interimCard');
-  assert.equal(reportMsg?.renderedVisuals?.[0]?.htmlAttachmentId, 'att-interim', 'interimCard 应直接挂载前置可视化预览');
-  assert.equal(reportSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-report'), false, '已标 interimCard 的消息不得再重复写入 CoT');
+  assert.equal(reportMsg?.renderedVisuals, undefined, 'pending 阶段播报不应提前挂载可视化');
+  assert.equal(reportSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-report'), true, '静止的较长阶段汇报同样统一走原生 CoT');
 
-  // 4. 活跃子代理并存且实质性阶段汇报已 complete=true 时，立即走 interimCard 而非先漏进 CoT 再转卡片
+  // 4. 活跃子代理并存且阶段汇报已 complete=true 时，立刻进入 CoT
   const { client: subClient } = await mock(t, 3000, '0.1.15', {
     providerThreads: [{ id: 'agy-pt', driver: 'antigravity' }],
     runs: [{ id: 'agy-run', status: 'running', providerThreadId: 'agy-pt' }],
@@ -1451,8 +1448,7 @@ test('releases quiescent streaming Agy pending updates to CoT or interimCard wit
     turnItems: [{ threadId: 'thread', runId: 'agy-run', id: 'item-sub-report', type: 'assistant_message', messageId: 'm-sub-report', status: 'completed', streaming: false, startedAt: freshAt, updatedAt: freshAt, ordinal: 1 }],
   });
   const subSnap = await subClient.snapshot('thread');
-  assert.equal(subSnap.messages.find(m => m.id === 'm-sub-report')?.interimCard, true, '活跃子代理下已落盘的实质性汇报应直接标为 interimCard');
-  assert.equal(subSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-sub-report'), false, '直接标为 interimCard 后不得同时进入 CoT');
+  assert.equal(subSnap.cotRuns?.[0]?.items.some(i => i.messageId === 'm-sub-report'), true, '活跃子代理下已落盘的阶段汇报应立刻进入 CoT');
 });
 
 test('redacts secrets in Codex reasoning, formats GPT/Codex subagent slugs, and maps claude alias', async t => {

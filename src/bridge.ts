@@ -484,20 +484,17 @@ export class Bridge {
     const pastProgress = new Map<string, Set<string>>();
     for (const message of snapshot.messages) {
       if (message.role !== 'assistant' || message.createdAt < binding.cutoff) continue;
-      const alreadyMirrored = Boolean(existingMirror.get(`message:${binding.thread_id}:${message.id}:0`));
       if (message.replyPlacement === 'progress') {
-        if (!alreadyMirrored) commentary.add(message.id);
+        commentary.add(message.id);
       } else if (message.replyPlacement !== 'answer' && message.replyPlacement !== 'pending' && message.runId && !commentary.has(message.id)) {
         // A steering boundary can infer an answer from prior progress. Keep
         // the recorded CoT placement unless T3 confirms an actual answer.
-        if (!alreadyMirrored) {
-          let ids = pastProgress.get(message.runId);
-          if (!ids) {
-            ids = this.cot.progressMessageIds(binding.thread_id, message.runId);
-            pastProgress.set(message.runId, ids);
-          }
-          if (ids.has(message.id)) commentary.add(message.id);
+        let ids = pastProgress.get(message.runId);
+        if (!ids) {
+          ids = this.cot.progressMessageIds(binding.thread_id, message.runId);
+          pastProgress.set(message.runId, ids);
         }
+        if (ids.has(message.id)) commentary.add(message.id);
       }
     }
     const managedGroupOwner = this.store.managedGroupThread(binding.chat_id);
@@ -529,11 +526,7 @@ export class Bridge {
       if (message.createdAt < binding.cutoff || this.store.isOrigin(message.id)) continue;
       const key = `message:${binding.thread_id}:${message.id}`;
       const old = existingMirror.get(`${key}:0`)?.created_at;
-      const interim = !this.store.isOrigin(message.id) && message.role === 'assistant' &&
-        ((message.interimCard === true && message.replyPlacement === 'pending') ||
-          (message.replyPlacement === 'progress' && Boolean(old)));
-      const willStageBody = message.id !== rootInputId && !commentary.has(message.id) &&
-        (!(message.replyPlacement === 'pending' && !old) || message.interimCard === true);
+      const willStageBody = message.id !== rootInputId && !commentary.has(message.id) && !(message.replyPlacement === 'pending' && !old);
       const legacyLayout = typeof old === 'string' && old < bodyLayoutSince;
       const embedInCard = willStageBody && !legacyLayout;
       const { topImages, cardImages, cardFiles, failedVisuals, deferredOutbox } = await syncMessageMedia(this.ctx, binding, target, message, embedInCard);
@@ -543,8 +536,7 @@ export class Bridge {
         const inputLabel = message.sideChatHandoff ? '侧聊回传' : message.inputSource === 'webhook' ? 'Webhook 触发' : message.inputSource === 'scheduled' ? '定时任务' : '用户消息';
         const footer = input ? { source: inputLabel, mention: undefined } : replyFooter(this.ctx, binding, message, run, managedGroup, run && steered.get(run.id));
         if (footer.mention) footer.mention = pendingReplyMention(this.store, `${key}:0`, footer.mention, run?.completedAt);
-        const label = input ? '用户消息' : interim ? '阶段进展' : message.complete ? 'T3 回复' : 'T3 正在回复';
-        const bodyComplete = Boolean(input || message.complete || interim);
+        const label = input ? '用户消息' : message.complete ? 'T3 回复' : 'T3 正在回复';
         const cotKey = !input && message.runId ? cotKeys.get(message.runId) : undefined;
         if (legacyLayout) {
           // Existing outbox indices keep their original 6,000-character boundaries.
@@ -552,14 +544,14 @@ export class Bridge {
           for (let i = 0; i < parts.length; i++) this.store.stage(`${key}:${i}`, target,
             card(label, parts[i]!, [], undefined, { ...footer, mention: i === 0 ? footer.mention : undefined }), cotKey);
         } else {
-          // 已完成或已静止发卡且未变更的正文，跳过重复的分页、Markdown AST 解析与字节测量；
-          // 内容、标签、附件或 footer 变化时重算并刷新签名缓存。
+          // 已完成且已投递过的正文，内容、附件和 footer 未变时跳过重复的分页、
+          // Markdown AST 解析与字节测量；有变化则重算并刷新签名缓存。
           const bodyAttachments = topImages.length || cardImages.length || cardFiles.length || failedVisuals.length
             ? { topImages, images: cardImages, files: cardFiles, failedVisuals, filesInThread: !target.rootId } : undefined;
-          const stable = bodyComplete && Boolean(existingMirror.get(`${key}:0`));
+          const stable = Boolean(input || message.complete) && Boolean(existingMirror.get(`${key}:0`));
           const sig = stable ? stableId('body-stage', JSON.stringify([message.text, label, footer, cotKey ?? '', bodyAttachments ?? null])) : undefined;
           if (sig === undefined || this.bodyStageCache.get(key) !== sig) {
-            await this.stageBody(key, target, message.text, bodyComplete, label, footer, cotKey, bodyAttachments);
+            await this.stageBody(key, target, message.text, Boolean(input || message.complete), label, footer, cotKey, bodyAttachments);
             if (sig !== undefined) this.rememberBodyStage(key, sig);
           }
         }

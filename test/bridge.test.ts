@@ -3091,7 +3091,7 @@ test('/agents command returns an empty notice or a sorted overview board card ca
   assert.equal(doc.body.elements.at(-1).content, "<font color='grey'>仅展示最近 12 / 14 个子任务</font>");
 });
 
-test('publishes quiescent interimCard reports directly, preserves them across later work, and upgrades in place when settled', async t => {
+test('streams quiescent pending progress into CoT without interim cards, then posts final reply card with mention when settled', async t => {
   const f = fixture(t);
   const cutoff = new Date().toISOString();
   f.store.setMeta('replyMentionsSince', cutoff);
@@ -3104,79 +3104,44 @@ test('publishes quiescent interimCard reports directly, preserves them across la
   snap.activeRunId = runId;
   snap.queueRuns = [{ id: runId, userMessageId: inputId, status: 'running', position: 0, held: false, steerPending: false, freshContext: false }];
   snap.messages.push(message(inputId, 'user', '执行长程巡检任务', { runId }));
-  const checkpoint = message('m-interim', 'assistant', '### 第 1 阶段结论\n\n- 根因 A 已定位\n- 等待定时器进入第 2 阶段', {
-    runId, complete: false, replyPlacement: 'pending', interimCard: true, providerLabel: 'Agy', model: 'Gemini 4 Neon',
+  const checkpoint = message('m-progress', 'assistant', '### 第 1 阶段结论\n\n- 根因 A 已定位\n- 等待定时器进入第 2 阶段', {
+    runId, complete: false, replyPlacement: 'pending', providerLabel: 'Agy', model: 'Gemini 4 Neon',
   });
   snap.messages.push(checkpoint);
-  snap.cotRuns = [{ threadId: 'main', runId, userMessageId: inputId, createdAt: now, status: 'inProgress', items: [] }];
+  snap.cotRuns = [{
+    threadId: 'main',
+    runId,
+    userMessageId: inputId,
+    createdAt: now,
+    status: 'inProgress',
+    items: [{ id: 'item-progress', messageId: 'm-progress', kind: 'reasoning', text: `**执行进展**\n${checkpoint.text}`, complete: false, timestamp: Date.now() }],
+  }];
 
-  // 1. 停顿期实质性汇报（即便 complete=false 且 replyPlacement=pending）立即直发阶段进展卡片
+  // 1. 停顿期阶段播报（即便较长且 complete=false）仅进入原生 CoT，不弹独立阶段进展卡片
   await f.bridge.tick();
-  const interimCard = findSent(f.feishu, '第 1 阶段结论');
-  assert.ok(interimCard, 'interimCard 应立即以独立卡片推送到飞书');
-  assert(interimCard.message.content.includes("<text_tag color='turquoise'>阶段进展</text_tag>"), '阶段卡片应带阶段进展标签');
-  assert(!interimCard.message.content.includes('<at id='), '运行中阶段卡片不得提前消耗 @ 提醒');
+  assert.equal(findSent(f.feishu, '第 1 阶段结论'), undefined, '停顿期阶段播报不应发出独立卡片');
+  assert(
+    f.feishu.cotEvents.some(ev => ev.content.includes('第 1 阶段结论')),
+    '停顿期阶段播报应通过原生 CoT 实时推送',
+  );
 
-  // 2. 后续定时器唤醒继续工作，该消息被时间线归为 progress：不得被吞或重复发卡，且保留卡片通道更新
+  // 2. 后续继续执行，该消息转为 progress，继续留在 CoT，不发卡片；整轮结束后仅最终回答发正式回复卡并 @owner
   checkpoint.complete = true;
   checkpoint.replyPlacement = 'progress';
-  delete checkpoint.interimCard;
-  checkpoint.text += '\n- 补充一条最终核验结果';
-  const beforeCount = f.feishu.sent.size;
-  await f.bridge.tick();
-  assert.equal(f.feishu.sent.size, beforeCount, '已发出的阶段卡变为 progress 后原地更新，不重复发新卡');
-  assert(interimCard.message.content.includes('补充一条最终核验结果'), '已有卡片应能收到正文补齐 PATCH');
-  assert(interimCard.message.content.includes("<text_tag color='turquoise'>阶段进展</text_tag>"), '转为 progress 后仍保留阶段进展标签');
-
-  // 3. 最终整轮完成并产出最终回复：最终回答正常获得 @ 提醒，未被阶段卡抢占
   snap.activeRunId = undefined;
   snap.queueRuns[0]!.status = 'completed';
   snap.queueRuns[0]!.completedAt = new Date().toISOString();
   snap.cotRuns[0]!.status = 'completed';
+  snap.cotRuns[0]!.items[0]!.complete = true;
   const finalMsg = message('m-final', 'assistant', '全部 38 题评测与归因已完成。', {
     runId, complete: true, replyPlacement: 'answer', providerLabel: 'Agy', model: 'Gemini 4 Neon',
   });
   snap.messages.push(finalMsg);
   await f.bridge.tick();
+  assert.equal(findSent(f.feishu, '第 1 阶段结论'), undefined, '阶段进展留在 CoT，不重复发独立卡片');
   const finalCard = findSent(f.feishu, '全部 38 题评测与归因已完成。');
   assert.ok(finalCard, '整轮结束后的最终回答应发出正式回复卡');
-  assert.match(finalCard.message.content, /<at id=\\"ou_owner\\"><\/at>/, '阶段卡不得抢占最终回答的 @ 提醒');
-});
-
-test('upgrades an interimCard in place to a final reply card when it becomes the run answer', async t => {
-  const f = fixture(t);
-  const cutoff = new Date().toISOString();
-  f.store.setMeta('replyMentionsSince', cutoff);
-  await f.bridge.accept(incoming('om_single_reply', '分析这个问题'));
-  await f.bridge.tick();
-  const inputId = f.t3.submissions[0]!.submission.messageId;
-  const snap = f.t3.active.get('main')!;
-  const now = new Date().toISOString();
-  const runId = 'single-reply-run';
-  snap.activeRunId = runId;
-  snap.queueRuns = [{ id: runId, userMessageId: inputId, status: 'running', position: 0, held: false, steerPending: false, freshContext: false }];
-  snap.messages.push(message(inputId, 'user', '分析这个问题', { runId }));
-  const report = message('m-only', 'assistant', '### 排查结论\n\n- 发现核心问题\n- 给出修复方案', {
-    runId, complete: false, replyPlacement: 'pending', interimCard: true, providerLabel: 'Agy', model: 'Gemini 4 Neon',
-  });
-  snap.messages.push(report);
-  await f.bridge.tick();
-  const sent = findSent(f.feishu, '发现核心问题');
-  assert.ok(sent, '停顿超时的汇报应先发阶段进展卡');
-  assert(sent.message.content.includes('阶段进展'), '停顿期发出的卡片应包含阶段进展标签');
-  const sentBefore = f.feishu.sent.size;
-
-  // 该消息最终成为整轮 answer：原地 PATCH 升级为正式 T3 回复卡，不重发第二张卡
-  snap.activeRunId = undefined;
-  snap.queueRuns[0]!.status = 'completed';
-  snap.queueRuns[0]!.completedAt = now;
-  report.complete = true;
-  report.replyPlacement = 'answer';
-  delete report.interimCard;
-  await f.bridge.tick();
-  assert.equal(f.feishu.sent.size, sentBefore, '晋升为最终回复时必须原地 PATCH 而非重复发送');
-  assert(!sent.message.content.includes('阶段进展'), '升级为正式回复卡后应移除阶段进展标签');
-  assert.match(sent.message.content, /<at id=\\"ou_owner\\"><\/at>/, '升级后应补齐最终回复底栏的 @ 提醒');
+  assert.match(finalCard.message.content, /<at id=\\"ou_owner\\"><\/at>/, '最终回答正常获得 @ 提醒');
 });
 
 test('backs off full-round sync for bindings whose T3 thread returns HTTP 404', async t => {

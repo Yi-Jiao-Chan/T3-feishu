@@ -102,7 +102,6 @@ export interface ChatMessage {
   sideChatHandoff?:true;
   inputSource?: 'scheduled' | 'webhook';
   replyPlacement?:'answer'|'boundary-answer'|'progress'|'pending';
-  interimCard?: true;
   providerLabel?: string;
   model?: string;
   effort?: string;

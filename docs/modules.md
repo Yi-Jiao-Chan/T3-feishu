@@ -31,7 +31,7 @@
 | [src/t3-projection-cache.ts](../src/t3-projection-cache.ts) | 维护 64 条目 LRU 的 `#watchedThreads`/`#projections`/`#history` 缓存、WS 增量事件合并与断连/回滚/乱序失效 | `ThreadHistory`, `ProjectionCache` |
 | [src/t3-projection.ts](../src/t3-projection.ts) | 将原始投影与历史数据规范化为 `ThreadSnapshot`，处理 Agy/Claude/OpenCode 推理筛选与压缩、HTML 视觉挂载、CoT 组装、子 Agent 与请求映射及子线程活动提取 | `approvedDecisions`, `providerNames`, `effortDescriptor`, `toThread`, `toQueueRuns`, `extractSubagentActivity`, `buildThreadSnapshot` 等 |
 | [src/t3-metrics.ts](../src/t3-metrics.ts) | 追踪 WS 实时吐字事件（`STREAM_GAP_MS = 3500` ms 间隙剔除、512 run 容量上限），计算每轮 TTFT、单步/多步工具 tok/s、耗时与 token 用量 | `effortOptionIds`, `RunStreamMetrics`, `RunStreamTracker`, `completedTurnUsages`, `runReplyMetadata` |
-| [src/reply-timeline.ts](../src/reply-timeline.ts) | 按轮次时间线与 steering/问答边界判定 assistant 消息应归入独立正文卡还是 CoT 进度流，并提供停顿期实质性汇报识别 | `replyPlacements`, `isSubstantiveUpdate` |
+| [src/reply-timeline.ts](../src/reply-timeline.ts) | 按轮次时间线与 steering/问答边界判定 assistant 消息应归入独立正文卡还是 CoT 进度流 | `replyPlacements` |
 | [src/usage-limits.ts](../src/usage-limits.ts) | 解析 T3 返回的 provider 额度窗口，按引擎和模型池匹配对应窗口并格式化重置倒计时 | `ProviderUsageLimits`, `parseProviderUsageLimits`, `selectProviderQuotaWindows`, `formatQuotaReset` |
 
 ## 4. 飞书通道与协议适配

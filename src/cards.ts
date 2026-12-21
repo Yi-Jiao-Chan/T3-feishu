@@ -469,8 +469,7 @@ function imageElements(images: CardImage[]): Json[] {
 }
 
 export function card(title: string, text: string, buttons: CardButton[] = [], questions?: PendingRequest['questions'], options: CardOptions = {}): PlatformMessage {
-  const interim = title === '阶段进展';
-  const reply = title === 'T3 回复' || title === 'Agy / T3 回复' || title === 'T3 正在回复' || interim;
+  const reply = title === 'T3 回复' || title === 'Agy / T3 回复' || title === 'T3 正在回复';
   const streaming = title === 'T3 正在回复';
   const input = title === '用户消息';
   const sideChat = title === 'T3 侧聊';
@@ -542,8 +541,6 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
         }
         if(streaming){
           line1Parts.push(`<font color='blue'>生成中…</font>`);
-        }else if(interim){
-          line1Parts.push(`<text_tag color='turquoise'>阶段进展</text_tag>`);
         }
         let line1=line1Parts.join(' ');
 

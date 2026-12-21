@@ -572,7 +572,7 @@ test('newSessionPickerCard renders plan B two-column layout and card() supports 
   assert.deepEqual(btn.behaviors, [{ type: 'open_url', default_url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_123' }]);
 });
 
-test('paginateBody caps native table components at 5 per card and card() renders interim progress badge', () => {
+test('paginateBody caps native table components at 5 per card', () => {
   const table = (idx: number) => [
     `### 表格 ${idx}`,
     '| 列1 | 列2 | 列3 | 列4 |',
@@ -589,13 +589,4 @@ test('paginateBody caps native table components at 5 per card and card() renders
   }
   assert.equal(pages[0]!.filter(el => el.tag === 'table').length, 5);
   assert.equal(pages[1]!.filter(el => el.tag === 'table').length, 2);
-
-  const interim = JSON.parse(card('阶段进展', '阶段性结论正文', [], undefined, {
-    footerLayout: { identity: 'Agy · Gemini 4 Neon', perf: [] },
-  }).content);
-  assert.equal(interim.config.width_mode, 'default', '阶段进展卡片沿用正文宽卡模式');
-  assert(
-    interim.body.elements.some((el: { content?: string }) => String(el.content ?? '').includes("<text_tag color='turquoise'>阶段进展</text_tag>")),
-    '阶段进展卡片应在底栏展示阶段进展标签',
-  );
 });

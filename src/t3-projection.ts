@@ -1,5 +1,5 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
-import { isSubstantiveUpdate, replyPlacements } from './reply-timeline.js';
+import { replyPlacements } from './reply-timeline.js';
 import { clipPreview, publicToolText, toolPreview, toolSummaryTitle } from './tool-preview.js';
 import { selectProviderQuotaWindows, type ProviderUsageLimits } from './usage-limits.js';
 import { completedTurnUsages, effortOptionIds, runReplyMetadata, type RunStreamMetrics } from './t3-metrics.js';
@@ -694,25 +694,13 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
     (hasLiveSubagent && message.complete) ||
     nowMs - messageActivityAt(projected, message) >= pendingWaitThreshold(projected);
   // T3 的 Agy 适配层在进入定时/子代理等待期时不会主动关闭 assistant_message 的
-  // streaming 标志；按文本静止超时判定已说完的停顿期实质性汇报，直推阶段卡片。
-  for (const projected of orderedItems) {
-    if (projected.type !== 'assistant_message') continue;
-    const msgId = optional(projected.messageId);
-    if (!msgId || placements.get(msgId) !== 'pending') continue;
-    const message = messages.get(msgId);
-    if (!message || message.role !== 'assistant' || !message.text.trim()) continue;
-    if (isSubstantiveUpdate(message.text) && pendingSettled(projected, message)) {
-      message.interimCard = true;
-    }
-  }
-  // A pending message that is not promoted to an interim card escapes into CoT
-  // once its text stays quiescent (even if T3 keeps streaming=true during a wait)
-  // or immediately when already settled alongside a live delegated agent.
+  // streaming 标志；按文本静止超时（或活跃子代理下已落盘）将停顿期阶段播报统一
+  // 放行进原生 CoT，聊天底部保持活跃 CoT，仅在整轮结束或边界时发正式卡片。
   const pendingAsProgress = (projected: Json): boolean => {
     const msgId = string(projected.messageId);
     if (placements.get(msgId) !== 'pending') return false;
     const message = messages.get(msgId);
-    if (message?.role !== 'assistant' || message.interimCard || !message.text.trim()) return false;
+    if (message?.role !== 'assistant' || !message.text.trim()) return false;
     return pendingSettled(projected, message);
   };
   const reasoning: Reasoning[] = [];
@@ -721,8 +709,7 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
   const pendingVisualsByRun = new Map<string, RenderedVisual[]>();
   const lastAnswerByRun = new Map<string, ChatMessage>();
   const isVisualHost = (msg: ChatMessage | undefined): msg is ChatMessage =>
-    Boolean(msg && msg.role === 'assistant' &&
-      ((msg.replyPlacement !== 'progress' && msg.replyPlacement !== 'pending') || msg.interimCard === true));
+    Boolean(msg && msg.role === 'assistant' && msg.replyPlacement !== 'progress' && msg.replyPlacement !== 'pending');
   for (const projected of orderedItems) {
     if (projected.type === 'assistant_message') {
       const msgId = optional(projected.messageId);

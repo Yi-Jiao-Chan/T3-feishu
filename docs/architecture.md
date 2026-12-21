@@ -104,7 +104,7 @@ flowchart LR
 关键处理顺序：
 - **先记指标再查缓存**：`T3Client.#receive()` 收到事件帧时，先调用 `streamTracker.record()` 再调用 `cache.applyEvent()`，保证即使对应会话尚未缓存 projection，也不会丢失首字时间（TTFT）与活跃吐字窗口。
 - **CoT 优先于正文**：正文卡片的 `outbox` 行记录 `cot_key`。只要关联的原生 CoT 流尚未发出首条消息，`deliveries()` 会暂缓对应正文卡片投递，保证飞书聊天流中 CoT 进度位于最终回复上方。
-- **长程停顿期阶段分流**：当运行中的 `pending` 助手播报文本静止超时（常规 5 秒，挂有活跃子 Agent 或 `schedule` 等待时 2 秒），即便上游仍保留 `streaming: true`，也会自动按内容分流——实质性汇报直推带「阶段进展」标签的独立卡片（不提前消耗最终 `@` 提醒，后续继续工作时保留卡片更新，若最终成为整轮答复则原地 PATCH 升级为正式回复卡）；短状态提示则落入原生 CoT 进度流。
+- **长程停顿期进 CoT**：当运行中的 `pending` 助手播报文本静止超时（常规 5 秒，挂有活跃子 Agent 或 `schedule` 等待时 2 秒），即便上游仍保留 `streaming: true`，也会自动放行进入原生 CoT 进度流；聊天底部始终保留活跃 CoT 以便确认执行状态，仅在整轮结束或明确边界时发送正式回复卡片。
 - **附件紧跟主卡**：`syncMessageMedia()` 产出的文件附件与错误提示放入 `deferredOutbox`，在 `stageBody()` 完成后以 `after_key = message:<threadId>:<msgId>:0` 入队，确保主卡先送达，附件再按需回复在主卡话题内。
 - **两阶段 `flush()`**：`flush()` 先投递就绪的 `outbox` 卡片，随即针对刚送达正文卡的会话重新同步队列状态并刷新飞书消息表情（如 `OnIt` 切为 `CheckMark`），再推进 `cot.flush()`，最后再补一轮 `flushCards()` 与表情同步，消除状态滞后。
 

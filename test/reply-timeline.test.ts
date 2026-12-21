@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isSubstantiveUpdate, replyPlacements } from '../src/reply-timeline.js';
+import { replyPlacements } from '../src/reply-timeline.js';
 import type { ChatMessage, Json } from '../src/types.js';
 
 function feed(){
@@ -109,12 +109,6 @@ test('demotes unclassified Agy messages after real tools but keeps schedule wait
   assert.equal(f.place('running', true)['step-1'], 'pending', 'schedule 定时等待不算继续干活');
   f.work('command_execution');
   assert.equal(f.place('running', true)['step-1'], 'progress', '即便 phase 为 undefined，出现实质工具后应立即转为 progress');
-
-  assert.equal(isSubstantiveUpdate('正在拉取数据，稍候。'), false, '中文短过渡语不应算实质汇报');
-  assert.equal(isSubstantiveUpdate('Reviewing the working tree changes across core modules before proceeding.'), false, '英文动名词过程旁白不应算实质汇报');
-  assert.equal(isSubstantiveUpdate('已设好 10 分钟定时唤醒，届时汇总进度。'), false, '不足 120 字的单段简短状态提示留在 CoT');
-  assert.equal(isSubstantiveUpdate('独立评审已完成，发现两处根因：\n\n- 根因一：事件流未关闭\n- 根因二：门控阻塞'), true, '含多段/列表的实质阶段汇报应判为 substantive');
-  assert.equal(isSubstantiveUpdate('### 阶段结论\n已定位主要退化来源。'), true, '含 Markdown 标题的阶段汇报应判为 substantive');
 });
 
 test('demotes unclassified Claude/Codex messages once real tools follow and ignores TodoWrite housekeeping', () => {

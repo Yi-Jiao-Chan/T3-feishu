@@ -39,16 +39,6 @@ function shortNarration(text:string):boolean{
     (interimNarration.test(text)||zhInterimNarration.test(text));
 }
 
-// 识别停顿期具备实质信息量的阶段汇报（排除短过程过渡句与纯过程旁白），用于决定是否直发独立卡片。
-export function isSubstantiveUpdate(raw:string):boolean{
-  const text=raw.trim();
-  if(!text||shortNarration(text))return false;
-  if(richText.test(text))return true;
-  if((text.match(listLine)?.length??0)>=2)return true;
-  if(text.includes('\n\n')&&text.length>=60)return true;
-  return text.length>=120;
-}
-
 function priorAnswer(entries:Entry[],index:number,skip:(entry:Entry)=>boolean){
   for(let i=index-1;i>=0;i--){
     const entry=entries[i]!;
