@@ -171,7 +171,7 @@ const compactCard = (elements: Json[]): PlatformMessage => ({
   })),
 });
 
-export function subagentCard(agent: Subagent, interactive: boolean): PlatformMessage {
+export function subagentCard(agent: Subagent, interactive: boolean, origin?: string): PlatformMessage {
   const finished = finishedSubagentStatuses.has(agent.status);
   const titleLine = `${subagentStatusTag(agent)} **${footerText(agent.title)}**`;
   const meta = [
@@ -193,15 +193,17 @@ export function subagentCard(agent: Subagent, interactive: boolean): PlatformMes
       elements.push(panel('展开摘要', footerText(cleaned), false));
     }
   }
-  const hint = interactive
+  const baseHint = interactive
     ? (finished ? '回复话题查看或继续' : '回复话题继续 · /stop 停止')
     : '仅同步状态';
+  const originPrefix = origin ? `来自${truncateText(origin, 36)} · ` : '';
+  const hint = `${originPrefix}${baseHint}`;
   elements.push({ tag: 'hr', margin: '0px' });
   elements.push({ tag: 'markdown', content: `<font color='grey'>${footerText(hint)}</font>`, text_size: 'notation', margin: '0px' });
   return compactCard(elements);
 }
 
-// 不可交互的只读子任务聚合在主群的一张看板卡里，避免每派发一个子任务就单独发一张卡刷屏。
+// 不可交互的只读子任务聚合在所属会话的一张看板卡里，避免每派发一个子任务就单独发一张卡刷屏。
 export function subagentBoardCard(
   agents: Subagent[],
   options?: { heading?: string; part?: number; totalCount?: number },

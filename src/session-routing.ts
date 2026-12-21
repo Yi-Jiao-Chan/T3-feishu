@@ -3,7 +3,7 @@ import { isAbsolute, relative, sep } from 'node:path';
 import type { Config } from './config.js';
 import { Store, stableId, type Binding } from './store.js';
 import { card, errorCode, errorFields, finishedSubagentStatuses, subagentBoardCard, subagentCard } from './cards.js';
-import { FeishuRateLimitError, UncertainWriteError, type FeishuPort, type Json, type Subagent, type SubagentActivity, type T3Port, type ThreadInfo, type ThreadSnapshot } from './types.js';
+import { FeishuRateLimitError, UncertainWriteError, type FeishuPort, type Json, type Subagent, type SubagentActivity, type T3Port, type Target, type ThreadInfo, type ThreadSnapshot } from './types.js';
 
 export function managedGroupName(thread: ThreadInfo): string {
   const title = thread.title.trim().replace(/^(?:(?:📌\s*)?🤖\s*)+/u, '') || 'T3 会话';
@@ -23,7 +23,7 @@ export const managedTopicKey = (key: string) => key.startsWith('subagent:') || k
 
 const MAX_BOARD_AGENTS = 8;
 
-// 只读子任务的看板批次：按轮次（runId）和单卡上限（8 个）聚合在主群看板卡里，
+// 只读子任务的看板批次：按轮次（runId）和单卡上限（8 个）聚合在所属会话的看板卡里，
 // 最多保留最近 30 个批次，新轮次自动开启新卡片置底展示。
 type SubagentBoard = { boardId: string; agentIds: string[]; active: boolean; runId?: string; part?: number };
 
@@ -275,6 +275,16 @@ export function syncSubagents(
   snapshot: ThreadSnapshot,
 ): void {
   const since = ctx.store.meta('subagentTopicsSince')!;
+  const target: Target = { chatId: binding.chat_id, rootId: binding.root_id || undefined };
+  const topicOrigin = binding.root_id
+    ? (() => {
+        const kind = binding.subagent_parent_id ? '子任务' : parentBindingId(ctx.store, binding) ? '侧聊' : '话题';
+        const label = binding.title.replace(/\s+/gu, ' ').trim();
+        const chars = Array.from(label);
+        const short = chars.length > 24 ? `${chars.slice(0, 23).join('')}…` : label;
+        return short ? `${kind}「${short}」` : kind;
+      })()
+    : undefined;
   const rawBoards = ctx.store.meta(`subagentBoards:${binding.thread_id}`);
   const boards = parseSubagentBoards(rawBoards);
   const agents = new Map((snapshot.subagents ?? []).map(agent => [agent.id, agent]));
@@ -297,12 +307,12 @@ export function syncSubagents(
       if (delivered) activateTopic(ctx.store, key, binding.chat_id, delivered, ctx.onTopicActivated);
       // A topic root must be a standalone group message, including for
       // delegated agents launched from an existing Feishu topic.
-      ctx.store.stage(key, { chatId: binding.chat_id }, subagentCard(agent, interactive));
+      ctx.store.stage(key, { chatId: binding.chat_id }, subagentCard(agent, interactive, topicOrigin));
       continue;
     }
     if (delivered) {
       // 升级前已发出的独立只读卡继续原地更新，避免更换卡片位置。
-      ctx.store.stage(key, { chatId: binding.chat_id }, subagentCard(agent, false));
+      ctx.store.stage(key, target, subagentCard(agent, false));
       continue;
     }
     if (existingBoard) involved.add(existingBoard.boardId);
@@ -377,7 +387,7 @@ export function syncSubagents(
     if (encodedItems !== ctx.store.meta(`subagentBoardItems:${board.boardId}`)) {
       ctx.store.setMeta(`subagentBoardItems:${board.boardId}`, encodedItems);
     }
-    ctx.store.stage(`subagent-board:${board.boardId}`, { chatId: binding.chat_id }, subagentBoardCard(rendered, { part: board.part }));
+    ctx.store.stage(`subagent-board:${board.boardId}`, target, subagentBoardCard(rendered, { part: board.part }));
   }
   const serialized = JSON.stringify(boards);
   if (serialized !== (rawBoards ?? '[]')) ctx.store.setMeta(`subagentBoards:${binding.thread_id}`, serialized);

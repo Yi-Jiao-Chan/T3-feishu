@@ -3309,3 +3309,86 @@ test('scopes /notify at to topic > group > global with private chat as global an
   assert.match(findSent(f.feishu, 'After reset in A')!.message.content, /<at id=\\"ou_owner\\"><\/at>/, '群 A reset 后应恢复继承全局 on');
   assert.match(findSent(f.feishu, 'After reset in side')!.message.content, /<at id=\\"ou_owner\\"><\/at>/, '话题 reset 后应随群 A 继承全局 on');
 });
+
+test('side-chat read-only subagent boards stay inside the side-chat topic and never block main-group replies', async t => {
+  const f = fixture(t);
+  const now = new Date().toISOString();
+  const sideRoot = 'om_side_subagent_root';
+  f.store.bind('side-sub', { chatId: chat, rootId: sideRoot }, '排查日志侧聊', oldTimestamp);
+  f.store.setMeta('route:desktop-side:side-sub', JSON.stringify({
+    threadId: 'side-sub', parentId: 'main', title: '排查日志侧聊', cutoff: oldTimestamp,
+  }));
+  const side = thread('side-sub', { parentId: 'main', sideChat: true, title: '排查日志侧聊' });
+  side.subagents = [
+    { id: 'side-r1', title: '检索日志', status: 'running', runId: 'run-1', startedAt: now, updatedAt: now },
+  ];
+  f.t3.active.set('side-sub', side);
+  await f.bridge.tick();
+
+  const boards = () => [...f.feishu.sent.values()].filter(sent => sent.message.content.includes('子任务进度'));
+  assert.equal(boards().length, 1, '侧聊只读子任务应发出 1 张看板卡');
+  assert.deepEqual(boards()[0]!.target, { chatId: chat, rootId: sideRoot }, '侧聊看板卡必须留在侧聊话题内而非群主流');
+
+  // 状态变化继续原地更新同一张侧聊看板卡
+  side.subagents[0]!.status = 'completed';
+  side.subagents[0]!.completedAt = new Date(Date.parse(now) + 30_000).toISOString();
+  side.subagents[0]!.updatedAt = side.subagents[0]!.completedAt;
+  await f.bridge.tick();
+  assert.equal(boards().length, 1, '完成态更新不得新建卡片');
+  assert.equal(f.feishu.updates.filter(u => u.id === boards()[0]!.id).length, 1, '侧聊看板卡应原地更新');
+
+  // 在侧聊中发 /agents 也回复到侧聊话题内
+  await f.bridge.accept({ ...incoming('om_side_agents_cmd', '/agents'), isPrivate: false, mentioned: true, rootId: sideRoot });
+  await f.bridge.tick();
+  const overview = findSent(f.feishu, '会话子任务总览');
+  assert.deepEqual(overview?.target, { chatId: chat, rootId: sideRoot }, '侧聊 /agents 总览应留在侧聊话题内');
+
+  // 第二轮侧聊看板卡发送丢失回执时，不得干扰主群普通回复的路由
+  f.feishu.loseNextSendAck = true;
+  side.subagents = [
+    ...side.subagents,
+    { id: 'side-r2', title: '复核指标', status: 'running', runId: 'run-2', startedAt: now, updatedAt: now },
+  ];
+  await f.bridge.tick();
+  assert.equal(boards().length, 2, '新一轮应开启第 2 张侧聊看板卡');
+  assert.deepEqual(boards()[1]!.target, { chatId: chat, rootId: sideRoot }, '第 2 张侧聊看板卡也必须留在侧聊话题内');
+
+  await f.bridge.accept({ ...incoming('om_main_plain_reply', '主会话继续执行'), isPrivate: false, mentioned: true, rootId: 'om_plain_msg_in_main' });
+  await f.bridge.accept({ ...incoming('om_side_followup', '侧聊补充排查'), isPrivate: false, mentioned: true, rootId: sideRoot });
+  await f.bridge.tick();
+  assert.ok(f.t3.submissions.some(s => s.threadId === 'main' && s.submission.text.includes('主会话继续执行')),
+    '侧聊看板卡回执未确认时，不得被 managedTopic 误判并阻塞主群普通回复');
+  assert.ok(f.t3.submissions.some(s => s.threadId === 'side-sub' && s.submission.text.includes('侧聊补充排查')),
+    '侧聊内部后续输入应正常路由到侧聊会话');
+});
+
+test('interactive subagent launched from a side chat opens a standalone group topic with side-chat origin while read-only peers stay in the side chat', async t => {
+  const f = fixture(t);
+  const now = new Date().toISOString();
+  const sideRoot = 'om_side_mixed_root';
+  const longSideTitle = '这是一条超过二十四个字的侧聊标题用于验证截断后依然保留右引号';
+  f.store.bind('side-mixed', { chatId: chat, rootId: sideRoot }, longSideTitle, oldTimestamp);
+  f.store.setMeta('route:desktop-side:side-mixed', JSON.stringify({
+    threadId: 'side-mixed', parentId: 'main', title: longSideTitle, cutoff: oldTimestamp,
+  }));
+  const side = thread('side-mixed', { parentId: 'main', sideChat: true, title: longSideTitle });
+  side.subagents = [
+    { id: 'ro-in-side', title: '侧聊只读调研', status: 'running', runId: 'run-m', startedAt: now, updatedAt: now },
+    { id: 'delegated-in-side', childThreadId: 'child-from-side', title: '侧聊委派实现', status: 'running', startedAt: now, updatedAt: now },
+  ];
+  f.t3.active.set('side-mixed', side);
+  f.t3.active.set('child-from-side', thread('child-from-side', { parentId: 'side-mixed', subagentParentId: 'side-mixed', provider: 'claudeAgent' }));
+  await f.bridge.tick();
+
+  const board = [...f.feishu.sent.values()].find(sent => sent.message.content.includes('子任务进度'))!;
+  assert.ok(board, '只读子任务应生成看板卡');
+  assert.deepEqual(board.target, { chatId: chat, rootId: sideRoot }, '同轮只读子任务看板必须留在侧聊话题内');
+  assert.ok(board.message.content.includes('侧聊只读调研'), '看板应包含只读子任务');
+  assert.ok(!board.message.content.includes('侧聊委派实现'), '可交互委派子任务不并入只读看板');
+
+  const interactiveCard = findSent(f.feishu, '侧聊委派实现')!;
+  assert.deepEqual(interactiveCard.target, { chatId: chat, rootId: undefined }, '可交互委派子任务因飞书单层话题限制保持为顶级话题根');
+  assert.equal(f.store.binding('child-from-side')?.root_id, interactiveCard.id, '可交互委派子任务应激活独立话题');
+  assert.match(interactiveCard.message.content, /来自侧聊「这是一条超过二十四个字的侧聊标题用于验证截断后…」 · 回复话题继续/,
+    '从侧聊发起的顶级委派卡片应注明侧聊来源并保留闭合引号');
+});

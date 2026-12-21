@@ -113,9 +113,10 @@ export class Store {
   managedTopic(chatId: string, rootId: string): Pick<Delivery, 'key'|'message_id'|'state'>|undefined {
     // An accepted send with a lost receipt can expose its topic before we know
     // its message ID. Hold unknown roots until the idempotent send reconciles.
-    // subagent-board 不是话题，但用户回复看板卡时也要识别出来并给出只读提示。
+    // 仅匹配顶级群消息（root_id=''）：话题内部发送的看板卡无法开启二级话题，
+    // 不能因回执未确认而误拦截群主流里的普通回复。
     return this.db.prepare(`SELECT key,message_id,state FROM outbox
-      WHERE chat_id=? AND (key LIKE 'subagent:%' OR key LIKE 'subagent-board:%' OR key LIKE 'desktop-side:%') AND
+      WHERE chat_id=? AND root_id='' AND (key LIKE 'subagent:%' OR key LIKE 'subagent-board:%' OR key LIKE 'desktop-side:%') AND
         (message_id=? OR (message_id IS NULL AND first_attempt_at>0))
       ORDER BY message_id IS NULL,state='needs-review' LIMIT 1`).get(chatId,rootId) as unknown as Pick<Delivery, 'key'|'message_id'|'state'>|undefined;
   }
