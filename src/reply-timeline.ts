@@ -117,5 +117,12 @@ export function replyPlacements(
       }
     }
   }
+  // WS 增量事件中 message.created 可能先于 turn-item.created 到达缓存；
+  // 只要所属轮次仍在执行中，尚未拿到对应 turn-item 的 assistant 消息必须先挂起为
+  // pending，避免被桥直接当成正式回复卡发到群里并提前冻结底栏元数据。
+  for(const message of messages.values()){
+    if(message.role!=='assistant'||result.has(message.id))continue;
+    if(message.runId&&active.has(message.runId))result.set(message.id,'pending');
+  }
   return result;
 }

@@ -43,6 +43,7 @@ const QUIESCENT_MS = 5_000;
 const LIVE_WAIT_QUIESCENT_MS = 2_000;
 
 export const providerNames: Record<string, string> = { antigravity: 'Agy', claudeAgent: 'Claude Code', codex: 'Codex' };
+const deferFinalDrivers = new Set(['antigravity', 'claudeAgent', 'opencode']);
 const subagentStatuses = new Set<unknown>(['idle', 'pending', 'running', 'waiting', 'completed', 'failed', 'cancelled', 'interrupted']);
 
 type PreviewImage = { pngPath?: string; imageBase64?: string; imageMimeType?: string; width?: number; height?: number };
@@ -656,10 +657,14 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
     return userMessageId && runId ? [{ userMessageId, runId, status: string(item.status) }] : [];
   });
   const orderedItems = [...projectedItems.values()].sort((a, b) => number(a.ordinal) - number(b.ordinal));
-  const driverForItem = (item: Json) => providerDrivers.get(item.providerThreadId) ?? providerDrivers.get(runProviderThreads.get(string(item.runId)));
-  // Agy also tags running commentary with final_answer. Use the actual
-  // turn and timeline boundaries before publishing it as a separate reply.
-  const placements = replyPlacements(orderedItems, messages, projectedRuns, item => driverForItem(item) === 'antigravity');
+  const driverForItem = (item: Json) =>
+    providerDrivers.get(item.providerThreadId)
+    ?? providerDrivers.get(runProviderThreads.get(string(item.runId)))
+    ?? optional(record(item.nativeItemRef).driver);
+  // Agy / Claude Code / OpenCode 均无模型原生 commentary/final_answer 阶段语义，
+  // 需按实际轮次与工具边界延后判定 final_answer，避免中途播报误发独立卡片；
+  // Codex 保留原生 final_answer 实时流式出卡体验。
+  const placements = replyPlacements(orderedItems, messages, projectedRuns, item => deferFinalDrivers.has(String(driverForItem(item))));
   for (const [id, placement] of placements) messages.get(id)!.replyPlacement = placement;
   const subagents = projectSubagents(threadId, [...history.subagents, ...rows(projection.subagents)], credentials, providerLabels, modelLabels);
   const hasLiveSubagent = subagents.some(agent =>

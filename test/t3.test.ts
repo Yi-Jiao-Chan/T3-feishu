@@ -1501,3 +1501,107 @@ test('redacts secrets in Codex reasoning, formats GPT/Codex subagent slugs, and 
   );
   void requests;
 });
+
+test('holds Claude and Codex WS messages as pending until turn-item arrives and defers Claude/OpenCode final_answer', async t => {
+  const { client, requests, push } = await mock(t);
+  await client.snapshot('thread');
+  await waitFor(() => requests.some(request => request.tag === 'orchestration.subscribeThread'));
+  const subId = String(requests.find(request => request.tag === 'orchestration.subscribeThread')?.id);
+  const acks = () => requests.filter(frame => frame._tag === 'Ack').length;
+  await waitFor(() => acks() >= 2);
+
+  // 1. Claude Code：WS 中 message.created 先于 turn-item.created 到达时，必须保持 pending，不得漏成正式回复卡
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'snapshot', snapshotSequence: 30, projection: {
+      thread: mainThread,
+      providerThreads: [{ id: 'pt-claude', driver: 'claudeAgent' }],
+      runs: [{ id: 'run-c', status: 'running', ordinal: 1, providerThreadId: 'pt-claude', modelSelection: { instanceId: 'claude-work' } }],
+      messages: [],
+      turnItems: [],
+      visibleTurnItems: [],
+    }, hasMoreHistory: false },
+  ] });
+  await waitFor(() => acks() >= 3);
+
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 31, event: { type: 'message.created', payload: {
+      id: 'c-mid-1', threadId: 'thread', role: 'assistant', text: '目录是空的，我先加载 skill 看看。', streaming: false, runId: 'run-c', createdAt: new Date().toISOString(),
+    } } },
+  ] });
+  await waitFor(() => acks() >= 4);
+  let snap = await client.snapshot('thread');
+  assert.equal(snap.messages.find(m => m.id === 'c-mid-1')?.replyPlacement, 'pending', 'Claude message.created 先到时必须先标 pending');
+
+  // 随后 turn-item.created 与后续工具到达，顺滑归入 CoT 执行进展
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 32, event: { type: 'turn-item.created', payload: {
+      id: 'item-c-mid-1', threadId: 'thread', runId: 'run-c', type: 'assistant_message', messageId: 'c-mid-1', text: '目录是空的，我先加载 skill 看看。', streaming: false, status: 'completed', ordinal: 1, startedAt: time, updatedAt: time,
+    } } },
+    { kind: 'event', sequence: 33, event: { type: 'turn-item.created', payload: {
+      id: 'item-c-tool-1', threadId: 'thread', runId: 'run-c', type: 'dynamic_tool', toolName: 'Skill', status: 'running', ordinal: 2, startedAt: time, updatedAt: time,
+    } } },
+  ] });
+  await waitFor(() => acks() >= 5);
+  snap = await client.snapshot('thread');
+  assert.equal(snap.messages.find(m => m.id === 'c-mid-1')?.replyPlacement, 'progress', 'Claude 后续工具出现后应归为 progress');
+  assert.equal(snap.cotRuns?.find(r => r.runId === 'run-c')?.items.some(i => i.messageId === 'c-mid-1'), true, 'Claude 阶段进展应进入 CoT');
+
+  // 2. Codex：message.created 先到时同样挂起 pending（防 commentary 泄漏）；turn-item 到达后 commentary 进 CoT，final_answer 实时直出卡片
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'snapshot', snapshotSequence: 40, projection: {
+      thread: mainThread,
+      providerThreads: [{ id: 'pt-codex', driver: 'codex' }],
+      runs: [{ id: 'run-x', status: 'running', ordinal: 2, providerThreadId: 'pt-codex', modelSelection: { instanceId: 'codex-work' } }],
+      messages: [],
+      turnItems: [],
+      visibleTurnItems: [],
+    }, hasMoreHistory: false },
+  ] });
+  await waitFor(() => acks() >= 6);
+
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 41, event: { type: 'message.created', payload: {
+      id: 'x-commentary', threadId: 'thread', role: 'assistant', text: 'Checking repo state...', streaming: false, runId: 'run-x', createdAt: new Date().toISOString(),
+    } } },
+  ] });
+  await waitFor(() => acks() >= 7);
+  snap = await client.snapshot('thread');
+  assert.equal(snap.messages.find(m => m.id === 'x-commentary')?.replyPlacement, 'pending', 'Codex message.created 先于 turn-item 到达时必须挂起 pending');
+
+  push({ _tag: 'Chunk', requestId: subId, values: [
+    { kind: 'event', sequence: 42, event: { type: 'turn-item.created', payload: {
+      id: 'item-x-comm', threadId: 'thread', runId: 'run-x', type: 'assistant_message', phase: 'commentary', messageId: 'x-commentary', text: 'Checking repo state...', streaming: false, status: 'completed', ordinal: 1, startedAt: time, updatedAt: time,
+    } } },
+    { kind: 'event', sequence: 43, event: { type: 'message.created', payload: {
+      id: 'x-final', threadId: 'thread', role: 'assistant', text: 'All tests pass.', streaming: true, runId: 'run-x', createdAt: new Date().toISOString(),
+    } } },
+    { kind: 'event', sequence: 44, event: { type: 'turn-item.created', payload: {
+      id: 'item-x-final', threadId: 'thread', runId: 'run-x', type: 'assistant_message', phase: 'final_answer', messageId: 'x-final', text: 'All tests pass.', streaming: true, status: 'running', ordinal: 2, startedAt: time, updatedAt: time,
+    } } },
+  ] });
+  await waitFor(() => acks() >= 8);
+  snap = await client.snapshot('thread');
+  assert.equal(snap.messages.find(m => m.id === 'x-commentary')?.replyPlacement, 'progress', 'Codex commentary 应归入 progress');
+  assert.equal(snap.messages.find(m => m.id === 'x-final')?.replyPlacement, 'answer', 'Codex 原生 final_answer 保留实时卡片输出');
+
+  // 3. Claude Code 与 OpenCode 中途即使偶发 phase=final_answer（含仅通过 nativeItemRef.driver 识别），也应延后判定并在出现后续工具时归入 progress
+  const { client: deferClient } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [{ id: 'pt-oc', driver: 'opencode' }],
+    runs: [
+      { id: 'run-oc', status: 'running', providerThreadId: 'pt-oc' },
+      { id: 'run-cl-ref', status: 'running' },
+    ],
+    messages: [
+      { id: 'oc-wait', threadId: 'thread', runId: 'run-oc', role: 'assistant', text: '正在等待并行调研结果返回。', createdAt: new Date().toISOString(), streaming: false },
+      { id: 'cl-mid', threadId: 'thread', runId: 'run-cl-ref', role: 'assistant', text: '先检查配置再继续。', createdAt: new Date().toISOString(), streaming: false },
+    ],
+    turnItems: [
+      { id: 'item-oc-wait', threadId: 'thread', runId: 'run-oc', type: 'assistant_message', phase: 'final_answer', messageId: 'oc-wait', status: 'completed', ordinal: 1, startedAt: time, updatedAt: time },
+      { id: 'item-cl-mid', threadId: 'thread', runId: 'run-cl-ref', type: 'assistant_message', phase: 'final_answer', messageId: 'cl-mid', nativeItemRef: { driver: 'claudeAgent', nativeId: 'm1' }, status: 'completed', ordinal: 1, startedAt: time, updatedAt: time },
+      { id: 'item-cl-cmd', threadId: 'thread', runId: 'run-cl-ref', type: 'command_execution', input: 'ls', status: 'running', ordinal: 2, startedAt: time, updatedAt: time },
+    ],
+  });
+  const deferSnap = await deferClient.snapshot('thread');
+  assert.equal(deferSnap.messages.find(m => m.id === 'oc-wait')?.replyPlacement, 'pending', 'OpenCode 运行中 final_answer 应延后保持 pending');
+  assert.equal(deferSnap.messages.find(m => m.id === 'cl-mid')?.replyPlacement, 'progress', 'Claude 运行中 final_answer 后接工具应降级进 CoT progress');
+});

@@ -127,3 +127,21 @@ test('demotes unclassified Claude/Codex messages once real tools follow and igno
   g.add('done', 'assistant', '已完成。');
   assert.deepEqual(g.place('completed', false), { report: 'answer', done: 'answer' });
 });
+
+test('marks active-run assistant messages without a turn item yet as pending', () => {
+  const messages = new Map<string, ChatMessage>([
+    ['u1', { id: 'u1', role: 'user', text: '测试额度', createdAt: '2026-12-22T04:24:16Z', runId: 'run', complete: true, attachments: [] }],
+    ['orphan-active', { id: 'orphan-active', role: 'assistant', text: '我先加载 skill 看看。', createdAt: '2026-12-22T04:24:24Z', runId: 'run', complete: true, attachments: [] }],
+    ['orphan-settled', { id: 'orphan-settled', role: 'assistant', text: '已完成。', createdAt: '2026-12-22T04:25:59Z', runId: 'done-run', complete: true, attachments: [] }],
+    ['orphan-pruned', { id: 'orphan-pruned', role: 'assistant', text: '历史回复。', createdAt: '2026-12-22T03:00:00Z', runId: 'old-run', complete: true, attachments: [] }],
+  ]);
+  const placements = replyPlacements(
+    [],
+    messages,
+    [{ id: 'run', status: 'running' }, { id: 'done-run', status: 'completed' }],
+  );
+  assert.equal(placements.get('orphan-active'), 'pending', '活跃轮次中尚未拿到 turn-item 的 assistant 消息必须挂起为 pending');
+  assert.equal(placements.get('orphan-settled'), undefined, '已结束轮次的无 item 消息不应卡死在 pending');
+  assert.equal(placements.get('orphan-pruned'), undefined, '超出 runs 窗口的历史消息保持未分类以兼容展示');
+  assert.equal(placements.get('u1'), undefined, '用户消息不参与 replyPlacement');
+});
