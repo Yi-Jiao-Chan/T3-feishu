@@ -165,9 +165,13 @@ test('pruneExpired cleans old terminal inbox rows and expired retry meta without
   store.setMeta('attachmentRetry:a-expired', String(start + 2000));
   store.setMeta('discoverRetry:t-future', String(start + 40 * 24 * 3600_000));
   store.setMeta('ownerId', 'ou_owner');
+  store.action('', 'c1', 'draft-expired', { new: { draftId: 'draft-expired', rootId: '' } });
+  store.setMeta('newDraft:draft-expired', '{"draftId":"draft-expired"}');
 
   // Advance 31 days
   t.mock.timers.tick(31 * 24 * 3600_000);
+  store.action('', 'c1', 'draft-active', { new: { draftId: 'draft-active', rootId: '' } });
+  store.setMeta('newDraft:draft-active', '{"draftId":"draft-active"}');
   store.accept('message', 'recent-done', incoming('om_recent_done'));
   store.state('recent-done', 'done');
 
@@ -179,6 +183,8 @@ test('pruneExpired cleans old terminal inbox rows and expired retry meta without
   assert.equal(store.meta('discoverRetry:t-expired'), undefined, 'expired discoverRetry meta should be deleted');
   assert.equal(store.meta('attachmentRetry:a-expired'), undefined, 'expired attachmentRetry meta should be deleted');
   assert.ok(store.meta('discoverRetry:t-future'), 'non-expired discoverRetry meta should be preserved');
+  assert.equal(store.meta('newDraft:draft-expired'), undefined, 'expired newDraft meta should be deleted once its action expires');
+  assert.ok(store.meta('newDraft:draft-active'), 'active newDraft meta should be preserved');
   assert.equal(store.meta('ownerId'), 'ou_owner', 'unrelated meta keys must be preserved');
 });
 

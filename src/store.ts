@@ -234,6 +234,7 @@ export class Store {
   }
   pruneExpired(now = Date.now()): void {
     this.db.prepare('DELETE FROM actions WHERE expires_at<?').run(new Date(now).toISOString());
+    this.db.prepare("DELETE FROM meta WHERE key LIKE 'newDraft:%' AND NOT EXISTS (SELECT 1 FROM actions WHERE request_id = SUBSTR(meta.key, 10))").run();
     const inboxCutoff = new Date(now - 30 * 24 * 3600_000).toISOString();
     this.db.prepare(
       "DELETE FROM inbox WHERE state IN ('done','ignored','failed') AND COALESCE(updated_at, created_at) < ? AND NOT EXISTS (SELECT 1 FROM origins WHERE origins.inbox_id = inbox.id)"

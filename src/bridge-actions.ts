@@ -272,10 +272,44 @@ type NewSessionDraft = {
   group?: true;
 };
 
-type NewSessionSwitchAction = {
-  draft: NewSessionDraft;
-  field: 'project' | 'workspace';
+type NewSessionDraftRef = {
+  draftId: string;
+  rootId: string;
 };
+
+type NewSessionSwitchField = 'project' | 'workspace' | 'model' | 'runtimeMode' | 'effort';
+
+type NewSessionSwitchAction = {
+  draftId?: string;
+  rootId?: string;
+  // 兼容升级前已发出卡片中内联保存的旧版完整草稿。
+  draft?: NewSessionDraft;
+  field: NewSessionSwitchField;
+};
+
+const NEW_DRAFT_META_PREFIX = 'newDraft:';
+
+function saveNewSessionDraft(store: Store, draft: NewSessionDraft): void {
+  store.setMeta(`${NEW_DRAFT_META_PREFIX}${draft.draftId}`, JSON.stringify(draft));
+}
+
+function loadNewSessionDraft(store: Store, draftId?: string, fallback?: NewSessionDraft): NewSessionDraft | undefined {
+  if (draftId) {
+    const raw = store.meta(`${NEW_DRAFT_META_PREFIX}${draftId}`);
+    if (raw) {
+      try {
+        return JSON.parse(raw) as NewSessionDraft;
+      } catch {
+        // 草稿缓存损坏时回退到内联快照。
+      }
+    }
+  }
+  return fallback;
+}
+
+function isFullNewSessionDraft(value: NewSessionDraft | NewSessionDraftRef): value is NewSessionDraft {
+  return 'projects' in value;
+}
 
 function heldQueueNote(snapshot?: ThreadSnapshot): string {
   const count = snapshot?.heldQueueCount ?? 0;
@@ -341,13 +375,17 @@ function stageNewSessionDraft(ctx: ActionContext, target: Target, draft: NewSess
   const canWorktree = draft.branches.length > 0;
   const workspaceMode: WorkspaceMode = canWorktree ? draft.workspaceMode : 'root';
   const normalized: NewSessionDraft = workspaceMode === draft.workspaceMode ? draft : { ...draft, workspaceMode };
-  const projectToken = ctx.store.action('', target.chatId, `${draft.draftId}:project`, {
-    newSwitch: { draft: normalized, field: 'project' } satisfies NewSessionSwitchAction,
+  const ref: NewSessionDraftRef = { draftId: normalized.draftId, rootId: normalized.rootId };
+  const switchToken = (field: NewSessionSwitchField) => ctx.store.action('', target.chatId, `${normalized.draftId}:${field}`, {
+    newSwitch: { ...ref, field } satisfies NewSessionSwitchAction,
   });
-  const workspaceToken = ctx.store.action('', target.chatId, `${draft.draftId}:workspace`, {
-    newSwitch: { draft: normalized, field: 'workspace' } satisfies NewSessionSwitchAction,
-  });
-  const submitToken = ctx.store.action('', target.chatId, draft.draftId, { new: normalized });
+  saveNewSessionDraft(ctx.store, normalized);
+  const projectToken = switchToken('project');
+  const workspaceToken = switchToken('workspace');
+  const modelToken = switchToken('model');
+  const runtimeModeToken = switchToken('runtimeMode');
+  const effortToken = switchToken('effort');
+  const submitToken = ctx.store.action('', target.chatId, normalized.draftId, { new: ref });
   const workspaceOptions = canWorktree
     ? [WORKSPACE_MODE_LABELS.root, WORKSPACE_MODE_LABELS.worktree]
     : [WORKSPACE_MODE_LABELS.root];
@@ -373,10 +411,13 @@ function stageNewSessionDraft(ctx: ActionContext, target: Target, draft: NewSess
     } : {}),
     models: normalized.models.map(model => model.label),
     ...(normalized.modelIndex >= 0 ? { modelIndex: normalized.modelIndex } : {}),
+    modelToken,
     runtimeModes: RUNTIME_MODE_OPTIONS.map(entry => entry.label),
     runtimeModeIndex,
+    runtimeModeToken,
     efforts: normalized.efforts.length ? ['默认', ...normalized.efforts] : [],
     effortIndex: normalized.effortIndex,
+    effortToken,
     ...(normalized.firstInput ? { firstInput: normalized.firstInput } : {}),
     ...(normalized.quoted ? {
       quotedPreview: summarizeQuotedPreview(normalized.quoted),
@@ -656,32 +697,75 @@ async function switchNewSessionDraft(
   action: NewSessionSwitchAction,
 ): Promise<void> {
   if (click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
-  const { draft, field } = action;
-  const target: Target = { chatId: click.chatId, rootId: draft.rootId || undefined };
-  if (ctx.store.target(click.chatId, draft.rootId)) {
+  const draft = loadNewSessionDraft(ctx.store, action.draftId ?? action.draft?.draftId, action.draft);
+  const rootId = draft?.rootId ?? action.rootId ?? '';
+  const target: Target = { chatId: click.chatId, rootId: rootId || undefined };
+  if (!draft) {
+    reply(ctx, row, target, '这张操作卡片已过期或失效，请重新触发后再提交。');
+    ctx.store.state(row.id, 'ignored'); return;
+  }
+  if (ctx.store.target(click.chatId, draft.rootId) || ctx.store.binding(stableId('new', draft.draftId))) {
     reply(ctx, row, target, '当前位置已绑定会话，这张卡片已失效。');
     ctx.store.state(row.id, 'done'); return;
   }
   const pickedIndex = parseOptionIndex(click.option);
   if (pickedIndex === undefined) { ctx.store.state(row.id, 'ignored'); return; }
+  const { field } = action;
   if (field === 'project') {
     const project = draft.projects[pickedIndex];
     if (!project) { ctx.store.state(row.id, 'ignored'); return; }
     const branches = await loadProjectBranches(ctx, project.id);
     const workspaceMode = defaultWorkspaceModeFor(project, branches);
-    stageNewSessionDraft(ctx, target, { ...draft, projectIndex: pickedIndex, branches, workspaceMode });
-  } else {
+    // 异步拉取分支后重读最新草稿，避免覆盖期间用户修改的模型、权限或思考强度。
+    const latest = loadNewSessionDraft(ctx.store, draft.draftId, draft) ?? draft;
+    const prevCanWorktree = latest.branches.length > 0;
+    const nextCanWorktree = branches.length > 0;
+    const prevWorkspaceNote = latest.projectIndex >= 0 && !prevCanWorktree;
+    const nextWorkspaceNote = !nextCanWorktree;
+    const nextDraft: NewSessionDraft = { ...latest, projectIndex: pickedIndex, branches, workspaceMode };
+    const needsPatch =
+      workspaceMode !== latest.workspaceMode ||
+      workspaceMode === 'worktree' ||
+      nextCanWorktree !== prevCanWorktree ||
+      nextWorkspaceNote !== prevWorkspaceNote;
+    if (needsPatch) {
+      stageNewSessionDraft(ctx, target, nextDraft);
+    } else {
+      // 可见控件无变化时跳过整卡 PATCH，保留飞书客户端本地下拉状态与首轮输入文本。
+      saveNewSessionDraft(ctx.store, nextDraft);
+    }
+  } else if (field === 'workspace') {
     const workspaceMode: WorkspaceMode = pickedIndex === 1 && draft.branches.length > 0 ? 'worktree' : 'root';
     if (workspaceMode !== draft.workspaceMode) {
       stageNewSessionDraft(ctx, target, { ...draft, workspaceMode });
     }
+  } else if (field === 'model') {
+    if (!draft.models[pickedIndex]) { ctx.store.state(row.id, 'ignored'); return; }
+    saveNewSessionDraft(ctx.store, { ...draft, modelIndex: pickedIndex });
+  } else if (field === 'runtimeMode') {
+    const picked = RUNTIME_MODE_OPTIONS[pickedIndex];
+    if (!picked) { ctx.store.state(row.id, 'ignored'); return; }
+    saveNewSessionDraft(ctx.store, { ...draft, runtimeMode: picked.value });
+  } else if (field === 'effort') {
+    if (pickedIndex < 0 || pickedIndex > draft.efforts.length) { ctx.store.state(row.id, 'ignored'); return; }
+    saveNewSessionDraft(ctx.store, { ...draft, effortIndex: pickedIndex });
   }
   ctx.store.state(row.id, 'done');
 }
 
-async function createNewSession(ctx: ActionContext, row: Inbox, click: CardClick, draft: NewSessionDraft): Promise<void> {
+async function createNewSession(
+  ctx: ActionContext,
+  row: Inbox,
+  click: CardClick,
+  payload: NewSessionDraft | NewSessionDraftRef,
+): Promise<void> {
   // Card-driven creation stays owner-only, matching the /new command.
   if (click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
+  const draft = loadNewSessionDraft(ctx.store, payload.draftId, isFullNewSessionDraft(payload) ? payload : undefined);
+  if (!draft) {
+    reply(ctx, row, { chatId: click.chatId, rootId: payload.rootId || undefined }, '这张操作卡片已过期或失效，请重新触发后再提交。');
+    ctx.store.state(row.id, 'ignored'); return;
+  }
   const formOption = (name: string) => parseOptionIndex(click.form?.[name]);
   const project = draft.projects[draft.projectIndex];
   const model = draft.models[formOption('model') ?? draft.modelIndex];
@@ -971,8 +1055,11 @@ export async function handleClick(ctx: ActionContext, row: Inbox): Promise<void>
         rootId = binding?.root_id || undefined;
         if (!rootId) {
           try {
-            const parsed = JSON.parse(a.payload) as { new?: { rootId?: string }; newSwitch?: { draft?: { rootId?: string } } };
-            rootId = parsed.new?.rootId || parsed.newSwitch?.draft?.rootId || undefined;
+            const parsed = JSON.parse(a.payload) as {
+              new?: { rootId?: string };
+              newSwitch?: { rootId?: string; draft?: { rootId?: string } };
+            };
+            rootId = parsed.new?.rootId || parsed.newSwitch?.rootId || parsed.newSwitch?.draft?.rootId || undefined;
           } catch { /* ignore */ }
         }
       }
@@ -984,7 +1071,7 @@ export async function handleClick(ctx: ActionContext, row: Inbox): Promise<void>
     decision?: string;
     question?: boolean;
     queue?: QueueAction;
-    new?: NewSessionDraft;
+    new?: NewSessionDraft | NewSessionDraftRef;
     newSwitch?: NewSessionSwitchAction;
   };
   if (action.newSwitch) { await switchNewSessionDraft(ctx, row, click, action.newSwitch); return; }

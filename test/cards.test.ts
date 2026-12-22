@@ -554,15 +554,23 @@ test('newSessionPickerCard renders plan B two-column layout and card() supports 
     branchIndex: 0,
     models: ['Agy · Gemini 4 Neon'],
     modelIndex: 0,
+    modelToken: 'tok_model',
     runtimeModes: ['全部权限（无需审批）', '每次审批'],
     runtimeModeIndex: 0,
+    runtimeModeToken: 'tok_runtime',
     efforts: ['默认', 'medium'],
     effortIndex: 1,
+    effortToken: 'tok_effort',
     firstInput: '测试任务',
     submitToken: 'tok_submit',
   }).content);
   assert.equal(picker.config.width_mode, 'default');
   assert.equal(picker.body.elements[2].tag, 'column_set', 'project and workspace selects sit side by side outside form');
+  const outside = picker.body.elements.filter((e: { tag?: string }) => e.tag !== 'form');
+  const outsideTokens = JSON.stringify(outside);
+  assert(outsideTokens.includes('tok_model'), 'model select sits outside form with callback token');
+  assert(outsideTokens.includes('tok_runtime'), 'runtimeMode select sits outside form with callback token');
+  assert(outsideTokens.includes('tok_effort'), 'effort select sits outside form with callback token');
   const form = picker.body.elements.find((e: { tag?: string }) => e.tag === 'form');
   assert(form, 'form container must exist');
   assert.equal(form.elements[0].tag, 'column_set', 'worktree branch and custom branch input sit side by side');

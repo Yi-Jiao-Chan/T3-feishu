@@ -653,10 +653,13 @@ export interface NewSessionPickerSpec {
   branchIndex?: number;
   models: string[];
   modelIndex?: number;
+  modelToken?: string;
   runtimeModes: string[];
   runtimeModeIndex: number;
+  runtimeModeToken?: string;
   efforts: string[];
   effortIndex: number;
+  effortToken?: string;
   firstInput?: string;
   firstInputRequired?: boolean;
   quotedPreview?: string;
@@ -714,6 +717,31 @@ export function newSessionPickerCard(spec: NewSessionPickerSpec): PlatformMessag
   if (spec.workspaceNote) {
     elements.push({ tag: 'markdown', content: `<font color='grey'>${safe(spec.workspaceNote)}</font>`, text_size: 'notation', margin: '0px' });
   }
+  // 将模型、审批模式、思考强度置于表单外并挂独立回调，避免切换项目/工作区 PATCH 卡片时清空已选项。
+  if (spec.models.length) {
+    elements.push(...labeledSelect('模型', spec.models, {
+      initialIndex: spec.modelIndex,
+      placeholder: '选择模型',
+      callbackToken: spec.modelToken,
+    }));
+  }
+  const runtimeField = labeledSelect('审批模式', spec.runtimeModes, {
+    initialIndex: spec.runtimeModeIndex,
+    placeholder: '选择审批模式',
+    callbackToken: spec.runtimeModeToken,
+  });
+  if (spec.efforts.length) {
+    elements.push(twoColumnRow(
+      runtimeField,
+      labeledSelect('思考强度', spec.efforts, {
+        initialIndex: spec.effortIndex,
+        placeholder: '选择思考强度',
+        callbackToken: spec.effortToken,
+      }),
+    ));
+  } else {
+    elements.push(...runtimeField);
+  }
   elements.push({ tag: 'hr', margin: '0px' });
 
   const formFields: Json[] = [];
@@ -738,33 +766,6 @@ export function newSessionPickerCard(spec: NewSessionPickerSpec): PlatformMessag
         },
       ],
     ));
-  }
-  if (spec.models.length) {
-    formFields.push(...labeledSelect('模型', spec.models, {
-      name: 'model',
-      required: true,
-      initialIndex: spec.modelIndex,
-      placeholder: '选择模型',
-    }));
-  }
-  const runtimeField = labeledSelect('审批模式', spec.runtimeModes, {
-    name: 'runtimeMode',
-    required: true,
-    initialIndex: spec.runtimeModeIndex,
-    placeholder: '选择审批模式',
-  });
-  if (spec.efforts.length) {
-    formFields.push(twoColumnRow(
-      runtimeField,
-      labeledSelect('思考强度', spec.efforts, {
-        name: 'effort',
-        required: true,
-        initialIndex: spec.effortIndex,
-        placeholder: '选择思考强度',
-      }),
-    ));
-  } else {
-    formFields.push(...runtimeField);
   }
   if (spec.quotedPreview) {
     formFields.push({

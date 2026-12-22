@@ -149,20 +149,17 @@ test('/new posts a picker card; submitting it creates a session bound to the gro
   assert.equal(f.t3.creations.length,0,'nothing is created before the card is submitted');
   const cardSent=findSent(f.feishu,'新建 T3 会话')!;
   assert(cardSent,'picker card should be sent');
-  const [project, workspace] = headerSelects(cardSent);
+  const [project, workspace, model, runtimeMode, effort] = headerSelects(cardSent);
   const fields = formFields(cardSent);
-  const model = fields.find(e => e.name === 'model')!;
-  const runtimeMode = fields.find(e => e.name === 'runtimeMode')!;
-  const effort = fields.find(e => e.name === 'effort')!;
   const firstInput = fields.find(e => e.name === 'firstInput')!;
   assert.deepEqual(project?.options?.map(o=>o.text.content),['Project']);
   assert.equal(project?.initial_option,'option_0','single project is preselected');
   assert.deepEqual(workspace?.options?.map(o=>o.text.content),['原地干活（项目根目录）']);
-  assert.match(String(model.options?.[0]?.text.content),/^Agy · /);
-  assert.equal(model.initial_option,'option_0','default favorite model is preselected');
-  assert.equal(runtimeMode.initial_option,'option_0','full-access is preselected by default');
-  assert.deepEqual(effort.options?.map(o=>o.text.content),['默认','low','medium','high','xhigh']);
-  assert.equal(effort.initial_option,'option_2','the preselected model default level is preselected');
+  assert.match(String(model?.options?.[0]?.text.content),/^Agy · /);
+  assert.equal(model?.initial_option,'option_0','default favorite model is preselected');
+  assert.equal(runtimeMode?.initial_option,'option_0','full-access is preselected by default');
+  assert.deepEqual(effort?.options?.map(o=>o.text.content),['默认','low','medium','high','xhigh']);
+  assert.equal(effort?.initial_option,'option_2','the preselected model default level is preselected');
   assert.equal(firstInput.default_value,undefined,'no default input for a bare /new');
   assert.equal(firstInput.placeholder?.content,'发送给新会话的首轮任务');
   await f.bridge.acceptClick(formClick(cardSent,'new-submit',{model:'option_0',runtimeMode:'option_0',effort:'option_0',firstInput:'修个Bug'}));
@@ -240,7 +237,7 @@ test('a picker card falls back to provider defaults when no model is favorited',
   await f.bridge.accept({...incoming('new-fallback','/new'),isPrivate:false,mentioned:true,chatId:'oc_fresh5'});
   await f.bridge.tick();
   const cardSent=findSent(f.feishu,'新建 T3 会话')!;
-  assert.match(String(formFields(cardSent).find(e=>e.name==='model')?.options?.[0]?.text.content),/^Agy · /);
+  assert.match(String(headerSelects(cardSent)[2]?.options?.[0]?.text.content),/^Agy · /);
 });
 
 test('resubmitting the same picker card reconciles to one session', async t => {
@@ -3461,4 +3458,98 @@ test('/new binds the group on timeline quote replies and binds the topic when in
   await f.bridge.tick();
   assert.ok(f.store.target(chat, 'om_alert_2'), '话题内发 /new 应绑定当前话题');
   assert.equal(f.store.target(chat)?.thread_id, 'main', '原群主会话绑定保持不变');
+});
+
+test('/new preserves model, runtimeMode, and effort across project/workspace switches and skips redundant patches', async t => {
+  const f = fixture(t);
+  f.t3.choices.projects = [
+    { id: 'proj-nogit', name: 'NoGitRepo' },
+    { id: 'proj-a', name: 'RepoA' },
+    { id: 'proj-b', name: 'RepoB' },
+  ];
+  f.t3.choices.providers.push({
+    instanceId: 'claudeAgent',
+    displayName: 'Claude Code',
+    models: [{
+      slug: 'claude-sonnet',
+      name: 'Claude Sonnet',
+      isDefault: true,
+      effort: { optionId: 'effort', choices: [{ id: 'medium', label: 'Medium', isDefault: true }, { id: 'xhigh', label: 'XHigh' }] },
+    }],
+  });
+  f.t3.choices.favorites.push({ provider: 'claudeAgent', model: 'claude-sonnet' });
+  f.t3.branchesByProject.set('proj-a', [{ name: 'origin/main', isRemote: true, isDefault: true }]);
+  f.t3.branchesByProject.set('proj-b', [{ name: 'origin/release', isRemote: true, isDefault: true }]);
+
+  await f.bridge.accept({ ...incoming('new-preserve', '/new proj-a'), isPrivate: false, mentioned: true, chatId: 'oc_preserve' });
+  await f.bridge.tick();
+  const cardSent = findSent(f.feishu, '新建 T3 会话')!;
+  assert.equal(f.feishu.updates.length, 0, '初始发卡后不应有更新');
+
+  // 1. 修改模型、审批模式、思考强度：持久化到草稿但不 PATCH 卡片（保留输入框手打内容）。
+  await f.bridge.acceptClick(selectClick(cardSent, 'pick-model', 2, 'option_1'));
+  await f.bridge.acceptClick(selectClick(cardSent, 'pick-runtime', 3, 'option_3'));
+  await f.bridge.acceptClick(selectClick(cardSent, 'pick-effort', 4, 'option_4'));
+  await f.bridge.tick();
+  assert.equal(f.feishu.updates.length, 0, '修改模型/审批模式/思考强度不应触发卡片 PATCH');
+
+  // 2. 在同为 Git + 默认 root 的项目间切换（RepoA -> RepoB）：可见控件无变化，同样跳过 PATCH。
+  await f.bridge.acceptClick(selectClick(cardSent, 'pick-proj-b', 0, 'option_2'));
+  await f.bridge.tick();
+  assert.equal(f.feishu.updates.length, 0, '同模式项目切换不应触发冗余卡片 PATCH');
+
+  // 3. 切换工作区为 worktree：触发 PATCH 展开 RepoB 分支，且所有已选项 100% 保留。
+  await f.bridge.acceptClick(selectClick(cardSent, 'pick-ws-wt', 1, 'option_1'));
+  await f.bridge.tick();
+  assert.equal(f.feishu.updates.length, 1, '切换到 worktree 应 PATCH 卡片以展开分支字段');
+  const afterWs = latestCard(f.feishu, cardSent);
+  const [proj1, ws1, model1, runtime1, effort1] = headerSelects(afterWs);
+  assert.equal(proj1?.initial_option, 'option_2', '工作区切换后应保留先前选中的 RepoB');
+  assert.equal(ws1?.initial_option, 'option_1', '工作区应更新为 worktree');
+  assert.equal(model1?.initial_option, 'option_1', '工作区切换后应保留模型选择');
+  assert.equal(runtime1?.initial_option, 'option_3', '工作区切换后应保留审批模式选择');
+  assert.equal(effort1?.initial_option, 'option_4', '工作区切换后应保留思考强度选择');
+  assert.deepEqual(
+    formFields(afterWs).find(e => e.name === 'baseRef')?.options?.map(o => o.text.content),
+    ['origin/release（默认）'],
+    'worktree 应展示 RepoB 的分支列表',
+  );
+
+  // 4. 从 worktree 切到无 Git 分支项目（NoGitRepo）再切回 RepoA：两次均触发 PATCH，但模型/审批/思考强度仍全部保留。
+  await f.bridge.acceptClick(selectClick(afterWs, 'pick-proj-nogit', 0, 'option_0'));
+  await f.bridge.tick();
+  const afterNoGit = latestCard(f.feishu, cardSent);
+  assert.equal(headerSelects(afterNoGit)[1]?.options?.length, 1, '无 Git 分支项目仅保留原地干活');
+  assert.equal(headerSelects(afterNoGit)[2]?.initial_option, 'option_1', '切到无 Git 项目后仍保留模型');
+  assert.equal(headerSelects(afterNoGit)[3]?.initial_option, 'option_3', '切到无 Git 项目后仍保留审批模式');
+  assert.equal(headerSelects(afterNoGit)[4]?.initial_option, 'option_4', '切到无 Git 项目后仍保留思考强度');
+
+  await f.bridge.acceptClick(selectClick(afterNoGit, 'pick-proj-a', 0, 'option_1'));
+  await f.bridge.tick();
+  const afterRepoA = latestCard(f.feishu, cardSent);
+  assert.equal(headerSelects(afterRepoA)[1]?.options?.length, 2, '切回 Git 项目应重新开放新建分支选项');
+  assert.equal(headerSelects(afterRepoA)[2]?.initial_option, 'option_1', '切回 Git 项目后仍保留模型');
+  assert.equal(headerSelects(afterRepoA)[3]?.initial_option, 'option_3', '切回 Git 项目后仍保留审批模式');
+  assert.equal(headerSelects(afterRepoA)[4]?.initial_option, 'option_4', '切回 Git 项目后仍保留思考强度');
+
+  // 5. 模拟真实飞书提交流程：表单仅携带 firstInput，所有外置下拉选择均从草稿生效。
+  await f.bridge.acceptClick(formClick(afterRepoA, 'submit-preserved', { firstInput: '排查线上告警' }));
+  await f.bridge.tick();
+  assert.deepEqual(f.t3.creations, [{
+    project: 'proj-a',
+    threadId: f.t3.creations[0]?.threadId,
+    title: '排查线上告警',
+    provider: 'claudeAgent',
+    model: 'claude-sonnet',
+    effort: 'xhigh',
+    runtimeMode: 'approval-required',
+    workspaceStrategy: { type: 'root' },
+  }]);
+
+  // 6. 会话已创建后重放旧下拉回调，不应把确认卡片覆写回选择卡。
+  const updateCountAfterSubmit = f.feishu.updates.length;
+  await f.bridge.acceptClick(selectClick(afterRepoA, 'stale-switch-after-submit', 1, 'option_1'));
+  await f.bridge.tick();
+  assert.equal(f.feishu.updates.length, updateCountAfterSubmit, '已创建的确认卡片不应被旧下拉回调覆盖');
+  assert.ok(findSent(f.feishu, '当前位置已绑定会话，这张卡片已失效'), '旧卡片回调应明确提示已失效');
 });
