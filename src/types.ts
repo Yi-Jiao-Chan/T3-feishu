@@ -2,7 +2,7 @@ export type Json = Record<string, unknown>;
 export interface Target { chatId: string; rootId?: string }
 export interface Resource { kind: 'image' | 'file'; key: string; name: string }
 export interface Incoming {
-  id: string; appId: string; senderId: string; chatId: string; rootId?: string; parentId?: string;
+  id: string; appId: string; senderId: string; chatId: string; rootId?: string; parentId?: string; threadId?: string;
   isPrivate: boolean; mentioned: boolean; text: string; resources: Resource[];
   senderType?: 'user' | 'bot';
   allowTarget?: string;

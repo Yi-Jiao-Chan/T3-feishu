@@ -464,7 +464,7 @@ async function newSessionCard(ctx: ActionContext, row: Inbox, target: Target, m:
     runtimeMode: ctx.config.defaults.runtimeMode,
     firstInput,
     ...(quoted ? { quoted } : {}),
-    rootId: m.rootId ?? '',
+    rootId: target.rootId ?? '',
     draftId,
     ...(m.isPrivate ? { group: true as const } : {}),
   };
@@ -786,16 +786,25 @@ function formatStatusReply(ctx: ActionContext, binding: Binding, snap: ThreadSna
 
 export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: () => Promise<ThreadInfo[]>): Promise<void> {
   const m = JSON.parse(row.payload) as Incoming;
+  const topicGroup = !m.isPrivate && await ctx.isTopicGroup(m.chatId);
   // A message on a topic group's timeline opens its own topic and arrives
   // without a root; the message itself is that topic's root, so route and
   // bind by it just like an explicit topic reply.
-  if (!m.rootId && !m.isPrivate && await ctx.isTopicGroup(m.chatId)) m.rootId = m.id;
-  const target = { chatId: m.chatId, rootId: m.rootId };
-  let binding = ctx.store.target(m.chatId, m.rootId);
-  if (!binding && m.rootId) {
-    const topic = ctx.store.managedTopic(m.chatId, m.rootId);
+  if (!m.rootId && topicGroup) m.rootId = m.id;
+  // 区分「话题内」与「普通群主流引用回复」：飞书仅在真正的话题（回复话题 / 话题群）内携带 thread_id（omt_...）；
+  // 普通群主流点「回复（引用）」只带 root_id + parent_id 而无 thread_id，应留在群主流而非误入话题。
+  const quoteRootId = !m.isPrivate && m.rootId ? m.rootId : undefined;
+  const existingTopic = Boolean(
+    quoteRootId && (ctx.store.target(m.chatId, quoteRootId) || ctx.store.managedTopic(m.chatId, quoteRootId)),
+  );
+  const inTopic = Boolean(quoteRootId && (topicGroup || m.threadId || !m.parentId || existingTopic));
+  const effectiveRootId = inTopic ? quoteRootId : undefined;
+  const target: Target = { chatId: m.chatId, rootId: effectiveRootId };
+  let binding = ctx.store.target(m.chatId, effectiveRootId);
+  if (!binding && effectiveRootId) {
+    const topic = ctx.store.managedTopic(m.chatId, effectiveRootId);
     if (topic) {
-      if (topic.message_id) binding = activateTopic(ctx.store, topic.key, m.chatId, m.rootId, ctx.onTopicActivated);
+      if (topic.message_id) binding = activateTopic(ctx.store, topic.key, m.chatId, effectiveRootId, ctx.onTopicActivated);
       else if (topic.state !== 'needs-review') { ctx.store.deferInbox(row.id, 3_000); return; }
       if (!binding) {
         if (topic.key.startsWith('subagent-board:')) {
@@ -845,7 +854,7 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
   }
   if (command === '/notify') {
     const topicScopeRoot = !m.isPrivate
-      ? (binding?.root_id || (m.rootId && await ctx.isTopicGroup(m.chatId) ? m.rootId : undefined))
+      ? (binding?.root_id || (topicGroup ? effectiveRootId : undefined))
       : undefined;
     const scopeTarget = m.isPrivate ? undefined : { chatId: m.chatId, ...(topicScopeRoot ? { rootId: topicScopeRoot } : {}) };
     handleNotification(ctx, row, target, m, args, scopeTarget);
@@ -858,13 +867,13 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
   if (command === '/bind') {
     if (m.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
     const thread = (await getThreads()).find(t => t.id === args[0] && allowed(ctx.config, t));
-    if (!thread || ctx.store.binding(thread.id) || ctx.store.target(m.chatId, m.rootId)) { reply(ctx, row, target, '会话不存在、不在允许范围或已绑定。'); ctx.store.state(row.id, 'done'); return; }
+    if (!thread || ctx.store.binding(thread.id) || ctx.store.target(m.chatId, effectiveRootId)) { reply(ctx, row, target, '会话不存在、不在允许范围或已绑定。'); ctx.store.state(row.id, 'done'); return; }
     ctx.store.bind(thread.id, target, thread.title, new Date().toISOString());
     reply(ctx, row, target, '已绑定。此后输入和回复会双向同步，旧历史不会批量重发。'); ctx.store.state(row.id, 'done'); return;
   }
   if (command === '/new') {
     if (m.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
-    if (ctx.store.target(m.chatId, m.rootId)) { reply(ctx, row, target, '当前位置已绑定会话，一个群或话题只绑定一个会话。'); ctx.store.state(row.id, 'done'); return; }
+    if (ctx.store.target(m.chatId, effectiveRootId)) { reply(ctx, row, target, '当前位置已绑定会话，一个群或话题只绑定一个会话。'); ctx.store.state(row.id, 'done'); return; }
     await newSessionCard(ctx, row, target, m, args);
     ctx.store.state(row.id, 'done');
     return;

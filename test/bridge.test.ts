@@ -3392,3 +3392,73 @@ test('interactive subagent launched from a side chat opens a standalone group to
   assert.match(interactiveCard.message.content, /来自侧聊「这是一条超过二十四个字的侧聊标题用于验证截断后…」 · 回复话题继续/,
     '从侧聊发起的顶级委派卡片应注明侧聊来源并保留闭合引号');
 });
+
+test('/new binds the group on timeline quote replies and binds the topic when inside a thread', async t => {
+  const f = fixture(t);
+  f.feishu.quotedMessages.set('om_alert_1', {
+    messageId: 'om_alert_1',
+    msgType: 'interactive',
+    text: '[warning] 告警 A',
+    resources: [],
+  });
+  f.feishu.quotedMessages.set('om_alert_2', {
+    messageId: 'om_alert_2',
+    msgType: 'interactive',
+    text: '[warning] 告警 B',
+    resources: [],
+  });
+
+  // 1. 普通群主流点「回复（引用）」发 /new（无 threadId）：选择卡落在群主流，提交后绑定当前群并注入引用消息
+  await f.bridge.accept({
+    ...incoming('om_quote_timeline_1', '/new 查告警'),
+    isPrivate: false,
+    mentioned: true,
+    chatId: 'oc_unbound_a',
+    rootId: 'om_alert_1',
+    parentId: 'om_alert_1',
+  });
+  await f.bridge.tick();
+  const card1 = [...f.feishu.sent.values()].find(s => s.target.chatId === 'oc_unbound_a' && s.message.content.includes('新建 T3 会话'))!;
+  assert.equal(card1.target.rootId, undefined, '群主流引用 /new 的选择卡应留在群主流而非误入话题');
+  await f.bridge.acceptClick(formClick(card1, 'submit-quote-group', {
+    model: 'option_0', runtimeMode: 'option_0', effort: 'option_0', firstInput: '查告警',
+  }));
+  await f.bridge.tick();
+  assert.ok(f.store.target('oc_unbound_a'), '群主流引用 /new 应绑定当前群聊');
+  assert.equal(f.store.target('oc_unbound_a', 'om_alert_1'), undefined, '群主流引用 /new 不应绑定为话题');
+  assert.equal(f.t3.submissions[0]?.submission.text, '[引用消息]\n[warning] 告警 A\n\n查告警');
+
+  // 2. 已绑定群主流点「回复（引用）」普通消息发 /new（无 threadId）：识别为群主流并提示已绑定
+  await f.bridge.accept({
+    ...incoming('om_quote_bound_timeline', '/new'),
+    isPrivate: false,
+    mentioned: true,
+    chatId: chat,
+    rootId: 'om_alert_2',
+    parentId: 'om_alert_2',
+  });
+  await f.bridge.tick();
+  const rejected = [...f.feishu.sent.values()].find(s => s.target.chatId === chat && s.message.content.includes('当前位置已绑定会话'));
+  assert.ok(rejected, '已绑定群在群主流引用普通消息发 /new 应提示群已绑定');
+  assert.equal(rejected.target.rootId, undefined, '提示卡片应留在群主流');
+
+  // 3. 在同一条消息的真正话题内（带 threadId）发 /new：选择卡落在话题内并绑定独立话题会话，保留群主会话不变
+  await f.bridge.accept({
+    ...incoming('om_in_topic_new', '/new 话题排查'),
+    isPrivate: false,
+    mentioned: true,
+    chatId: chat,
+    rootId: 'om_alert_2',
+    parentId: 'om_alert_2',
+    threadId: 'omt_alert_2',
+  });
+  await f.bridge.tick();
+  const card2 = [...f.feishu.sent.values()].find(s => s.target.chatId === chat && s.message.content.includes('新建 T3 会话'))!;
+  assert.equal(card2.target.rootId, 'om_alert_2', '话题内（带 threadId）发 /new 选择卡应留在话题内');
+  await f.bridge.acceptClick(formClick(card2, 'submit-topic-thread', {
+    model: 'option_0', runtimeMode: 'option_0', effort: 'option_0', firstInput: '话题排查',
+  }));
+  await f.bridge.tick();
+  assert.ok(f.store.target(chat, 'om_alert_2'), '话题内发 /new 应绑定当前话题');
+  assert.equal(f.store.target(chat)?.thread_id, 'main', '原群主会话绑定保持不变');
+});

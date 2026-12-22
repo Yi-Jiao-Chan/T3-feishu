@@ -654,3 +654,56 @@ test('decodeMessage retains parent_id and readMessage decodes text, interactive 
     resources: [{ kind: 'image', key: 'img_v3_quoted', name: 'err.png' }],
   });
 });
+
+test('extracts thread_id and strips auto-inserted leading @mentions before slash commands', () => {
+  const mentions = [
+    { key: '@_user_1', id: { open_id: 'ou_alert_bot' }, name: 'Alert Bot' },
+    { key: '@_user_2', id: { open_id: botId }, name: 'Bridge Bot' },
+    { key: '@_user_3', id: { open_id: 'ou_member' }, name: 'Alice' },
+  ];
+  const parse = (text: string, extra: Record<string, unknown> = {}) =>
+    decodeMessage(messageEnvelope({
+      ...rootMessage,
+      parent_id: 'om_root',
+      mentions,
+      content: JSON.stringify({ text }),
+      ...extra,
+    }), appId, botId);
+
+  // 普通群引用回复不带 thread_id；话题内回复带 omt_ 前缀 thread_id
+  assert.equal(parse('@_user_1 @_user_2 /new 排查问题')?.threadId, undefined);
+  assert.equal(parse('@_user_1 @_user_2 /new 排查问题', { thread_id: 'omt_topic_1' })?.threadId, 'omt_topic_1');
+
+  // 回复他人/告警机器人时自动带出的前置 @他人，在 @本机器人 + 斜杠命令时应自动剥离
+  assert.equal(parse('@_user_1 @_user_2 /new 排查问题')?.text, '/new 排查问题');
+  assert.equal(parse('@_user_1/new @_user_2')?.text, '/new');
+  assert.equal(parse('@_user_2 @_user_1 /new 给 @_user_3 看')?.text, '/new 给 @Alice 看');
+  assert.equal(parse('@_user_1 @_user_2 /status')?.text, '/status');
+
+  // 普通消息、文件路径、未 @本机器人、/allow 严格校验均不受误伤
+  assert.equal(parse('@_user_1 @_user_2 帮我看看这个问题')?.text, '@Alert Bot  帮我看看这个问题');
+  assert.equal(parse('@_user_1 @_user_2 /etc/hosts 怎么改')?.text, '@Alert Bot  /etc/hosts 怎么改');
+  assert.equal(parse('@_user_1 /new', { mentions: [mentions[0]] })?.mentioned, false);
+  assert.equal(parse('@_user_1 /new', { mentions: [mentions[0]] })?.text, '@Alert Bot /new');
+  assert.equal(parse('@_user_1 @_user_2 /allow @_user_3')?.allowTarget, undefined);
+
+  // 富文本 post 回复同样剥离前置非本机器人 @提及
+  const postDecoded = decodeMessage(messageEnvelope({
+    ...rootMessage,
+    parent_id: 'om_root',
+    thread_id: 'omt_post_1',
+    message_type: 'post',
+    content: JSON.stringify({
+      zh_cn: {
+        content: [[
+          { tag: 'at', user_id: 'ou_alert_bot', user_name: 'Alert Bot' },
+          { tag: 'text', text: ' ' },
+          { tag: 'at', user_id: botId, user_name: 'Bridge Bot' },
+          { tag: 'text', text: ' /new 排查富文本' },
+        ]],
+      },
+    }),
+  }), appId, botId);
+  assert.equal(postDecoded?.text, '/new 排查富文本');
+  assert.equal(postDecoded?.threadId, 'omt_post_1');
+});

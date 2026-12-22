@@ -156,14 +156,24 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
 
   let text = '';
   let allowTarget: string | undefined;
+  const slashCommandAfterMention = /^\/(?!allow(?:\s|$))[a-zA-Z][\w:-]*(?:\s|$)/i;
   switch (message.message_type) {
     case 'text': {
       const raw = string(content.text);
       const command = raw.replace(/@_user_\d+\b/g,key=>mentions.get(key)===''?'':key).trim();
       const grant = /^\/allow\s+(@_user_\d+)$/.exec(command);
       if (mentioned && command!==raw.trim() && grant) allowTarget=usersByKey.get(grant[1]!);
-      // Match whole placeholders, so @_user_1 never strips part of @_user_10.
-      text = allowTarget?'/allow':raw.replace(/@(?:_user_\d+|_all)\b/g, key => mentions.get(key) ?? key);
+      if (allowTarget) {
+        text = '/allow';
+      } else {
+        // 群聊点「回复」引用他人/机器人消息时，飞书默认在输入最前自动插入 @原作者；
+        // 当用户同时 @ 了本机器人并紧跟斜杠命令（如 `@报警机器人 @机器人 /new`），剥离前置 @提及以免吞掉命令。
+        const normalized = mentioned
+          ? command.replace(/^(?:@_user_\d+\s*)+(?=\/(?!allow(?:\s|$))[a-zA-Z][\w:-]*(?:\s|$))/i, '')
+          : raw;
+        // Match whole placeholders, so @_user_1 never strips part of @_user_10.
+        text = normalized.replace(/@(?:_user_\d+|_all)\b/g, key => mentions.get(key) ?? key);
+      }
       break;
     }
     case 'image':
@@ -175,20 +185,31 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
     case 'post': {
       const body = postBody(content);
       if (!body) return undefined;
-      const lines = [string(body.title)].filter(Boolean);
+      const title = string(body.title);
+      const lines = [title].filter(Boolean);
+      let firstLineLeadingAtEnd = 0;
       const rows = Array.isArray(body.content) ? body.content : body.content_v2;
       for (const row of Array.isArray(rows) ? rows : []) {
         if (!Array.isArray(row)) continue;
+        const trackLeadingAt = !title && lines.length === 0;
+        let leadingAtOnly = trackLeadingAt;
         let line = '';
         for (const raw of row) {
           const element = object(raw);
           switch (element?.tag) {
             case 'text':
             case 'md':
-            case 'code_block':
-              line += string(element.text);
+            case 'code_block': {
+              const piece = string(element.text);
+              line += piece;
+              if (leadingAtOnly) {
+                if (piece.trim()) leadingAtOnly = false;
+                else firstLineLeadingAtEnd = line.length;
+              }
               break;
+            }
             case 'a':
+              leadingAtOnly = false;
               line += string(element.text) || string(element.href);
               break;
             case 'at': {
@@ -198,19 +219,26 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
               } else if (actor || string(element.user_name)) {
                 const label = string(element.user_name) || actor;
                 line += mentions.get(actor) ?? namesById.get(actor) ?? (label.startsWith('@') ? label : `@${label}`);
+                if (leadingAtOnly) firstLineLeadingAtEnd = line.length;
               }
               break;
             }
             case 'img':
+              leadingAtOnly = false;
               addResource('image', element.image_key, element.file_name);
               break;
             case 'file':
             case 'media':
+              leadingAtOnly = false;
               if (element.is_folder !== true) addResource('file', element.file_key, element.file_name);
               break;
           }
         }
         lines.push(line);
+      }
+      if (mentioned && !title && firstLineLeadingAtEnd > 0 && lines.length > 0) {
+        const afterLeadingAt = lines[0]!.slice(firstLineLeadingAtEnd).trimStart();
+        if (slashCommandAfterMention.test(afterLeadingAt)) lines[0] = afterLeadingAt;
       }
       // The rich-text editor may store file attachments alongside the paragraphs.
       for (const files of new Set([body.files, content.files])) {
@@ -229,10 +257,12 @@ export function decodeMessage(payload: unknown, appId: string, botId: string, al
   text = text.trim();
   if (!text && !resources.size && !mentioned) return undefined;
   const parentId = identifier(message.parent_id) || undefined;
+  const threadId = identifier(message.thread_id) || undefined;
   return {
     id, appId, senderId, chatId,
     rootId: identifier(message.root_id) || undefined,
     ...(parentId ? { parentId } : {}),
+    ...(threadId ? { threadId } : {}),
     isPrivate: message.chat_type === 'p2p', mentioned, text, resources: [...resources.values()],
     ...(allowTarget?{allowTarget}:{}),
     ...(fromBot?{senderType:'bot' as const}:{}),
