@@ -22,7 +22,7 @@ test('uses the same footer layout for user messages and replies and keeps native
   const input=render('用户消息',text);
   assert.equal(reply.body.elements[0].content,'介绍如下');
   assert.equal(reply.body.elements[1].content,'> 第一段 &lt;at id=all&gt;&lt;/at&gt;<br><br>**第二段** A &gt; B');
-  assert.equal(reply.body.elements[2].content,'```sh\n&gt; file\n```');
+  assert.equal(reply.body.elements[2].content,'```sh\n> file\n```');
   assert.deepEqual(input.body.elements.map((element:any)=>element.tag),['markdown','markdown','markdown','markdown']);
   assert.equal(input.body.elements[0].content,"<text_tag color='wathet'>用户消息</text_tag>");
   const handoff=render('用户消息','handoff',[],undefined,{source:'侧聊回传'});
@@ -31,7 +31,7 @@ test('uses the same footer layout for user messages and replies and keeps native
   assert.equal(reply.body.elements.at(-1).content,
     "<font color='grey'>Agy · **4 Hydrogen** (Low) · 上下文 29.54K/1.05M (3%) · </font><at id=\"ou_recipient\"></at>");
   const complex='> outer\n> > nested\n> ```sh\n> > file\n> ```';
-  assert.equal(render('T3 回复',complex).body.elements[0].content,'> outer\n> > nested\n> ```sh\n> &gt; file\n> ```');
+  assert.equal(render('T3 回复',complex).body.elements[0].content,'> outer\n> > nested\n> ```sh\n> > file\n> ```');
   assert(!render('T3 回复','hi',[],undefined,{mention:'all'}).body.elements[2].content.includes('<at'));
 });
 
@@ -182,7 +182,7 @@ test('paginates fenced code by complete lines using actual Feishu JSON bytes',()
     assert.equal(content.pop(),'```');
     return content;
   });
-  assert.deepEqual(rendered,lines.map(line=>line.replaceAll('<','&lt;').replaceAll('>','&gt;')));
+  assert.deepEqual(rendered,lines);
 });
 
 test('repeats a Markdown table header across pages without splitting rows',()=>{
@@ -343,12 +343,14 @@ test('styles side chat, approval buttons and queue status pills with semantic ta
   assert.deepEqual(queue.body.elements[1].columns.map((col:any)=>col.elements[0].type),['primary','danger']);
 });
 
-test('masks email addresses with <A> in card content while preserving scoped packages and tags', () => {
-  assert.equal(maskEmails('61978764+Yi-Jiao-Chan@users.noreply.github.com'), '61978764+Yi-Jiao-Chan<A>users.noreply.github.com');
+test('masks email addresses with (at) in card content while preserving scoped packages and tags', () => {
+  assert.equal(maskEmails('61978764+Yi-Jiao-Chan@users.noreply.github.com'), '61978764+Yi-Jiao-Chan(at)users.noreply.github.com');
   assert.equal(maskEmails('@larksuiteoapi/node-sdk and <at id="ou_123"></at>'), '@larksuiteoapi/node-sdk and <at id="ou_123"></at>');
 
-  const doc = render('T3 回复', '邮箱 `alice+dev@example.com` 和包 `@scope/pkg`');
-  assert.match(doc.body.elements[0].content, /alice\+dev&lt;A&gt;example\.com/);
+  const doc = render('T3 回复', '邮箱 `alice+dev@example.com`、远端 `git@example.org:owner/repo.git` 和包 `@scope/pkg`');
+  assert.match(doc.body.elements[0].content, /`alice\+dev\(at\)example\.com`/);
+  assert.match(doc.body.elements[0].content, /`git\(at\)example\.org:owner\/repo\.git`/);
+  assert(!doc.body.elements[0].content.includes('&lt;A&gt;'), 'masked emails in code spans must not emit HTML entities');
   assert.match(doc.body.elements[0].content, /@scope\/pkg/);
 
   const raw = JSON.stringify({
@@ -362,9 +364,9 @@ test('masks email addresses with <A> in card content while preserving scoped pac
     },
   });
   const normalized = JSON.parse(normalizeCardContent(raw));
-  assert.equal(normalized.body.elements[0].content, 'old payload user&lt;A&gt;test.io');
-  assert.equal(normalized.body.elements[1].rows[0].c1, 'bob.smith&lt;A&gt;sub.domain.org');
-  assert.equal(normalized.body.elements[2].content, 'plain user<A>test.io');
+  assert.equal(normalized.body.elements[0].content, 'old payload user(at)test.io');
+  assert.equal(normalized.body.elements[1].rows[0].c1, 'bob.smith(at)sub.domain.org');
+  assert.equal(normalized.body.elements[2].content, 'plain user(at)test.io');
 });
 
 test('errorFields extracts numeric status and platform code without exposing messages', () => {
@@ -451,7 +453,7 @@ test('maskEmails preserves package version specifiers and multi_select_static om
   const content = String(versionCard.body.elements[0].content);
   assert(content.includes('typescript@5.9.3'));
   assert(content.includes('node@22.16.0'));
-  assert(content.includes('dev&lt;A&gt;example.com'));
+  assert(content.includes('dev(at)example.com'));
 
   const formCard = render('需要回答', '请选择', [{ label: '提交', token: 'tok' }], [
     { id: 'q0', text: '多选', multiple: true, options: ['A', 'B'], initialIndex: 0 },
@@ -589,4 +591,53 @@ test('paginateBody caps native table components at 5 per card', () => {
   }
   assert.equal(pages[0]!.filter(el => el.tag === 'table').length, 5);
   assert.equal(pages[1]!.filter(el => el.tag === 'table').length, 2);
+});
+
+test('keeps raw < > inside inline and fenced code, omits backslashes in text_tag, and degrades file:// links', () => {
+  const source = [
+    '耗时 `< 1s`，路径 `POST /v1/<ref>/rpc`，双反引号 ``a ` < b``，正文 <at id="all">x</at> 与 \\`<tag>\\`。',
+    '```<x>``` 紧跟正文 <font color="red">hi</font> 与未闭合 ` <at>',
+    '```go\nif waitDur < 0 && count > 1 {\n  // git@example.org:team/repo.git\n}\n```',
+    '> ```sh\n> echo <ok>\n\n<at id="all"></at>',
+    '补齐 `.gitignore`、[install.sh](file:///workspace/scripts/install.sh) 与 [`config.json`](file:///workspace/config.json)，保留 [文档](https://example.com/docs) 与 `[demo](file:///workspace/demo)`。',
+  ].join('\n\n');
+  const { pages, overflow } = paginateBody(source, requestBytes, true);
+  assert.equal(overflow, false, 'sample should fit in one page');
+  const reply = JSON.parse(card('T3 回复', '', [], undefined, {
+    bodyElements: pages[0]!,
+    footerLayout: {
+      identity: 'Claude Code · glm-5.3-flash[1m]',
+      effort: 'High',
+      perf: ['首字 1.2s'],
+    },
+  }).content);
+
+  const body = String(reply.body.elements[0].content);
+  assert(body.includes('`< 1s`'), 'inline code must keep raw < without &lt;');
+  assert(body.includes('`POST /v1/<ref>/rpc`'), 'inline code placeholders must keep raw < >');
+  assert(body.includes('``a ` < b``'), 'multi-backtick inline code must keep raw <');
+  assert(body.includes('&lt;at id="all"&gt;x&lt;/at&gt;'), 'prose tags must remain HTML-escaped');
+  assert(body.includes('\\`&lt;tag&gt;\\`'), 'escaped backticks must not open a code span');
+  assert(body.includes('```<x>``` 紧跟正文 &lt;font color="red"&gt;hi&lt;/font&gt; 与未闭合 ` &lt;at&gt;'), 'triple-backtick inline code stays raw while following prose and unmatched backtick are escaped');
+  assert(body.includes('```go\nif waitDur < 0 && count > 1 {\n  // git(at)example.org:team/repo.git\n}\n```'), 'fenced code keeps raw < > and masks emails with (at)');
+  assert(body.includes('> ```sh\n> echo <ok>\n\n&lt;at id="all"&gt;&lt;/at&gt;'), 'exiting a blockquote must close an unclosed fence so following tags are escaped');
+  assert(body.includes('补齐 `.gitignore`、install.sh 与 `config.json`'), 'file:// links should degrade to their label text');
+  assert(body.includes('[文档](https://example.com/docs)'), 'https:// links must remain clickable');
+  assert(body.includes('`[demo](file:///workspace/demo)`'), 'file:// text inside inline code must stay untouched');
+
+  const direct = render('T3 回复', '查看 [notes.md](file:///workspace/notes.md#L10)');
+  assert.equal(direct.body.elements[0].content, '查看 notes.md', 'direct card() should also degrade file:// links');
+
+  const footerLine1 = String(reply.body.elements.at(-1).content);
+  assert(footerLine1.includes("<text_tag color='indigo'>Claude Code · glm-5.3-flash[1m]</text_tag>"), 'text_tag must not insert Markdown backslashes before [1m]');
+
+  const board = JSON.parse(subagentBoardCard([{
+    id: 's-link',
+    title: '调研任务',
+    status: 'completed',
+    detail: '报告已写入 [report.md](file:///workspace/report.md) 并完成校验。',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+  }], { heading: '子任务[1]' }).content);
+  assert(String(board.body.elements[0].content).includes("<text_tag color='green'>子任务[1]</text_tag>"), 'board heading text_tag must not escape brackets with backslashes');
+  assert(String(board.body.elements[1].content).includes('报告已写入 report.md 并完成校验。'), 'subagent detail should strip markdown link destinations');
 });

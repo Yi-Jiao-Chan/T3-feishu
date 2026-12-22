@@ -1605,3 +1605,24 @@ test('holds Claude and Codex WS messages as pending until turn-item arrives and 
   assert.equal(deferSnap.messages.find(m => m.id === 'oc-wait')?.replyPlacement, 'pending', 'OpenCode 运行中 final_answer 应延后保持 pending');
   assert.equal(deferSnap.messages.find(m => m.id === 'cl-mid')?.replyPlacement, 'progress', 'Claude 运行中 final_answer 后接工具应降级进 CoT progress');
 });
+
+test('CoT progress preserves angle brackets inside inline code while escaping prose tags', async t => {
+  const { client } = await mock(t, 3000, '0.1.15', {
+    providerThreads: [{ id: 'pt-agy', driver: 'antigravity' }],
+    runs: [{ id: 'run-cot', status: 'running', providerThreadId: 'pt-agy' }],
+    messages: [
+      { id: 'm-prog', threadId: 'thread', runId: 'run-cot', role: 'assistant', text: '延迟 `< 1s`，正在检查 `POST /v1/<ref>/rpc` 与 <at id="all">提示</at>。', createdAt: time, streaming: false },
+    ],
+    turnItems: [
+      { id: 'i-prog', threadId: 'thread', runId: 'run-cot', type: 'assistant_message', messageId: 'm-prog', status: 'completed', ordinal: 1, startedAt: time, updatedAt: time },
+      { id: 'i-tool', threadId: 'thread', runId: 'run-cot', type: 'command_execution', input: 'npm test', status: 'running', ordinal: 2, startedAt: time, updatedAt: time },
+    ],
+  });
+  const snap = await client.snapshot('thread');
+  const progressItem = snap.cotRuns?.find(r => r.runId === 'run-cot')?.items.find(i => i.messageId === 'm-prog');
+  assert.equal(
+    progressItem?.text,
+    '**执行进展**\n延迟 `< 1s`，正在检查 `POST /v1/<ref>/rpc` 与 &lt;at id="all"&gt;提示&lt;/at&gt;。',
+    'CoT progress should keep raw < > inside inline code while escaping prose tags',
+  );
+});

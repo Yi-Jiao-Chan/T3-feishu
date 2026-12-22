@@ -148,6 +148,7 @@ function cleanSubagentDetail(raw?: string): string {
     .replace(/```[\w-]*\s*/g, '')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/`+/g, '')
+    .replace(/\[([^\]\n]+)\]\([^)\s]+\)/g, '$1')
     .replace(/(?:^|\s)#{1,6}\s+/g, ' ')
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/__([^_]+)__/g, '$1')
@@ -217,7 +218,7 @@ export function subagentBoardCard(
   const tagColor = allDone ? (failedCount ? 'red' : 'green') : 'blue';
   const baseHeading = options?.heading || '子任务进度';
   const heading = !options?.heading && options?.part && options.part > 1 ? `${baseHeading} #${options.part}` : baseHeading;
-  const headerTag = `<text_tag color='${tagColor}'>${footerText(heading)}</text_tag>`;
+  const headerTag = `<text_tag color='${tagColor}'>${safe(heading)}</text_tag>`;
   const bar = renderMiniBar({
     percent: Math.round(finishedCount * 100 / Math.max(1, agents.length)),
     color: failedCount ? 'red' : allDone ? 'green' : 'blue',
@@ -330,14 +331,15 @@ const panel = (title: string, content: string, expanded = false): Json => ({
 
 const EMAIL_RE = /([A-Za-z0-9._%+-]+)@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})/g;
 
-export function maskEmails(text: string, htmlEscape = false): string {
+// 飞书会扫描整张卡片 JSON（含行内代码/代码块）并拦截邮箱格式（230028）；
+// 使用纯 ASCII 的 (at) 替换 @，既绕过拦截又避免 <A> 触发 HTML 标签或 &lt;A&gt; 在代码区原样露出。
+export function maskEmails(text: string): string {
   if (!text.includes('@')) return text;
-  const replacement = htmlEscape ? '$1&lt;A&gt;$2' : '$1<A>$2';
-  return text.replace(EMAIL_RE, replacement);
+  return text.replace(EMAIL_RE, '$1(at)$2');
 }
 
 export function normalizeCardContent(content: string): string {
-  const hasRef = content.includes('t3-context://');
+  const hasRef = content.includes('t3-context://') || content.toLowerCase().includes('file://');
   const hasAt = content.includes('@');
   if (!hasRef && !hasAt) return content;
   let changed = false;
@@ -346,18 +348,13 @@ export function normalizeCardContent(content: string): string {
       const element = value as Json;
       if (element.tag === 'markdown' && typeof element.content === 'string') {
         // Mac's composer embeds local attachment references in its Markdown.
-        // Feishu treats image URLs as image keys; the actual files are sent separately.
+        // Feishu treats image URLs as image keys and cannot open file:// links.
         let text = hasRef ? rewriteReferences(element.content, true) : element.content;
-        // 飞书 Markdown 会把未转义的 <A> 当成 HTML <a> 标签解析导致内容错乱，需用实体 &lt;A&gt;。
-        if (hasAt) text = maskEmails(text, true);
+        if (hasAt) text = maskEmails(text);
         changed ||= text !== element.content;
         element.content = text;
-      } else if (element.tag === 'lark_md' && typeof element.content === 'string' && hasAt) {
-        const text = maskEmails(element.content, true);
-        changed ||= text !== element.content;
-        element.content = text;
-      } else if (element.tag === 'plain_text' && typeof element.content === 'string' && hasAt) {
-        const text = maskEmails(element.content, false);
+      } else if ((element.tag === 'lark_md' || element.tag === 'plain_text') && typeof element.content === 'string' && hasAt) {
+        const text = maskEmails(element.content);
         changed ||= text !== element.content;
         element.content = text;
       } else if (element.tag === 'table' && Array.isArray(element.rows) && hasAt) {
@@ -365,7 +362,7 @@ export function normalizeCardContent(content: string): string {
           if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
           for (const [col, cell] of Object.entries(row as Json)) {
             if (typeof cell !== 'string') continue;
-            const text = maskEmails(cell, true);
+            const text = maskEmails(cell);
             if (text !== cell) {
               changed = true;
               (row as Json)[col] = text;
@@ -532,7 +529,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
         elements.push({tag:'markdown',content:`<font color='grey'>${footerText(options.pageNote)}${mention}`,text_size:'notation',margin:'0px'});
       }else if(options.footerLayout){
         const layout=options.footerLayout;
-        const line1Parts:string[]=[`<text_tag color='indigo'>${footerText(layout.identity)}</text_tag>`];
+        const line1Parts:string[]=[`<text_tag color='indigo'>${safe(layout.identity)}</text_tag>`];
         const perfText=layout.perf.map(footerText).join(' · ');
         if(layout.effort&&perfText){
           line1Parts.push(`<font color='grey'>${footerText(layout.effort)} │ ${perfText}</font>`);
@@ -581,7 +578,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
         const details=[source&&footerText(source),[runtime,effort].filter(Boolean).join(' '),
           !hasTags&&options.context&&footerText(options.context)].filter(Boolean).join(' · ');
         const tags=hasTags
-          ?` ${options.footerTags!.map(tag=>`<text_tag color='${tag.color}'>${footerText(tag.text)}</text_tag>`).join(' ')}`
+          ?` ${options.footerTags!.map(tag=>`<text_tag color='${tag.color}'>${safe(tag.text)}</text_tag>`).join(' ')}`
           :'';
         const mention=hasMention?` · </font><at id="${options.mention}"></at>`:'</font>';
         if(options.footerMetrics?.length||options.footerQuotas?.length){
@@ -592,7 +589,7 @@ export function card(title: string, text: string, buttons: CardButton[] = [], qu
           }
           if(options.footerQuotas?.length){
             const quotaStr=options.footerQuotas.map(q=>
-              `<text_tag color='${q.color}'>${footerText(q.tag)}</text_tag>${q.reset?` <font color='grey'>${footerText(q.reset)}</font>`:''}`,
+              `<text_tag color='${q.color}'>${safe(q.tag)}</text_tag>${q.reset?` <font color='grey'>${footerText(q.reset)}</font>`:''}`,
             ).join('  ');
             chunks.push(quotaStr);
           }

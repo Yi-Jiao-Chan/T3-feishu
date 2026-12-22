@@ -1,4 +1,5 @@
 import { fromMarkdown } from 'mdast-util-from-markdown';
+import { safeMarkdown } from './message-body.js';
 import { replyPlacements } from './reply-timeline.js';
 import { clipPreview, publicToolText, toolPreview, toolSummaryTitle } from './tool-preview.js';
 import { selectProviderQuotaWindows, type ProviderUsageLimits } from './usage-limits.js';
@@ -793,7 +794,7 @@ export async function buildThreadSnapshot(input: BuildThreadSnapshotInput): Prom
       const messageId = item.type === 'assistant_message' ? optional(item.messageId) : undefined;
       const message = messageId ? messages.get(messageId) : undefined;
       if (item.type === 'assistant_message' && (!messageId || message?.role !== 'assistant')) continue;
-      const text = publicProgress(item, message, credentials).replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+      const text = safeMarkdown(publicProgress(item, message, credentials));
       if (!text) continue;
       const title = messageId ? '执行进展' : item.type === 'todo_list' ? '待办清单' : '计划';
       cot = {

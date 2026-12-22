@@ -6,23 +6,76 @@ import type { Json } from './types.js';
 
 // Card markdown supports native tags such as <at>; user-provided text must stay text.
 export const safe = (text: string): string => text.replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+// 飞书卡片不会在行内代码（`...`）内解码 HTML 实体；按线性时间跳过成对反引号，仅对普通正文转义 < / >。
+function safeOutsideCode(text: string): string {
+  if (!text.includes('`')) return safe(text);
+  const runs: { start: number; end: number; len: number; escapedOpen: boolean }[] = [];
+  const byLen = new Map<number, number[]>();
+  for (let i = 0; i < text.length; ) {
+    if (text[i] !== '`') {
+      i++;
+      continue;
+    }
+    let backslashes = 0;
+    for (let k = i - 1; k >= 0 && text[k] === '\\'; k--) backslashes++;
+    let end = i + 1;
+    while (end < text.length && text[end] === '`') end++;
+    const idx = runs.length;
+    const len = end - i;
+    runs.push({ start: i, end, len, escapedOpen: backslashes % 2 === 1 });
+    const list = byLen.get(len);
+    if (list) list.push(idx);
+    else byLen.set(len, [idx]);
+    i = end;
+  }
+  const cursors = new Map<number, number>();
+  let out = '';
+  let pos = 0;
+  for (let idx = 0; idx < runs.length; idx++) {
+    const open = runs[idx]!;
+    if (open.start < pos || open.escapedOpen) continue;
+    const list = byLen.get(open.len)!;
+    let cursor = cursors.get(open.len) ?? 0;
+    while (cursor < list.length && list[cursor]! <= idx) cursor++;
+    cursors.set(open.len, cursor);
+    if (cursor >= list.length) continue;
+    const close = runs[list[cursor]!]!;
+    out += safe(text.slice(pos, open.start)) + text.slice(open.start, close.end);
+    pos = close.end;
+  }
+  return pos === 0 ? safe(text) : out + safe(text.slice(pos));
+}
 function markdownLines(content:string):{text:string;quoted:boolean;simpleQuote?:string}[] {
   let fence:{mark:string;width:number;quoteDepth:number}|undefined;
   return content.split('\n').map(line=>{
-    // Preserve only Markdown's structural quote markers. Feishu tags and
-    // literal comparison operators (including inside fenced code) stay text.
+    // 保留 Markdown 块引用前缀与围栏代码块/行内代码中的原始内容；
+    // 飞书卡片不会在代码区域内解码 HTML 实体，仅对正文及围栏元信息行转义 < / >。
     const quotes=[...line.matchAll(/ {0,3}>[ \t]?/gy)].slice(0,fence?.quoteDepth);
+    if(fence&&quotes.length<fence.quoteDepth)fence=undefined;
     const prefix=quotes.map(match=>match[0]).join('');
     const body=line.slice(prefix.length);
     const marker=/^ {0,3}(`{3,}|~{3,})(.*)$/.exec(body);
-    const simple=quotes.length===1&&!fence&&!marker&&!/^(?: {4}|\t| {0,3}(?:#|\||[-+*]\s|\d+[.)]\s|[-*_]{3,}\s*$))/.test(body)&&!body.includes('`');
+    const wasInFence=Boolean(fence);
+    const simple=quotes.length===1&&!wasInFence&&!marker&&!/^(?: {4}|\t| {0,3}(?:#|\||[-+*]\s|\d+[.)]\s|[-*_]{3,}\s*$))/.test(body)&&!body.includes('`');
+    let isFenceLine=false;
     if(marker){
       const run=marker[1]!,tail=marker[2]!;
       if(fence){
-        if(run[0]===fence.mark&&run.length>=fence.width&&!tail.trim())fence=undefined;
-      }else if(run[0]==='~'||!tail.includes('`'))fence={mark:run[0]!,width:run.length,quoteDepth:quotes.length};
+        if(run[0]===fence.mark&&run.length>=fence.width&&!tail.trim()){
+          fence=undefined;
+          isFenceLine=true;
+        }
+      }else if(run[0]==='~'||!tail.includes('`')){
+        fence={mark:run[0]!,width:run.length,quoteDepth:quotes.length};
+        isFenceLine=true;
+      }
     }
-    return {text:prefix+safe(body),quoted:quotes.length>0,simpleQuote:simple?safe(body.trimEnd()):undefined};
+    const escapedBody=wasInFence&&!isFenceLine
+      ? body
+      : isFenceLine
+        ? safe(body)
+        : safeOutsideCode(body);
+    return {text:prefix+escapedBody,quoted:quotes.length>0,simpleQuote:simple?safe(body.trimEnd()):undefined};
   });
 }
 export const safeMarkdown = (content:string):string => markdownLines(content).map(line=>line.text).join('\n');
@@ -83,7 +136,7 @@ function httpsImage(url:string):string|undefined {
 }
 
 export function rewriteReferences(source:string,attachmentsOnly=false,tree?:Parsed):string {
-  if(attachmentsOnly&&!source.includes('t3-context://'))return source;
+  if(attachmentsOnly&&!source.includes('t3-context://')&&!/file:\/\//i.test(source))return source;
   const document=tree??parse(source);
   const definitions=new Map<string,string>();
   for(const node of document.children){
@@ -106,7 +159,7 @@ export function rewriteReferences(source:string,attachmentsOnly=false,tree?:Pars
       }
       if(node.type==='link'||node.type==='linkReference'){
         const url=node.type==='link'?node.url:definitions.get(node.identifier);
-        const local=url?.startsWith('t3-context://');
+        const local=url!==undefined&&/^(?:t3-context|file):\/\//i.test(url);
         wrap ||= !local;
         // References and definitions may land in different card elements/pages.
         if(local||(!attachmentsOnly&&node.type==='linkReference'&&url!==undefined)){
