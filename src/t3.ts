@@ -2,6 +2,10 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import WebSocket, { type RawData } from 'ws';
 import { readSecret } from './config.js';
+import { existsSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { parseProviderUsageLimits, type ProviderUsageLimits } from './usage-limits.js';
 import { RunStreamTracker } from './t3-metrics.js';
 import { ProjectionCache, type ThreadHistory } from './t3-projection-cache.js';
@@ -611,6 +615,15 @@ export class T3Client implements T3Port {
           const parsed = id ? parseProviderUsageLimits(provider) : undefined;
           if (id && parsed) limits.set(id, parsed);
         }
+        try {
+          const hookPath = process.env.T3_FEISHU_QUOTA_HOOK || join(homedir(), '.config', 't3-feishu', 'quota-hook.mjs');
+          if (existsSync(hookPath)) {
+            const hook = await import(pathToFileURL(hookPath).href) as {
+              enrichProviderUsageLimits?: (providers: Json[], limits: Map<string, ProviderUsageLimits>) => Promise<void> | void;
+            };
+            await hook.enrichProviderUsageLimits?.(providers, limits);
+          }
+        } catch { /* Optional local quota hook is best-effort. */ }
         this.#providerUsageLimits = limits;
         this.#catalogReadAt = Date.now();
         if (!this.#limitsRefreshing && this.#catalogReadAt - this.#limitsRefreshAt >= 120000) {
