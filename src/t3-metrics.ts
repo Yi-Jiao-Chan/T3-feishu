@@ -10,6 +10,7 @@ const optional = (value: unknown): string | undefined => string(value) || undefi
 const toolItemTypes = new Set([
   'command_execution', 'file_change', 'file_search', 'web_search', 'dynamic_tool', 'subagent',
 ]);
+const phaseBoundaryItemTypes = new Set([...toolItemTypes, 'compaction']);
 export const effortOptionIds = new Set(['effort', 'reasoning_effort', 'thought_level', 'variant']);
 
 // 实时 WebSocket 流式指标：记录每个 run 的首个模型输出时间与活跃吐字窗口（自动剔除工具与 Prefill 等待）
@@ -183,21 +184,24 @@ export function runReplyMetadata(
       return rate < 10 ? Math.round(rate * 10) / 10 : Math.round(rate);
     };
     if (!hasTools && turnUsage && turnUsage.outputTokens > 0) {
-      // 单步直出：仅当从头观测到该 run 才使用内存活跃窗口，否则使用首字到结束的静态耗时
-      const ms = observedFromStart && stream && stream.activeStreamMs >= 250 ? stream.activeStreamMs
-        : (firstOutputAt !== undefined && Number.isFinite(endMs) && endMs > firstOutputAt ? endMs - firstOutputAt : 0);
+      // 单步直出：优先取服务端记录的生成区间与流式窗口的较大值，避免晚订阅/WS 间隔丢帧导致分母严重缩水
+      const staticGenMs = mergeIntervalsMs(genItems.map(item => [Date.parse(string(item.startedAt)), Date.parse(string(item.completedAt) || string(item.updatedAt))]));
+      const streamMs = observedFromStart && stream && stream.activeStreamMs >= 250 ? stream.activeStreamMs : 0;
+      const fallbackMs = firstOutputAt !== undefined && Number.isFinite(endMs) && endMs > firstOutputAt ? endMs - firstOutputAt : 0;
+      const ms = Math.max(staticGenMs, streamMs) >= 250 ? Math.max(staticGenMs, streamMs) : fallbackMs;
       tokensPerSec = calcRate(turnUsage.outputTokens, ms);
     } else if (hasTools) {
       const stepOut = number(stepUsage.outputTokens);
       if (stepOut > 0) {
-        // 多步工具 + harness 提供最后一步独立 tokenUsage（Claude Code / OpenCode）
-        let ms = observedFromStart && stream && stream.lastPhaseStreamMs >= 250 ? stream.lastPhaseStreamMs : 0;
-        if (ms < 250) {
-          const lastToolEnd = runItems.filter(item => toolItemTypes.has(string(item.type)))
-            .reduce((max, item) => Math.max(max, Date.parse(string(item.completedAt) || string(item.updatedAt) || string(item.startedAt)) || 0), 0);
-          const tailGen = genItems.filter(item => (Date.parse(string(item.startedAt)) || 0) >= lastToolEnd - 100);
-          ms = mergeIntervalsMs(tailGen.map(item => [Date.parse(string(item.startedAt)), Date.parse(string(item.completedAt) || string(item.updatedAt))]));
-        }
+        // 多步工具 + harness 提供最后一步独立 tokenUsage（Claude Code / OpenCode）：
+        // 最后一个工具/压缩边界之后的 reasoning + assistant_message 区间本身不含工具执行与 Prefill，
+        // 与 lastPhaseStreamMs 取较大值，防止子代理晚订阅、WS 节流或 >3.5s 停顿造成 tok/s 虚高。
+        const lastBoundaryEnd = runItems.filter(item => phaseBoundaryItemTypes.has(string(item.type)))
+          .reduce((max, item) => Math.max(max, Date.parse(string(item.completedAt) || string(item.updatedAt) || string(item.startedAt)) || 0), 0);
+        const tailGen = genItems.filter(item => (Date.parse(string(item.startedAt)) || 0) >= lastBoundaryEnd - 100);
+        const staticMs = mergeIntervalsMs(tailGen.map(item => [Date.parse(string(item.startedAt)), Date.parse(string(item.completedAt) || string(item.updatedAt))]));
+        const streamMs = observedFromStart && stream && stream.lastPhaseStreamMs >= 250 ? stream.lastPhaseStreamMs : 0;
+        const ms = Math.max(staticMs, streamMs);
         tokensPerSec = calcRate(stepOut, ms);
       } else {
         // 多步工具 + 仅整轮汇总（Antigravity）：整轮 outputTokens 含非流式 tool_call 参数，
@@ -254,13 +258,15 @@ export class RunStreamTracker {
         if (oldest) this.#metrics.delete(oldest);
       }
     }
-    if (isTurnItem && toolItemTypes.has(string(payload.type))) {
-      const startedMs = Date.parse(string(payload.startedAt));
-      const candidateStart = Number.isFinite(startedMs) ? startedMs : Date.now();
-      if (metrics.firstOutputAt === undefined || candidateStart < metrics.firstOutputAt) {
-        metrics.firstOutputAt = candidateStart;
+    if (isTurnItem && phaseBoundaryItemTypes.has(string(payload.type))) {
+      if (toolItemTypes.has(string(payload.type))) {
+        const startedMs = Date.parse(string(payload.startedAt));
+        const candidateStart = Number.isFinite(startedMs) ? startedMs : Date.now();
+        if (metrics.firstOutputAt === undefined || candidateStart < metrics.firstOutputAt) {
+          metrics.firstOutputAt = candidateStart;
+        }
+        metrics.sawTool = true;
       }
-      metrics.sawTool = true;
       metrics.lastPhaseStreamMs = 0;
       metrics.lastPhaseLastDeltaAt = undefined;
       return;

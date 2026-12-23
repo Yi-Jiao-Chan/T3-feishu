@@ -195,3 +195,132 @@ test('RunStreamTracker records itemLastTextChangeAt only when text length grows'
   });
   assert.equal(first?.itemLastTextChangeAt.get('msg:msg-1'), t0 + 6_000);
 });
+
+test('runReplyMetadata does not inflate tok/s when lastPhaseStreamMs is truncated (late watch / WS gaps / compaction)', () => {
+  const startMs = Date.parse('2026-12-23T07:47:41.628Z');
+  const toolEndMs = Date.parse('2026-12-23T07:50:22.813Z');
+  const compactStartMs = Date.parse('2026-12-23T07:50:22.822Z');
+  const compactEndMs = Date.parse('2026-12-23T07:53:06.891Z');
+  const reasonStartMs = Date.parse('2026-12-23T07:53:08.060Z');
+  const reasonEndMs = Date.parse('2026-12-23T07:53:37.075Z');
+  const msgStartMs = Date.parse('2026-12-23T07:53:37.076Z');
+  const msgEndMs = Date.parse('2026-12-23T07:54:37.438Z');
+
+  const runs = [{
+    id: 'run-cc',
+    ordinal: 1,
+    status: 'completed',
+    providerThreadId: 'pt-cc',
+    startedAt: new Date(startMs).toISOString(),
+    completedAt: new Date(msgEndMs).toISOString(),
+  }];
+  const projection = {
+    attempts: [{ id: 'att-cc', runId: 'run-cc', providerTurnId: 'turn-cc' }],
+    providerTurns: [{
+      id: 'turn-cc',
+      runAttemptId: 'att-cc',
+      ordinal: 1,
+      status: 'completed',
+      startedAt: new Date(startMs).toISOString(),
+      completedAt: new Date(msgEndMs).toISOString(),
+      tokenUsage: { usedTokens: 110_054, maxTokens: 512_000, inputTokens: 87_121, cachedInputTokens: 44_928, outputTokens: 22_933 },
+      turnTokenUsage: { inputTokens: 9_356_300, cachedInputTokens: 8_877_696, outputTokens: 48_127 },
+    }],
+    turnItems: [
+      {
+        id: 'cmd-last',
+        runId: 'run-cc',
+        providerTurnId: 'turn-cc',
+        type: 'command_execution',
+        startedAt: new Date(toolEndMs - 50).toISOString(),
+        completedAt: new Date(toolEndMs).toISOString(),
+      },
+      {
+        id: 'compact-1',
+        runId: 'run-cc',
+        providerTurnId: 'turn-cc',
+        type: 'compaction',
+        startedAt: new Date(compactStartMs).toISOString(),
+        completedAt: new Date(compactEndMs).toISOString(),
+      },
+      {
+        id: 'reason-final',
+        runId: 'run-cc',
+        providerTurnId: 'turn-cc',
+        type: 'reasoning',
+        text: 'reasoning...',
+        startedAt: new Date(reasonStartMs).toISOString(),
+        completedAt: new Date(reasonEndMs).toISOString(),
+      },
+      {
+        id: 'msg-final',
+        runId: 'run-cc',
+        providerTurnId: 'turn-cc',
+        type: 'assistant_message',
+        text: 'final answer',
+        startedAt: new Date(msgStartMs).toISOString(),
+        completedAt: new Date(msgEndMs).toISOString(),
+      },
+    ],
+  };
+
+  // Simulate partial WS observation (only 30.8s recorded out of 89.377s real generation)
+  const streamMetrics = new Map([['run-cc', {
+    firstOutputAt: startMs + 2700,
+    itemTextLengths: new Map<string, number>(),
+    itemLastTextChangeAt: new Map<string, number>(),
+    activeStreamMs: 30_820,
+    lastPhaseStreamMs: 30_820,
+    sawTool: true,
+  }]]);
+
+  const meta = runReplyMetadata(projection, runs, streamMetrics, startMs - 10_000).get('run-cc');
+  assert.equal(meta?.turnMetrics?.tokensPerSec, 257, 'should use full tail generation interval (89.377s) instead of truncated 30.8s stream window');
+});
+
+test('runReplyMetadata prevents single-step tok/s inflation when activeStreamMs undercounts real generation span', () => {
+  const startMs = Date.parse('2026-12-23T08:00:00.000Z');
+  const genStartMs = startMs + 2_000;
+  const genEndMs = startMs + 12_000; // 10s real generation
+
+  const runs = [{
+    id: 'run-single',
+    ordinal: 1,
+    status: 'completed',
+    providerThreadId: 'pt-1',
+    startedAt: new Date(startMs).toISOString(),
+    completedAt: new Date(genEndMs).toISOString(),
+  }];
+  const projection = {
+    attempts: [{ id: 'att-1', runId: 'run-single', providerTurnId: 'turn-1' }],
+    providerTurns: [{
+      id: 'turn-1',
+      runAttemptId: 'att-1',
+      ordinal: 1,
+      status: 'completed',
+      startedAt: new Date(startMs).toISOString(),
+      completedAt: new Date(genEndMs).toISOString(),
+      turnTokenUsage: { inputTokens: 1000, outputTokens: 2000 },
+    }],
+    turnItems: [{
+      id: 'msg-1',
+      runId: 'run-single',
+      providerTurnId: 'turn-1',
+      type: 'assistant_message',
+      text: 'single step answer',
+      startedAt: new Date(genStartMs).toISOString(),
+      completedAt: new Date(genEndMs).toISOString(),
+    }],
+  };
+
+  const streamMetrics = new Map([['run-single', {
+    firstOutputAt: genStartMs,
+    itemTextLengths: new Map<string, number>(),
+    itemLastTextChangeAt: new Map<string, number>(),
+    activeStreamMs: 1_000,
+    lastPhaseStreamMs: 1_000,
+  }]]);
+
+  const meta = runReplyMetadata(projection, runs, streamMetrics, startMs - 10_000).get('run-single');
+  assert.equal(meta?.turnMetrics?.tokensPerSec, 200, 'should compute 2000 / 10s = 200 tok/s instead of 2000 / 1s = 2000 tok/s');
+});
