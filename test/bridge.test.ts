@@ -1054,7 +1054,7 @@ test('uses the same subagent card and isolates the topic, its queue, approvals a
   const siblingRoot=findSent(f.feishu,'Sibling review')!;
   assert.deepEqual(root.target,{chatId:chat,rootId:undefined});
   assert.match(root.message.content,/等待中.*Delegated review/);
-  assert.match(root.message.content,/Claude Code.*glm/);
+  assert.match(root.message.content,/Claude · glm/);
   assert.equal(f.store.binding('child-a')?.root_id,root.id);
   assert.equal(f.store.binding('child-b')?.root_id,siblingRoot.id);
   assert.equal(f.feishu.createdGroups.length,0);
@@ -1487,7 +1487,7 @@ test('syncs visible reasoning and provider labels, retaining the same card after
   s.messages.push(message('answer','assistant','finished answer',{providerLabel:'Claude Code'}));
   await f.bridge.tick();
   assert.equal(findSent(f.feishu,'visible thinking &lt;at&gt; finished')?.id,initial.id);
-  const answer=findSent(f.feishu,'finished answer');assert(answer?.message.content.includes("<text_tag color='indigo'>Claude Code</text_tag>"));assert(!answer.message.content.includes('Agy'));
+  const answer=findSent(f.feishu,'finished answer');assert(answer?.message.content.includes("<text_tag color='indigo'>Claude</text_tag>"));assert(!answer.message.content.includes('Agy'));
   const count=f.feishu.sent.size;
   await f.restart();await f.bridge.tick();assert.equal(f.feishu.sent.size,count);
 });
@@ -2572,7 +2572,7 @@ test('displays cache hit rate, TTFT, tok/s, duration and T3 usageLimits countdow
   snap.messages.push(message('reply-turn-2', 'assistant', '第二轮回答', {
     runId: 'run-2',
     providerLabel: 'Claude Code',
-    model: 'glm-5.3-flash',
+    model: 'ark-hub/glm-5.3-flash',
     turnMetrics: {
       turnId: 'turn-2',
       turnUsage: { inputTokens: 300_000, cachedInputTokens: 195_000, outputTokens: 1_200 },
@@ -2588,7 +2588,7 @@ test('displays cache hit rate, TTFT, tok/s, duration and T3 usageLimits countdow
   const secondDoc = JSON.parse(secondReply.message.content);
   assert.equal(
     String(secondDoc.body.elements.at(-2)?.content),
-    "<text_tag color='indigo'>Claude Code · glm-5.3-flash</text_tag> <font color='grey'>首字 4.1s · 150 tok/s · 耗时 1m 15s</font>",
+    "<text_tag color='indigo'>Claude · glm-5.3-flash</text_tag> <font color='grey'>首字 4.1s · 150 tok/s · 耗时 1m 15s</font>",
   );
   assert.equal(
     String(secondDoc.body.elements.at(-1)?.content),

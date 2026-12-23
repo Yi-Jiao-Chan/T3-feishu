@@ -172,12 +172,27 @@ const compactCard = (elements: Json[]): PlatformMessage => ({
   })),
 });
 
+export function compactProviderLabel(label: string | undefined): string | undefined {
+  if (!label) return undefined;
+  const trimmed = label.trim();
+  if (!trimmed) return undefined;
+  return /^claude\s+code$/i.test(trimmed) ? 'Claude' : trimmed;
+}
+
+export function compactModelName(model: string | undefined): string | undefined {
+  if (!model) return undefined;
+  const trimmed = model.trim();
+  if (!trimmed) return undefined;
+  const slash = trimmed.lastIndexOf('/');
+  return slash >= 0 && slash < trimmed.length - 1 ? trimmed.slice(slash + 1) : trimmed;
+}
+
 export function subagentCard(agent: Subagent, interactive: boolean, origin?: string): PlatformMessage {
   const finished = finishedSubagentStatuses.has(agent.status);
   const titleLine = `${subagentStatusTag(agent)} **${footerText(agent.title)}**`;
   const meta = [
-    agent.harness,
-    agent.model,
+    compactProviderLabel(agent.harness),
+    compactModelName(agent.model),
     formatSubagentDuration(agent),
     agent.stepCount ? `${agent.stepCount} 步` : undefined,
   ].filter((value): value is string => Boolean(value)).map(footerText).join(' · ');
@@ -260,8 +275,8 @@ export function subagentBoardCard(
       const title = briefLimit < 0 ? truncateText(agent.title, 60) : agent.title;
       const lines: string[] = [`${subagentStatusTag(agent)} **${footerText(title)}**`];
       const meta = [
-        agent.harness,
-        agent.model,
+        compactProviderLabel(agent.harness),
+        compactModelName(agent.model),
         formatSubagentDuration(agent),
         agent.stepCount ? `${agent.stepCount} 步` : undefined,
       ].filter((value): value is string => Boolean(value)).map(footerText).join(' · ');

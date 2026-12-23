@@ -207,7 +207,7 @@ test('renders a clean compact subagent card with status pill, cleaned summary, c
     id:'s1',
     title:'Create ppe_madapter_test lane and dry-run deploy',
     harness:'Claude Code',
-    model:'glm-5.3-flash[1m]',
+    model:'ark-hub/glm-5.3-flash[1m]',
     status:'completed',
     stepCount:7,
     detail:'Requested model glm-5.3-flash[1m]; the provider reported running glm-5.3-flash. 两步都已按指令完成，全程使用 `axon-cli deploy`，无错误。 ## 步骤 1: 创建泳道 **预览** 校验通过。' + '补充说明内容。'.repeat(18) + '…（详情已省略，请在 T3 查看）{"raw":"json"}',
@@ -218,7 +218,7 @@ test('renders a clean compact subagent card with status pill, cleaned summary, c
   assert.equal(doc.config.width_mode,'compact');
   assert.equal(
     doc.body.elements[0].content,
-    "<text_tag color='green'>已完成</text_tag> **Create ppe\\_madapter\\_test lane and dry-run deploy**\n<font color='grey'>Claude Code · glm-5.3-flash\\[1m\\] · 2m 18s · 7 步</font>",
+    "<text_tag color='green'>已完成</text_tag> **Create ppe\\_madapter\\_test lane and dry-run deploy**\n<font color='grey'>Claude · glm-5.3-flash\\[1m\\] · 2m 18s · 7 步</font>",
   );
   assert.match(doc.body.elements[1].content,/^<font color='grey'>两步都已按指令完成/);
   assert(!doc.body.elements[1].content.includes('Requested model'),'model fallback prefix should be stripped');

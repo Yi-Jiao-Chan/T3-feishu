@@ -1,6 +1,6 @@
 import type { Config } from './config.js';
 import { Store, stableId, type Binding, type Delivery } from './store.js';
-import type { FooterMetricItem, FooterQuotaItem, FooterTag, ReplyFooterLayout } from './cards.js';
+import { compactModelName, compactProviderLabel, type FooterMetricItem, type FooterQuotaItem, type FooterTag, type ReplyFooterLayout } from './cards.js';
 import { formatQuotaReset } from './usage-limits.js';
 import { DEFAULT_NOTIFICATION_TIMEZONE, defaultNotificationPolicy, suppressQueuedNotification } from './notifications.js';
 import type { QueueFeedback } from './queue.js';
@@ -90,7 +90,7 @@ function buildFusionCFooter(
   totals?: TokenUsage,
   usageLimits?: QuotaWindow[],
 ): ReplyFooterLayout {
-  const identity = [providerLabel, modelName].filter(Boolean).join(' · ') || 'T3';
+  const identity = [compactProviderLabel(providerLabel), compactModelName(modelName)].filter(Boolean).join(' · ') || 'T3';
   const perf: string[] = [];
   if (turnMetrics?.ttftMs !== undefined) perf.push(`首字 ${formatTtftMs(turnMetrics.ttftMs)}`);
   if (turnMetrics?.tokensPerSec !== undefined) perf.push(`${turnMetrics.tokensPerSec} tok/s`);
