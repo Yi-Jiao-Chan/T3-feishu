@@ -1073,6 +1073,51 @@ test('ProjectionCache evicts oldest watched thread and setWatched ignores evicte
   assert.equal(cache.watchedSequence('t-1'), 100);
 });
 
+test('ProjectionCache preserves prior tokenUsage on partial provider-turn updates and invalidates completed turns missing tokenUsage', () => {
+  const cache = new ProjectionCache();
+  cache.applySnapshot('t-1', {
+    projection: {
+      thread: { id: 't-1' },
+      runs: [{ id: 'run-1', status: 'running', activeAttemptId: 'att-1' }],
+      attempts: [{ id: 'att-1', runId: 'run-1', providerTurnId: null }],
+      providerTurns: [{ id: 'turn-1', runAttemptId: 'att-1', status: 'running', tokenUsage: { usedTokens: 90_457, maxTokens: 512_000, outputTokens: 231 } }],
+      providerThreads: [{ id: 'pt-1', contextUsage: { usedTokens: 90_457, maxTokens: 512_000 } }],
+    },
+  }, 10);
+
+  // Completed provider-turn update without tokenUsage must preserve existing tokenUsage and stay cached
+  const outcome1 = cache.applyEvent('t-1', {
+    type: 'provider-turn.updated',
+    payload: { id: 'turn-1', runAttemptId: 'att-1', status: 'completed', turnTokenUsage: { inputTokens: 1_000_000, cachedInputTokens: 920_000, outputTokens: 40_000 } },
+  }, 11);
+  assert.equal(outcome1, 'applied');
+  const turn1 = (cache.getProjection('t-1')?.projection.providerTurns as Json[])[0];
+  assert.deepEqual(turn1?.tokenUsage, { usedTokens: 90_457, maxTokens: 512_000, outputTokens: 231 });
+
+  // Completed run update with tokenUsage already present stays cached
+  const outcome2 = cache.applyEvent('t-1', {
+    type: 'run.updated',
+    payload: { id: 'run-1', status: 'completed', activeAttemptId: 'att-1' },
+  }, 12);
+  assert.equal(outcome2, 'applied');
+
+  // Completed provider-turn update when no tokenUsage was ever received must invalidate cache to trigger snapshot refresh
+  cache.applySnapshot('t-2', {
+    projection: {
+      thread: { id: 't-2' },
+      runs: [{ id: 'run-2', status: 'running', activeAttemptId: 'att-2' }],
+      attempts: [{ id: 'att-2', runId: 'run-2', providerTurnId: null }],
+      providerTurns: [{ id: 'turn-2', runAttemptId: 'att-2', status: 'running' }],
+    },
+  }, 20);
+  const outcome3 = cache.applyEvent('t-2', {
+    type: 'provider-turn.updated',
+    payload: { id: 'turn-2', runAttemptId: 'att-2', status: 'completed', turnTokenUsage: { inputTokens: 500_000, cachedInputTokens: 460_000, outputTokens: 20_000 } },
+  }, 21);
+  assert.equal(outcome3, 'invalidate');
+  assert.equal(cache.getProjection('t-2'), undefined);
+});
+
 test('T3Client interrupts evicted WS subscriptions and throttles lagging bounded retries', async t => {
   const frames: Json[] = [];
   let wsSocket: WebSocket | undefined;

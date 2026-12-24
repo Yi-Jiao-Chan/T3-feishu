@@ -30,13 +30,54 @@ const projectionCollections: Record<string, string> = {
   'runtime-request.resolved': 'runtimeRequests',
 };
 
-function upsertProjectionRow(entry: CachedProjection, collection: string, payload: Json): void {
+function mergeProjectionRow(collection: string, existing: Json, incoming: Json): Json {
+  if (collection === 'providerTurns') {
+    const merged: Json = { ...incoming };
+    if (!Object.keys(record(merged.tokenUsage)).length && Object.keys(record(existing.tokenUsage)).length) {
+      merged.tokenUsage = existing.tokenUsage;
+    }
+    if (!Object.keys(record(merged.turnTokenUsage)).length && Object.keys(record(existing.turnTokenUsage)).length) {
+      merged.turnTokenUsage = existing.turnTokenUsage;
+    }
+    return merged;
+  }
+  if (collection === 'providerThreads') {
+    const merged: Json = { ...incoming };
+    if (!Object.keys(record(merged.contextUsage)).length && Object.keys(record(existing.contextUsage)).length) {
+      merged.contextUsage = existing.contextUsage;
+    }
+    return merged;
+  }
+  return incoming;
+}
+
+function upsertProjectionRow(entry: CachedProjection, collection: string, payload: Json): Json {
   const list = rows(entry.projection[collection]);
   const id = string(payload.id);
   const index = list.findIndex(row => string(row.id) === id);
-  if (index >= 0) list[index] = payload;
-  else list.push(payload);
+  const row = index >= 0 ? mergeProjectionRow(collection, list[index]!, payload) : payload;
+  if (index >= 0) list[index] = row;
+  else list.push(row);
   entry.projection[collection] = list;
+  return row;
+}
+
+function hasCompletedRunTokenUsage(entry: CachedProjection, runPayload: Json): boolean {
+  const runId = string(runPayload.id);
+  const activeAttemptId = string(runPayload.activeAttemptId);
+  const attemptIds = new Set<string>(activeAttemptId ? [activeAttemptId] : []);
+  const turnIds = new Set<string>();
+  for (const attempt of rows(entry.projection.attempts)) {
+    if (string(attempt.runId) !== runId) continue;
+    const aid = string(attempt.id);
+    if (aid) attemptIds.add(aid);
+    const tid = string(attempt.providerTurnId);
+    if (tid) turnIds.add(tid);
+  }
+  return rows(entry.projection.providerTurns).some(turn =>
+    (turnIds.has(string(turn.id)) || attemptIds.has(string(turn.runAttemptId))) &&
+    Object.keys(record(turn.tokenUsage)).length > 0,
+  );
 }
 
 export class ProjectionCache {
@@ -153,7 +194,7 @@ export class ProjectionCache {
         this.#projections.delete(threadId);
         return 'invalidate';
       }
-      upsertProjectionRow(entry, collection, payload);
+      const stored = upsertProjectionRow(entry, collection, payload);
       if (collection === 'turnItems') {
         const visible = rows(entry.projection.visibleTurnItems);
         const index = visible.findIndex(row => row.sourceThreadId === threadId && row.visibility === 'local' &&
@@ -164,6 +205,12 @@ export class ProjectionCache {
           visible.push({ sourceThreadId: threadId, visibility: 'local', item: payload });
         }
         entry.projection.visibleTurnItems = visible;
+      } else if (
+        (type === 'provider-turn.updated' && payload.status === 'completed' && !Object.keys(record(stored.tokenUsage)).length) ||
+        (type === 'run.updated' && payload.status === 'completed' && !hasCompletedRunTokenUsage(entry, stored))
+      ) {
+        this.#projections.delete(threadId);
+        return 'invalidate';
       }
     }
     if (sequence !== undefined) entry.sequence = Math.max(entry.sequence, sequence);
