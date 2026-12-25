@@ -36,7 +36,7 @@ import {
 import { uploadIncomingResources } from './media-sync.js';
 import { activateTopic, allowed, allowedBinding, enrichSubagents, ensureManagedGroup, recordSideChatRoute } from './session-routing.js';
 
-const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'paired', 'status', 'agents', 'stop', 'answer', 'btw', 'side']);
+const BRIDGE_COMMANDS = new Set(['help', 'notify', 'sessions', 'bind', 'new', 'allow', 'open', 'paired', 'status', 'agents', 'stop', 'answer', 'btw', 'side']);
 
 const HELP_INTRO = 'T3 新建的主会话会自动建群，普通消息排队进入同一会话；本机可继续的子 Agent 拥有独立话题，可在状态卡下「回复话题」、审批和追加引导。';
 
@@ -51,6 +51,7 @@ const BRIDGE_HELP_ROWS: { cmd: string; desc: string }[] = [
   { cmd: '`/answer [ID] <回答>`', desc: '以文字或 JSON 回答挂起的问题（单问题可省 ID）' },
   { cmd: '`/notify at status`', desc: '查看当前群/话题或全局的 @ 设置（发 `/help notify` 查看用法）' },
   { cmd: '`@机器人 /allow @成员`', desc: '所有者授权群成员在当前群内使用机器人' },
+  { cmd: '`/open [on|off|人数]`', desc: '私聊开关小群自动开放与全卡片放开（默认关闭，默认 8 人）' },
 ];
 
 // T3 常见斜杠指令的中文功能说明，避免直接截断英文 description 导致语义不清。
@@ -353,8 +354,111 @@ export interface ActionContext {
   queue: QueueFeedback;
   log: (event: string, detail?: Record<string, unknown>) => void;
   isTopicGroup: (chatId: string) => Promise<boolean>;
+  unauthorizedNoticeAt?: Map<string, number>;
   flush: () => Promise<void>;
   onTopicActivated: (threadId: string) => void;
+}
+
+const UNAUTHORIZED_NOTICE_COOLDOWN_MS = 10 * 60_000;
+const MAX_OPEN_GROUP_MEMBERS = 500;
+
+type GroupMemberAccess =
+  | { allowed: true; openCards: boolean }
+  | { allowed: false; reason: 'disabled' | 'too-large' | 'unknown-count'; count?: number; maxMembers: number };
+
+async function resolveGroupMemberAccess(
+  ctx: ActionContext,
+  chatId: string,
+  senderId: string,
+): Promise<GroupMemberAccess> {
+  const openPolicy = ctx.store.groupOpenPolicy();
+  if (ctx.config.feishu.allowedUsers.includes(senderId)) {
+    return { allowed: true, openCards: true };
+  }
+  if (ctx.store.isAllowedGroupMember(chatId, senderId)) {
+    return { allowed: true, openCards: openPolicy.enabled };
+  }
+  if (!openPolicy.enabled) {
+    return { allowed: false, reason: 'disabled', maxMembers: openPolicy.maxMembers };
+  }
+  let count = ctx.store.groupMemberCount(chatId);
+  if (count === undefined && ctx.feishu.readGroupUserCount) {
+    try {
+      count = await ctx.feishu.readGroupUserCount(chatId);
+      if (count !== undefined) ctx.store.setGroupMemberCount(chatId, count);
+    } catch {
+      count = undefined;
+    }
+  }
+  if (count === undefined) {
+    return { allowed: false, reason: 'unknown-count', maxMembers: openPolicy.maxMembers };
+  }
+  if (count <= openPolicy.maxMembers) {
+    return { allowed: true, openCards: true };
+  }
+  return { allowed: false, reason: 'too-large', count, maxMembers: openPolicy.maxMembers };
+}
+
+function formatOpenPolicyReply(policy: { enabled: boolean; maxMembers: number }, updated = false): string {
+  const state = policy.enabled ? `已开启（≤ ${policy.maxMembers} 人的群默认开放对话，且全群已授权成员放开全部卡片按钮）` : `已关闭（仅授权成员可用，当前阈值 ${policy.maxMembers} 人）`;
+  const heading = updated ? `小群自动开放设置已更新：${state}` : `当前小群自动开放设置：${state}`;
+  return `${heading}\n\n用法：\n- \`/open on\`：开启（使用当前上限 ${policy.maxMembers} 人）\n- \`/open on <人数>\` 或 \`/open <人数>\`：自定义人数上限（1–${MAX_OPEN_GROUP_MEMBERS}）并开启\n- \`/open off\`：关闭`;
+}
+
+function handleOpenCommand(ctx: ActionContext, row: Inbox, target: Target, m: Incoming, args: string[]): void {
+  if (m.senderType === 'bot' || m.senderId !== ctx.config.feishu.ownerId) {
+    ctx.store.state(row.id, 'ignored');
+    return;
+  }
+  if (!m.isPrivate) {
+    reply(ctx, row, target, '请在私聊中发送 `/open` 管理小群自动开放与卡片权限设置。');
+    ctx.store.state(row.id, 'done');
+    return;
+  }
+  const current = ctx.store.groupOpenPolicy();
+  const parseLimit = (raw: string): number | undefined => {
+    if (!/^\d+$/.test(raw)) return undefined;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) && n >= 1 && n <= MAX_OPEN_GROUP_MEMBERS ? n : undefined;
+  };
+  const first = args[0]?.toLowerCase();
+  if (!first || first === 'status') {
+    reply(ctx, row, target, formatOpenPolicyReply(current, false));
+    ctx.store.state(row.id, 'done');
+    return;
+  }
+  if (first === 'off' && args.length === 1) {
+    const next = { enabled: false, maxMembers: current.maxMembers };
+    ctx.store.setGroupOpenPolicy(next);
+    reply(ctx, row, target, formatOpenPolicyReply(next, true));
+    ctx.store.state(row.id, 'done');
+    return;
+  }
+  if (first === 'on' && args.length <= 2) {
+    const limit = args[1] !== undefined ? parseLimit(args[1]) : current.maxMembers;
+    if (limit === undefined) {
+      reply(ctx, row, target, `人数上限需为 1–${MAX_OPEN_GROUP_MEMBERS} 的正整数。\n\n${formatOpenPolicyReply(current, false)}`);
+      ctx.store.state(row.id, 'done');
+      return;
+    }
+    const next = { enabled: true, maxMembers: limit };
+    ctx.store.setGroupOpenPolicy(next);
+    reply(ctx, row, target, formatOpenPolicyReply(next, true));
+    ctx.store.state(row.id, 'done');
+    return;
+  }
+  if (args.length === 1) {
+    const limit = parseLimit(first);
+    if (limit !== undefined) {
+      const next = { enabled: true, maxMembers: limit };
+      ctx.store.setGroupOpenPolicy(next);
+      reply(ctx, row, target, formatOpenPolicyReply(next, true));
+      ctx.store.state(row.id, 'done');
+      return;
+    }
+  }
+  reply(ctx, row, target, `参数无效。\n\n${formatOpenPolicyReply(current, false)}`);
+  ctx.store.state(row.id, 'done');
 }
 
 function reply(ctx: ActionContext, row: Inbox, target: Target, text: string): void {
@@ -639,6 +743,9 @@ async function operation(ctx: ActionContext, row: Inbox, op: Mutation): Promise<
         : { commandId: stableId('side-send', row.id), messageId: stableId('side-message', row.id), text: op.question, attachments: [] };
       ctx.store.transaction(() => {
         if (!ctx.store.binding(op.id)) ctx.store.bind(op.id, bound, title, op.createdAt);
+        if (op.kind === 'create' && op.quoted) {
+          ctx.store.recordContextMessage(op.id, op.quoted.messageId);
+        }
         if (op.kind === 'side') {
           recordSideChatRoute(ctx.store, { threadId: op.id, parentId: op.threadId, title, cutoff: op.createdAt });
         }
@@ -695,8 +802,9 @@ async function switchNewSessionDraft(
   row: Inbox,
   click: CardClick,
   action: NewSessionSwitchAction,
+  allowAllCards = false,
 ): Promise<void> {
-  if (click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
+  if (!allowAllCards && click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
   const draft = loadNewSessionDraft(ctx.store, action.draftId ?? action.draft?.draftId, action.draft);
   const rootId = draft?.rootId ?? action.rootId ?? '';
   const target: Target = { chatId: click.chatId, rootId: rootId || undefined };
@@ -758,9 +866,10 @@ async function createNewSession(
   row: Inbox,
   click: CardClick,
   payload: NewSessionDraft | NewSessionDraftRef,
+  allowAllCards = false,
 ): Promise<void> {
-  // Card-driven creation stays owner-only, matching the /new command.
-  if (click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
+  // Card-driven creation stays owner-only unless open-card mode is enabled.
+  if (!allowAllCards && click.senderId !== ctx.config.feishu.ownerId) { ctx.store.state(row.id, 'ignored'); return; }
   const draft = loadNewSessionDraft(ctx.store, payload.draftId, isFullNewSessionDraft(payload) ? payload : undefined);
   if (!draft) {
     reply(ctx, row, { chatId: click.chatId, rootId: payload.rootId || undefined }, '这张操作卡片已过期或失效，请重新触发后再提交。');
@@ -910,6 +1019,28 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
   // Delegated bots can submit plain prompts in one explicitly allowed group;
   // pairing, commands, binding management and approval callbacks remain human-only.
   if (m.senderType === 'bot' && (!binding || command?.startsWith('/'))) { ctx.store.state(row.id, 'ignored'); return; }
+  if (m.senderType !== 'bot' && !m.isPrivate && m.mentioned && !ctx.config.feishu.allowedUsers.includes(m.senderId)) {
+    const access = await resolveGroupMemberAccess(ctx, m.chatId, m.senderId);
+    if (!access.allowed) {
+      if (binding) {
+        const cooldownKey = `${m.chatId}:${m.senderId}`;
+        const now = Date.now();
+        const last = ctx.unauthorizedNoticeAt?.get(cooldownKey) ?? 0;
+        if (now - last >= UNAUTHORIZED_NOTICE_COOLDOWN_MS) {
+          ctx.unauthorizedNoticeAt?.set(cooldownKey, now);
+          const hint = access.reason === 'too-large'
+            ? `当前群聊人数（${access.count} 人）已超过自动开放上限（${access.maxMembers} 人），暂无法直接使用。\n请联系管理员在群内发送 \`@机器人 /allow @你\` 授权。`
+            : '当前暂未获得本群机器人使用权限。\n请联系管理员在群内发送 `@机器人 /allow @你` 授权，或在私聊中发送 `/open` 开启小群自动开放。';
+          reply(ctx, row, target, hint);
+        }
+      }
+      ctx.log('input.ignored', { messageId: m.id, reason: `unauthorized:${access.reason}` });
+      ctx.store.state(row.id, 'done');
+      return;
+    }
+    const permitted = !text.startsWith('/') || /^\/notify(?:\s|$)/.test(text) || /^\/help(?:\s+\/?notify)?$/.test(text);
+    if (!permitted) { ctx.store.state(row.id, 'ignored'); return; }
+  }
   if (command === '/allow') {
     if (m.senderType === 'bot' || m.senderId !== ctx.config.feishu.ownerId || m.isPrivate) { ctx.store.state(row.id, 'ignored'); return; }
     if (text === '/allow' && m.mentioned && m.allowTarget && /^ou_[\w-]+$/.test(m.allowTarget) && m.allowTarget !== m.senderId && !m.resources.length) {
@@ -919,6 +1050,10 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
       reply(ctx, row, target, '请在群里发送 `@机器人 /allow @成员`，每次授权一人。');
     }
     ctx.store.state(row.id, 'done'); return;
+  }
+  if (command === '/open') {
+    handleOpenCommand(ctx, row, target, m, args);
+    return;
   }
   if (command === '/paired') { reply(ctx, row, target, '已绑定为 T3-feishu 所有者。之后在 Mac 新建的 T3 主会话会自动创建群。发送 /help 查看用法。'); ctx.store.state(row.id, 'done'); return; }
   if (row.submission) {
@@ -1027,8 +1162,10 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
     }
     throw e;
   }
-  const shouldReadQuote = Boolean(m.parentId && ctx.feishu.readMessage && (!binding.root_id || m.parentId !== binding.root_id));
-  const quoted = shouldReadQuote ? await ctx.feishu.readMessage!(m.parentId!, m.chatId).catch(() => undefined) : undefined;
+  const quoteId = m.parentId && (!binding.root_id || m.parentId !== binding.root_id) ? m.parentId : undefined;
+  const quoteAlreadyInContext = Boolean(quoteId && ctx.store.hasContextMessage(binding.thread_id, quoteId));
+  const shouldReadQuote = Boolean(quoteId && !quoteAlreadyInContext && ctx.feishu.readMessage);
+  const quoted = shouldReadQuote ? await ctx.feishu.readMessage!(quoteId!, m.chatId).catch(() => undefined) : undefined;
   const quotedAttachments = await uploadQuotedResources(ctx, quoted, binding.thread_id);
   const combinedText = combineQuotedText(text, quoted) || '请查看附件。';
   const submission: Submission = {
@@ -1037,7 +1174,11 @@ export async function handleMessage(ctx: ActionContext, row: Inbox, getThreads: 
     text: combinedText,
     attachments: [...quotedAttachments, ...attachments],
   };
-  ctx.store.prepare(row.id, binding.thread_id, submission);
+  ctx.store.transaction(() => {
+    ctx.store.prepare(row.id, binding.thread_id, submission);
+    ctx.store.recordContextMessage(binding.thread_id, m.id);
+    if (quoted) ctx.store.recordContextMessage(binding.thread_id, quoted.messageId);
+  });
   await dispatch(ctx, { ...row, thread_id: binding.thread_id }, submission);
 }
 
@@ -1074,8 +1215,12 @@ export async function handleClick(ctx: ActionContext, row: Inbox): Promise<void>
     new?: NewSessionDraft | NewSessionDraftRef;
     newSwitch?: NewSessionSwitchAction;
   };
-  if (action.newSwitch) { await switchNewSessionDraft(ctx, row, click, action.newSwitch); return; }
-  if (action.new) { await createNewSession(ctx, row, click, action.new); return; }
+  const access = await resolveGroupMemberAccess(ctx, click.chatId, click.senderId);
+  if (!access.allowed) { ctx.store.state(row.id, 'ignored'); return; }
+  const openCardsMode = access.openCards && ctx.store.groupOpenPolicy().enabled;
+  if (!access.openCards && action.queue?.kind !== 'steer') { ctx.store.state(row.id, 'ignored'); return; }
+  if (action.newSwitch) { await switchNewSessionDraft(ctx, row, click, action.newSwitch, openCardsMode); return; }
+  if (action.new) { await createNewSession(ctx, row, click, action.new, openCardsMode); return; }
   if (!action.queue && ctx.store.deliveredId(`request:${a.thread_id}:${a.request_id}`) !== click.messageId) {
     ctx.store.state(row.id, 'ignored'); return;
   }
@@ -1086,7 +1231,7 @@ export async function handleClick(ctx: ActionContext, row: Inbox): Promise<void>
     const run = snap.queueRuns?.find(value => value.id === a.request_id);
     const origin = run && ctx.queue.origin(binding, run.userMessageId);
     if (!run || !origin || ctx.queue.deliveredCardId(a.thread_id, run) !== click.messageId ||
-      (click.senderId !== origin.senderId && click.senderId !== ctx.config.feishu.ownerId)) {
+      (!openCardsMode && click.senderId !== origin.senderId && click.senderId !== ctx.config.feishu.ownerId)) {
       ctx.store.state(row.id, 'ignored'); return;
     }
     const wanted = action.queue;

@@ -52,6 +52,7 @@ export interface FeishuPort {
   upload(kind: 'image' | 'file', bytes: Uint8Array, name: string): Promise<string>;
   isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean>;
   isTopicGroup(chatId: string): Promise<boolean>;
+  readGroupUserCount?(chatId: string): Promise<number | undefined>;
   createCot(target: Target, origin?: string): Promise<CotMessage>;
   appendCot(message: CotMessage, events: CotEvent[]): Promise<void>;
   completeCot(message: CotMessage, reason: 'done' | 'error'): Promise<void>;

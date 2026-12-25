@@ -3553,3 +3553,156 @@ test('/new preserves model, runtimeMode, and effort across project/workspace swi
   assert.equal(f.feishu.updates.length, updateCountAfterSubmit, '已创建的确认卡片不应被旧下拉回调覆盖');
   assert.ok(findSent(f.feishu, '当前位置已绑定会话，这张卡片已失效'), '旧卡片回调应明确提示已失效');
 });
+
+test('/open toggles small-group access with cached member count and unlocks all card buttons', async t => {
+  const f = fixture(t);
+  const memberA = 'ou_colleague_a';
+  const memberB = 'ou_colleague_b';
+  let userCountCalls = 0;
+  let currentGroupCount = 6;
+  f.feishu.readGroupUserCount = async () => {
+    userCountCalls++;
+    return currentGroupCount;
+  };
+
+  // 默认关闭，在群里发 /open 提示需在私聊操作
+  await f.bridge.accept({ ...incoming('om_open_in_group', '/open on'), isPrivate: false, mentioned: true });
+  await f.bridge.tick();
+  assert.ok(findSent(f.feishu, '请在私聊中发送 `/open`'), '群聊执行 /open 应提示改用私聊');
+  assert.equal(f.store.groupOpenPolicy().enabled, false, '默认应保持关闭');
+
+  // 私聊开启并自定义人数为 6
+  await f.bridge.accept({ ...incoming('om_open_on', '/open 6'), isPrivate: true, chatId: 'oc_dm' });
+  await f.bridge.tick();
+  assert.deepEqual(f.store.groupOpenPolicy(), { enabled: true, maxMembers: 6 }, '私聊 /open 6 应开启并持久化阈值');
+
+  // 首次由其他成员对话时查一次群人数并缓存，后续成员直接复用缓存不再查
+  await f.bridge.accept({ ...incoming('om_m1', '帮我看看构建日志', memberA), isPrivate: false, mentioned: true });
+  await f.bridge.accept({ ...incoming('om_m2', '我也补充一下报错', memberB), isPrivate: false, mentioned: true });
+  await f.bridge.tick();
+  assert.equal(userCountCalls, 1, '同一群只应在首次非白名单成员对话时查一次人数');
+  assert.deepEqual(f.t3.submissions.map(s => s.submission.text), ['帮我看看构建日志', '我也补充一下报错']);
+
+  // 重启后仍复用持久化的人数缓存，不再重复查飞书
+  await f.restart();
+  f.feishu.readGroupUserCount = async () => {
+    userCountCalls++;
+    return currentGroupCount;
+  };
+  await f.bridge.accept({ ...incoming('om_m3', '重启后再问一次', memberA), isPrivate: false, mentioned: true });
+  await f.bridge.tick();
+  assert.equal(userCountCalls, 1, '重启后应复用已缓存的群人数');
+
+  // 开启 /open 后放开全部卡片按钮：包括审批(decision)与他人排队消息的移除(cancel)
+  const snap = f.t3.active.get('main')!;
+  const msgId = f.t3.submissions[0]!.submission.messageId;
+  snap.queueRuns = [{ id: 'q-open', userMessageId: msgId, status: 'queued', position: 1, held: false, steerPending: false, freshContext: false }];
+  snap.steerTargetRunId = 'active-open';
+  snap.requests = [approval];
+  await f.bridge.tick();
+
+  const cancelToken = String(f.store.db.prepare("SELECT token FROM actions WHERE request_id='q-open' AND json_extract(payload,'$.queue.kind')='cancel'").get()?.token);
+  const approveToken = cardToken(findSent(f.feishu, approval.title)!);
+  const queueOps: QueueAction[] = [];
+  f.t3.queueAction = async (_tid, _rid, action) => { queueOps.push(action); };
+
+  assert.equal(await f.bridge.acceptClick({
+    id: 'cb_cancel_by_b', senderId: memberB, chatId: chat, appId,
+    messageId: f.store.deliveredId(`queue:main:${msgId}`)!, token: cancelToken,
+  }), true, '开启后同事应可点击移除排队按钮');
+  assert.equal(await f.bridge.acceptClick({
+    id: 'cb_approve_by_b', senderId: memberB, chatId: chat, appId,
+    messageId: f.store.deliveredId(`request:main:${approval.id}`)!, token: approveToken,
+  }), true, '开启后同事应可点击审批按钮');
+  await f.bridge.tick();
+  assert.deepEqual(queueOps, [{ kind: 'cancel' }], '同事点击移除按钮应实际下发 cancel');
+  assert.equal(f.t3.responses.length, 1, '同事点击审批按钮应实际下发审批结果');
+
+  // 关闭 /open 后恢复严格模式
+  await f.bridge.accept({ ...incoming('om_open_off', '/open off'), isPrivate: true, chatId: 'oc_dm' });
+  await f.bridge.tick();
+  assert.equal(f.store.groupOpenPolicy().enabled, false, '私聊 /open off 应关闭模式');
+  assert.equal(await f.bridge.acceptClick({
+    id: 'cb_after_off', senderId: memberB, chatId: chat, appId,
+    messageId: f.store.deliveredId(`request:main:${approval.id}`)!, token: approveToken,
+  }), false, '关闭后非白名单成员不应再能点击审批卡片');
+});
+
+test('replies with a brief rate-limited hint card in topic when unauthorized member mentions bot', async t => {
+  const f = fixture(t);
+  const outsider = 'ou_outsider';
+  f.store.bind('topic-1', { chatId: chat, rootId: 'om_topic_root' }, 'Topic 1', oldTimestamp);
+  f.t3.active.set('topic-1', thread('topic-1'));
+
+  // 1) 未开启 /open 时，在已绑定话题内 @机器人：回复简要提示卡片到该话题，且同一人冷却期内不重复刷屏
+  await f.bridge.accept({ ...incoming('om_unauth_1', '帮我查一下', outsider), isPrivate: false, mentioned: true, rootId: 'om_topic_root' });
+  await f.bridge.accept({ ...incoming('om_unauth_2', '怎么没理我', outsider), isPrivate: false, mentioned: true, rootId: 'om_topic_root' });
+  await f.bridge.tick();
+  assert.equal(f.t3.submissions.length, 0, '未授权消息不得提交给 T3');
+  const hints = [...f.feishu.sent.values()].filter(s => s.message.content.includes('暂未获得本群机器人使用权限'));
+  assert.equal(hints.length, 1, '冷却期内同一用户只应收到一次提示卡片');
+  assert.equal(hints[0]?.target.rootId, 'om_topic_root', '提示卡片应回复在原话题下');
+
+  // 2) 开启 /open 8 但群人数为 12 人时，另一位未授权成员收到人数超限提示
+  const outsider2 = 'ou_outsider_2';
+  f.store.setGroupOpenPolicy({ enabled: true, maxMembers: 8 });
+  f.feishu.readGroupUserCount = async () => 12;
+  await f.bridge.accept({ ...incoming('om_unauth_3', '我能用吗', outsider2), isPrivate: false, mentioned: true, rootId: 'om_topic_root' });
+  await f.bridge.tick();
+  const largeHint = findSent(f.feishu, '已超过自动开放上限（8 人）');
+  assert.ok(largeHint, '超过人数上限应给出包含实际人数与上限的提示卡片');
+  assert.equal(largeHint.target.rootId, 'om_topic_root', '超限提示卡片也应回复在原话题下');
+});
+
+test('deduplicates quoted messages that are already in thread context while injecting new ones once', async t => {
+  const f = fixture(t);
+  const readCalls: string[] = [];
+  const messages = new Map<string, QuotedMessage>([
+    ['om_ext_1', { messageId: 'om_ext_1', msgType: 'text', text: '外部群消息内容', resources: [] }],
+    ['om_bot_reply_card', { messageId: 'om_bot_reply_card', msgType: 'interactive', text: '机器人之前发过的正文回复', resources: [] }],
+    ['om_status_card', { messageId: 'om_status_card', msgType: 'interactive', text: '状态卡片非对话上下文', resources: [] }],
+  ]);
+  f.feishu.readMessage = async messageId => {
+    readCalls.push(messageId);
+    return messages.get(messageId);
+  };
+
+  // 1) 首次引用一条未进过上下文的群消息 -> 带入上下文并记录
+  await f.bridge.accept({ ...incoming('om_user_1', '帮我总结上面这段'), isPrivate: false, mentioned: true, parentId: 'om_ext_1' });
+  await f.bridge.tick();
+  assert.equal(readCalls.length, 1, '首次引用外部消息应读取其内容');
+  assert.match(f.t3.submissions[0]!.submission.text, /\[引用消息\]\n外部群消息内容\n\n帮我总结上面这段/);
+
+  // 2) 再次引用同一条外部消息 -> 已在上下文中，不再读取也不重复拼接
+  await f.bridge.accept({ ...incoming('om_user_2', '顺便检查里面的数字'), isPrivate: false, mentioned: true, parentId: 'om_ext_1' });
+  await f.bridge.tick();
+  assert.equal(readCalls.length, 1, '已进入上下文的被引用消息不应重复拉取');
+  assert.equal(f.t3.submissions[1]!.submission.text, '顺便检查里面的数字');
+
+  // 3) 引用用户之前发给机器人的消息 om_user_1 -> 已在上下文中，不重复带入
+  await f.bridge.accept({ ...incoming('om_user_3', '按我刚才说的改'), isPrivate: false, mentioned: true, parentId: 'om_user_1' });
+  await f.bridge.tick();
+  assert.equal(readCalls.length, 1, '引用历史已发送的用户消息不应重复拉取');
+  assert.equal(f.t3.submissions[2]!.submission.text, '按我刚才说的改');
+
+  // 4) 引用机器人同步出的本会话回复卡片 (outbox key = msg:main:...) -> 已在上下文中，不重复带入
+  f.store.db.prepare("INSERT INTO outbox(key,chat_id,root_id,payload,hash,sent_hash,message_id,state,nonce,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+    .run('msg:main:r1:0', chat, '', '{}', 'h1', 'h1', 'om_bot_reply_card', 'sent', 'n1', new Date().toISOString());
+  await f.bridge.accept({ ...incoming('om_user_4', '把第二步展开'), isPrivate: false, mentioned: true, parentId: 'om_bot_reply_card' });
+  await f.bridge.tick();
+  assert.equal(readCalls.length, 1, '引用本会话同步回复卡片不应重复拉取');
+  assert.equal(f.t3.submissions[3]!.submission.text, '把第二步展开');
+
+  // 5) 引用非对话上下文卡片 (outbox key = reply:...) -> 首次带入，二次不重复
+  f.store.db.prepare("INSERT INTO outbox(key,chat_id,root_id,payload,hash,sent_hash,message_id,state,nonce,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)")
+    .run('reply:status-1', chat, '', '{}', 'h2', 'h2', 'om_status_card', 'sent', 'n2', new Date().toISOString());
+  await f.bridge.accept({ ...incoming('om_user_5', '解释下这个状态'), isPrivate: false, mentioned: true, parentId: 'om_status_card' });
+  await f.bridge.tick();
+  assert.deepEqual(readCalls, ['om_ext_1', 'om_status_card'], '非对话上下文卡片首次引用应带入');
+  assert.match(f.t3.submissions[4]!.submission.text, /\[引用消息\]\n状态卡片非对话上下文\n\n解释下这个状态/);
+
+  await f.bridge.accept({ ...incoming('om_user_6', '再补充一条'), isPrivate: false, mentioned: true, parentId: 'om_status_card' });
+  await f.bridge.tick();
+  assert.deepEqual(readCalls, ['om_ext_1', 'om_status_card'], '非对话上下文卡片二次引用不应重复带入');
+  assert.equal(f.t3.submissions[5]!.submission.text, '再补充一条');
+});

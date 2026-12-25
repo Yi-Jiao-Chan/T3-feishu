@@ -894,6 +894,15 @@ export class FeishuGateway implements FeishuPort {
     return object(group)?.chat_mode === 'topic';
   }
 
+  async readGroupUserCount(chatId: string): Promise<number | undefined> {
+    const group = (await this.json('read group', {
+      method: 'GET', url: `${IM}/chats/${pathSegment(chatId)}`, params: { user_id_type: 'open_id' },
+    })).data;
+    const raw = object(group)?.user_count;
+    const count = typeof raw === 'number' ? raw : typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : NaN;
+    return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+  }
+
   async isOwnerOnlyGroup(chatId: string, senderId: string): Promise<boolean> {
     if (!identifier(senderId)) return false;
     const path = `${IM}/chats/${pathSegment(chatId)}`;

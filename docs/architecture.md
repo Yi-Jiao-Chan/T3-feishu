@@ -81,7 +81,7 @@ flowchart TD
 
 1. **快速收单**：`FeishuGateway` 解码 `im.message.receive_v1` 或 `card.action.trigger` 事件后调用 `Bridge.accept()` / `Bridge.acceptClick()`。入口仅做配对校验、权限检查、消息超限拦截（`> 48,000` 字或 `> 8` 附件）及 `inbox` 去重落库，然后立刻唤醒增量调度。
 2. **命令与路由解析**：`handleMessage()` / `handleClick()` 从 `inbox` 消费待处理行，判断角色权限与话题归属：
-   - 桥接保留命令（如 `/new`、`/bind`、`/btw`、`/status`、`/agents`、`/stop`、`/notify`、`/allow`）直接在本地或通过 T3 控制 RPC 处理。
+   - 桥接保留命令（如 `/new`、`/bind`、`/btw`、`/status`、`/agents`、`/stop`、`/notify`、`/allow`、`/open`）直接在本地或通过 T3 控制 RPC 处理。
    - 普通输入与透传斜杠命令（如 `/goal`、`/compact`）先经 `uploadIncomingResources()` 将附件下载并上传至 T3，再写入 `submission` 与 `origins` 映射，随后调用 `t3.send()` 提交。
 3. **失败与重试隔离**：明确被 T3 或飞书拒绝的 4xx 错误或超限附件立即标记 `inbox.state = 'failed'` 并回复原因卡片；网络抖动或写确认丢失（`UncertainWriteError`）保持 `pending`/`unknown` 并按指数退避重试（3 秒起步，封顶 60 秒）。
 
@@ -147,6 +147,7 @@ flowchart LR
 | `cot_streams` | 原生 CoT 流的状态、确认游标、当前段 `cot_id` 及重试退避状态 |
 | `cot_items` | CoT 步骤条目体拆分表（与 `cot_streams` 元信息分离，支持增量 diff 写入） |
 | `thread_turn_usage` | 已完成轮次的 token 用量记录（同轮冲突按列取最大值防回退，查询时按会话求和） |
+| `thread_context_messages` | 已进入对应 T3 会话上下文的飞书消息 ID 索引，避免重复引用已入上下文的消息或卡片 |
 
 ### 5.2 崩溃恢复与幂等边界
 

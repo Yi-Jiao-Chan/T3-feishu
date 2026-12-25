@@ -20,6 +20,7 @@ export class Bridge {
   private readonly queue: QueueFeedback;
   private readonly ctx: ActionContext;
   private readonly topicGroups = new Map<string, boolean>();
+  private readonly unauthorizedNoticeAt = new Map<string, number>();
   private running = false;
   private timer?: ReturnType<typeof setInterval>;
   private unsubscribe?: () => void;
@@ -57,6 +58,7 @@ export class Bridge {
       queue: this.queue,
       log: this.log,
       isTopicGroup: chatId => this.isTopicGroup(chatId),
+      unauthorizedNoticeAt: this.unauthorizedNoticeAt,
       flush: () => this.flush(),
       onTopicActivated: this.onTopicActivated,
     };
@@ -190,10 +192,23 @@ export class Bridge {
     if ('resources' in event) {
       const text = event.text.trim();
       const permitted = !text.startsWith('/') || /^\/notify(?:\s|$)/.test(text) || /^\/help(?:\s+\/?notify)?$/.test(text);
-      return !event.isPrivate && event.mentioned && permitted && this.store.isAllowedGroupMember(event.chatId, event.senderId);
+      if (event.isPrivate || !event.mentioned || !permitted) return false;
+      if (this.store.isAllowedGroupMember(event.chatId, event.senderId)) return true;
+      // 已绑定群内的人类 @机器人消息放行至异步消费层，以便：
+      // 1) 在开启小群自动开放时按需查一次群人数并缓存；
+      // 2) 未授权时在对应话题下回复简要提示卡片（不阻塞飞书事件 ACK）。
+      return this.store.hasChatBinding(event.chatId);
     }
     const action = this.store.getAction(event.token);
-    return !!action && action.chat_id === event.chatId && this.store.isAllowedGroupMember(event.chatId, event.senderId) &&
+    if (!action || action.chat_id !== event.chatId) return false;
+    const openPolicy = this.store.groupOpenPolicy();
+    if (openPolicy.enabled) {
+      if (this.store.isAllowedGroupMember(event.chatId, event.senderId)) return true;
+      const cachedCount = this.store.groupMemberCount(event.chatId);
+      if (cachedCount !== undefined) return cachedCount <= openPolicy.maxMembers;
+      return this.store.hasChatBinding(event.chatId);
+    }
+    return this.store.isAllowedGroupMember(event.chatId, event.senderId) &&
       (JSON.parse(action.payload) as { queue?: QueueAction }).queue?.kind === 'steer';
   }
   // 向后兼容的公开入口：直接调用仍执行完整一轮（消费 inbox + discover +

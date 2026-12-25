@@ -44,6 +44,7 @@ export class Store {
       CREATE TABLE IF NOT EXISTS cot_items(stream_key TEXT NOT NULL,item_id TEXT NOT NULL,position INTEGER NOT NULL,payload TEXT NOT NULL,hash TEXT NOT NULL,PRIMARY KEY(stream_key,item_id));
       CREATE INDEX IF NOT EXISTS cot_items_stream_pos ON cot_items(stream_key, position);
       CREATE TABLE IF NOT EXISTS thread_turn_usage(thread_id TEXT NOT NULL,turn_id TEXT NOT NULL,input_tokens INTEGER NOT NULL DEFAULT 0,output_tokens INTEGER NOT NULL DEFAULT 0,cached_input_tokens INTEGER NOT NULL DEFAULT 0,cache_creation_tokens INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(thread_id,turn_id));
+      CREATE TABLE IF NOT EXISTS thread_context_messages(thread_id TEXT NOT NULL,message_id TEXT NOT NULL,PRIMARY KEY(thread_id,message_id));
       CREATE INDEX IF NOT EXISTS outbox_chat_key_idx ON outbox(chat_id, key);
       CREATE INDEX IF NOT EXISTS inbox_pending_idx ON inbox(state, created_at) WHERE state IN ('pending','unknown');
       CREATE INDEX IF NOT EXISTS actions_thread_req_idx ON actions(thread_id, request_id);
@@ -106,6 +107,7 @@ export class Store {
   bindings(): Binding[] { return this.db.prepare('SELECT * FROM bindings').all() as unknown as Binding[]; }
   binding(threadId: string): Binding | undefined { return this.db.prepare('SELECT * FROM bindings WHERE thread_id=?').get(threadId) as unknown as Binding | undefined; }
   target(chatId: string, rootId = ''): Binding | undefined { return this.db.prepare('SELECT * FROM bindings WHERE chat_id=? AND root_id=?').get(chatId, rootId) as unknown as Binding | undefined; }
+  hasChatBinding(chatId: string): boolean { return !!this.db.prepare('SELECT 1 FROM bindings WHERE chat_id=? LIMIT 1').get(chatId); }
   bind(threadId: string, target: Target, title: string, cutoff: string, subagentParentId?: string): void {
     this.db.prepare('INSERT INTO bindings(thread_id,chat_id,root_id,title,cutoff,subagent_parent_id) VALUES(?,?,?,?,?,?)')
       .run(threadId, target.chatId, target.rootId ?? '', title, cutoff, subagentParentId??null);
@@ -146,6 +148,42 @@ export class Store {
   }
   isAllowedGroupMember(chatId: string, userId: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM group_members WHERE chat_id=? AND user_id=?').get(chatId,userId);
+  }
+  groupOpenPolicy(): { enabled: boolean; maxMembers: number } {
+    const raw = this.meta('groupOpenPolicy');
+    if (!raw) return { enabled: false, maxMembers: 8 };
+    try {
+      const parsed = JSON.parse(raw) as { enabled?: unknown; maxMembers?: unknown };
+      const maxMembers = typeof parsed.maxMembers === 'number' && Number.isSafeInteger(parsed.maxMembers) && parsed.maxMembers >= 1
+        ? parsed.maxMembers : 8;
+      return { enabled: parsed.enabled === true, maxMembers };
+    } catch {
+      return { enabled: false, maxMembers: 8 };
+    }
+  }
+  setGroupOpenPolicy(policy: { enabled: boolean; maxMembers: number }): void {
+    const maxMembers = Number.isSafeInteger(policy.maxMembers) && policy.maxMembers >= 1 ? policy.maxMembers : 8;
+    this.setMeta('groupOpenPolicy', JSON.stringify({ enabled: Boolean(policy.enabled), maxMembers }));
+  }
+  groupMemberCount(chatId: string): number | undefined {
+    const raw = this.meta(`groupMemberCount:${chatId}`);
+    if (!raw || !/^\d+$/.test(raw)) return undefined;
+    const count = Number(raw);
+    return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
+  }
+  setGroupMemberCount(chatId: string, count: number): void {
+    if (!Number.isSafeInteger(count) || count < 0) return;
+    this.setMeta(`groupMemberCount:${chatId}`, String(count));
+  }
+  recordContextMessage(threadId: string, messageId: string): void {
+    if (!threadId || !messageId) return;
+    this.db.prepare('INSERT OR IGNORE INTO thread_context_messages(thread_id,message_id) VALUES(?,?)').run(threadId, messageId);
+  }
+  hasContextMessage(threadId: string, messageId: string): boolean {
+    if (!threadId || !messageId) return false;
+    if (this.db.prepare('SELECT 1 FROM thread_context_messages WHERE thread_id=? AND message_id=?').get(threadId, messageId)) return true;
+    const prefix = `msg:${threadId}:`;
+    return !!this.db.prepare('SELECT 1 FROM outbox WHERE message_id=? AND substr(key,1,?)=? LIMIT 1').get(messageId, prefix.length, prefix);
   }
   notificationHistory(
     user:string,since:number,through:number,target?:Target,defaults?:NotificationPolicy,
